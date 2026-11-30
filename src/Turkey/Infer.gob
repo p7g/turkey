@@ -60,6 +60,7 @@ import Turkey.Constraints (
 	LetCell(..),
 	Exporting(..),
 	Ambiguity(..),
+	Goal(..),
 )
 import Turkey.Decls as Decls
 import Turkey.Decls (DeclTable(..), ConInfo(..), TyconInfo(..), ForeignInfo(..))
@@ -188,6 +189,8 @@ type Generator = Generator {
 	--- Each instance declaration's own obligations, whose evidence
 	--- `Turkey.Evidence` reads into its plan once solving is over.
 	instanceChecks : Vec InstanceCheck
+	--- Every hole, reported once solving is over (`reportGoals`).
+	goals : Vec Goal
 }
 
 fun newGenerator(
@@ -218,6 +221,7 @@ fun newGenerator(
 		partialHeaders = Map.new()
 		openings       = Vec.new(4)
 		instanceChecks = Vec.new(8)
+		goals          = []
 	}
 }
 
@@ -1597,7 +1601,61 @@ fun solve(g : Generator, s : C.Solver, c : Constraint) -> Unit {
 		C.finish(s)
 	}
 	g.classes.open = False
+	-- After defaulting, so that a binder a numeral settles reads as `Int`
+	-- rather than as a variable. A hole suppresses nothing: an error its
+	-- undecided type causes, such as the undetermined `Show a` of
+	-- `print(?)`, is reported beside it.
+	reportGoals(g)
 }
+
+-- Reports each hole with the type it needs, and a note for each local binder
+-- in scope at it.
+fun reportGoals(g : Generator) -> Unit {
+	for goal in g.goals {
+		-- One namer for the hole and its notes, so that a variable they share
+		-- has one name in all of them.
+		let names = Ty.namer("")
+		let needs = Ty.showAt(Typed.resolve(g.types, goal.needs), names, 0)
+		let notes = Vec.new(len(goal.scope))
+		for (name, span, b) in localsAt(g, goal) {
+			let shown = if len(b.scheme.quantified) == 0 && len(b.scheme.preds) == 0 {
+				Ty.showAt(Typed.resolve(g.types, b.scheme.body), names, 0)
+			} else {
+				Ty.showScheme(b.scheme)
+			}
+			Vec.push(notes, ("'" + name + "' has type '" + shown + "'", span))
+		}
+		Ty.typeErrorNoted("this hole needs a value of type '" + needs + "'", Some(goal.span), notes)
+	}
+}
+
+-- Returns the local binders the program wrote that are in scope at `goal`, by
+-- name, each with where it is bound and its binding, in the order they are
+-- bound.
+fun localsAt(g : Generator, goal : Goal) -> Vec (String, Span, Binding) {
+	-- A name bound twice means, at the hole, the binder bound later: an inner
+	-- binder starts after the one it shadows.
+	let byName : Map String (Span, Binding) = Map.new()
+	for (id, b) in goal.scope {
+		let binder = Binders.binderAt(g.binders, id)
+		let Binders.Local = binder.kind else { continue }
+		let Some(span) = binder.span else { continue }
+		-- The compiler's own binders are spelled with a `%`, and `_x` is a
+		-- binder the program says it does not use.
+		if String.startsWith(binder.name, "%") || String.startsWith(binder.name, "_") { continue }
+		let later = match Map.get(byName, binder.name) {
+			Some((other, _)) -> before(other, span)
+			None             -> True
+		}
+		if later { Map.put(byName, binder.name, (span, b)) }
+	}
+	let out = Vec.new(len(byName))
+	for (name, (span, b)) in Map.entries(byName) { Vec.push(out, (name, span, b)) }
+	Vec.sortByKey(out, fun((_, span, _)) = (span.line, span.col))
+}
+
+-- Whether `a` starts before `b`.
+fun before(a : Span, b : Span) -> Bool = a.line < b.line || (a.line == b.line && a.col < b.col)
 
 -- Checks the instances derived since the last call, and those checking them
 -- derives, until there are none.
@@ -2920,7 +2978,13 @@ fun genExprKind(g : Generator, e : Expr) -> Ty.Type = match e.kind {
 			literalType(kind)
 		}
 	}
-	EUnit         -> Ty.tUnit()
+	EUnit -> Ty.tUnit()
+	EHole -> {
+		let goal = Goal { span = e.span, needs = fresh(g), scope = [] }
+		emit(g, CGoal(goal))
+		Vec.push(g.goals, goal)
+		goal.needs
+	}
 	EVar(name, _) -> use(g, name, referent(g, e, name, e.span), Some(e.span), Some(e))
 	ECon(name) -> match conType(g, e, name) {
 		-- A nullary constructor is a value; anything else is a function.
@@ -3703,6 +3767,7 @@ fun unshared(alt : Map String Ty.Type, first : Map String Ty.Type) -> Option (St
 fun isNonexpansive(g : Generator, e : Expr) -> Bool = match e.kind {
 	ELit(_, _)          -> True
 	EUnit               -> True
+	EHole               -> True
 	EVar(_, _)          -> True
 	ELambda(_, _, _, _) -> True
 	ECon(_)             -> True

@@ -23,6 +23,7 @@ export (
 	filter,
 	TakeWhile,
 	takeWhile,
+	traverse,
 	DropWhile,
 	dropWhile,
 	Take,
@@ -67,6 +68,8 @@ import Data.Array (Array)
 import Data.Array as Array
 import Data.Vec (Vec)
 import Data.Vec as Vec
+import Control.Applicative (Applicative(..))
+import Control.Monad (Monad, (|>>))
 import Control.Panic (error)
 import Text.Show (Show(..))
 
@@ -227,6 +230,36 @@ fun collect[Iterator c](xs : c) -> Array (Item c) {
 	let out = Vec.new(0)
 	for x in xs { Vec.push(out, x) }
 	Vec.toArray(out)
+}
+
+-- Holds the results so far, last first. It is immutable, so the runs of a
+-- `bind` that calls its function more than once share the prefix without
+-- seeing each other's elements.
+type Rev a = Empty | Snoc(Rev a, a)
+
+fun revToArray(r, n) {
+	let out = Vec.new(n)
+	while let Snoc(next, v) = r {
+		Vec.push(out, v)
+		r = next
+	}
+	out.toArray()
+}
+
+--- Returns `f` applied to each element of `xs`, in order, with the results
+--- combined by `m`'s `bind`. For `Option` and `Either`, returns at the first
+--- `None` or `Left` and pulls no further elements. Runs in constant stack when
+--- `bind` calls its function last, as `Option`'s and `Either`'s do.
+fun traverse[Iterator c, Monad m](xs : c, f : fun(Item c) -> m b) -> m (Array b) {
+	-- Recurse on the cursor rather than loop with `?`. A loop's `var`s are
+	-- shared by every run of `bind`'s function, so a multi-shot monad would
+	-- see one run's results in another.
+	fun go(cur, acc, n) =
+		match next(xs, cur) {
+			Done           -> pure(revToArray(acc, n))
+			Yield(x, rest) -> f(x) |>> \go(rest, Snoc(acc, _), n + 1)
+		}
+	go(iter(xs), Empty, 0)
 }
 
 -- Adapters.

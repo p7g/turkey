@@ -28,7 +28,9 @@ import Turkey.Diag as Diag
 import Turkey.Modules as Modules
 import Turkey.Source (Source(..))
 
-fun main() {
+fun main() = Diag.withSession(run)
+
+fun run() {
     let args = Env.args()
     let mode = args[0]
     let root = args[1]

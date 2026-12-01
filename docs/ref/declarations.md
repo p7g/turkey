@@ -560,8 +560,10 @@ every top-level binding it uses that has not been initialized yet is
 initialized first. A binding is used when the initializer or statement
 mentions it, and also when a function it calls, directly or through other
 functions or instance methods, mentions it; and the bindings a used binding
-uses are needed too. The needed bindings run in the order they are written,
-except that a binding always runs after the bindings it needs itself.
+uses are needed too. The needed bindings run one at a time: each time, the
+earliest-written one whose own needs have all run goes next. So they run in
+written order, except that a later-written binding runs before an
+earlier-written one when that one needs it.
 
 So statements never change places among themselves. A binding moves earlier
 only when something earlier needs it, and it moves just far enough. Here
@@ -587,6 +589,31 @@ first
 making the banner
 middle!
 last
+```
+
+Here the statement needs `a` and `b`, and `a` needs `c`. `b` is ready first
+and is written first, so it runs first; `c`, written last, runs before `a`
+only because `a` needs it:
+
+<!-- run -->
+```kotlin
+print(a + b)
+
+let a = say("a", c)
+let b = say("b", 2)
+let c = say("c", 3)
+
+fun say(name : String, n : Int) -> Int {
+    print(name)
+    n
+}
+```
+
+```text
+b
+c
+a
+5
 ```
 
 Only functions can depend on each other in a cycle; a cycle that includes a

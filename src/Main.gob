@@ -1127,7 +1127,7 @@ fun compile(
 	}
 	write(String.drain(b))
 	if through("core") { return }
-	let main = Map.getOr(entry.scope.values, "main", "main")
+	let main = entryMain(entry)
 	let specialized = monomorphized(front, main, program)
 	at = lap("mono", at)
 	if wants("mono") { dumpMono(b, front.classes, entry, specialized) }
@@ -1175,7 +1175,7 @@ fun compileWasm(
 	through : fun(String) -> Bool,
 	sink : Option Sink,
 	decls : Decls.DeclTable,
-	main : String,
+	main : Option String,
 	module_ : SsaLower.Module,
 	files : Position.Files,
 ) -> Unit {
@@ -1251,7 +1251,7 @@ fun compileArm64(
 	sink : Option Sink,
 	decls : Decls.DeclTable,
 	tags : Map String Int,
-	main : String,
+	main : Option String,
 	module_ : SsaLower.Module,
 	files : Position.Files,
 ) -> Unit {
@@ -1772,7 +1772,7 @@ fun lowered(checked : Checked) -> Core.CProgram {
 -- every body it copies, so "the copy still typechecks" is the property that a
 -- substitution went wrong would break first. Every copy specialization makes
 -- is given binders of its own, so no id is bound twice here either.
-fun monomorphized(front : Front, main : String, program : Core.CProgram) -> Core.CProgram {
+fun monomorphized(front : Front, main : Option String, program : Core.CProgram) -> Core.CProgram {
 	let specialized = Mono.monomorphize(
 		program,
 		front.binders,
@@ -1815,7 +1815,7 @@ fun dumpMono(
 -- What `opt` prints is exactly what the backend is handed: the dump and the
 -- compile both run this one function, so they cannot come to disagree about
 -- the pass order.
-fun optimize(front : Front, main : String, specialized : Core.CProgram) -> Core.CProgram {
+fun optimize(front : Front, main : Option String, specialized : Core.CProgram) -> Core.CProgram {
 	-- Each step's time, for `--timings`, under `opt.`.
 	var at = Stopwatch.start()
 	let first = Opt.reduceProgram(specialized, front.decls, front.binders)
@@ -2337,7 +2337,7 @@ type Out = Out {
 -- Answers what the backend refused, which in assembly is only a comment.
 fun emitModule(
 	path : String,
-	main : String,
+	main : Option String,
 	module_ : SsaLower.Module,
 	files : Position.Files,
 	types : DebugTypes.Types,
@@ -3546,8 +3546,20 @@ fun visibleConstructors(m : Modules.Module) -> Set.Set String {
 fun checkMain(entry : Modules.Module, env : Constraints.Env, classes : Classes.ClassTable) -> Unit {
 	for item in entry.program.decls {
 		if let DStmt(s) = item {
-			for (name, _) in bindingNames(s) {
+			for (name, span) in bindingNames(s) {
 				if name == Prelude.internal(entry.name, "main") {
+					-- The program calls a `main` it has, so one it could not
+					-- call would be skipped without a word.
+					if !isFun(s) {
+						Diag.report(
+							Diag.at(
+								"type error",
+								"'main' is the entry point and must be declared with 'fun'",
+								span,
+							),
+						)
+						continue
+					}
 					if let Some(binding) = Constraints.lookup_(env, name) {
 						let scheme = reduced(classes, binding.scheme)
 						if !isEntryType(scheme) {
@@ -3567,6 +3579,24 @@ fun checkMain(entry : Modules.Module, env : Constraints.Env, classes : Classes.C
 			}
 		}
 	}
+}
+
+fun isFun(s : Stmt) -> Bool = if let SFun(_) = s.kind { True } else { False }
+
+-- The entry module's `main`, by the name the backend calls it by: the `fun`
+-- the entry declares, and not a `main` it imports.
+fun entryMain(entry : Modules.Module) -> Option String {
+	let own = Prelude.internal(entry.name, "main")
+	for item in entry.program.decls {
+		if let DStmt(s) = item {
+			if let SFun(_) = s.kind {
+				for (name, _) in bindingNames(s) {
+					if name == own { return Some(own) }
+				}
+			}
+		}
+	}
+	None
 }
 
 -- Instantiable at `fun() -> Unit` is what is asked: a `main` that only panics

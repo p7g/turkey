@@ -557,10 +557,11 @@ Before the program calls [`main`](modules.md#the-entry-point), every
 top-level `let`, `var` and statement runs, each exactly once. Within a module,
 they run in the order they are written, with one exception: before one runs,
 every top-level binding it uses that has not been initialized yet is
-initialized first, in the same way, and in the order those bindings are
-written. A binding is used when the initializer or
-statement mentions it, and also when a function it calls, directly or
-through other functions or instance methods, mentions it.
+initialized first. A binding is used when the initializer or statement
+mentions it, and also when a function it calls, directly or through other
+functions or instance methods, mentions it; and the bindings a used binding
+uses are needed too. The needed bindings run in the order they are written,
+except that a binding always runs after the bindings it needs itself.
 
 So statements never change places among themselves. A binding moves earlier
 only when something earlier needs it, and it moves just far enough. Here

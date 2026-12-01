@@ -1,4 +1,4 @@
-export (JSON(..), ParseError(..), parse, get, pretty, compact, quote, maxDepth)
+export (JSON(..), ParseError(..), parse, object, get, pretty, compact, quote, maxDepth)
 
 --- JSON as RFC 8259 defines it: a value type, a strict parser, and two
 --- writers.
@@ -13,9 +13,12 @@ export (JSON(..), ParseError(..), parse, get, pretty, compact, quote, maxDepth)
 --- `Float` to it, so an integer too large for `Int` keeps its magnitude and
 --- loses precision past 2^53. A number too large for `Float` is refused.
 ---
---- **Objects keep everything.** A `JObject` holds its members in the order
---- they are written, duplicate keys included. `get` returns the last member
---- with a key.
+--- **Objects are maps.** A `JObject` holds a `Map` from keys to values, which
+--- iterates in the order its keys were first put, so `parse` keeps the order
+--- members are written in and the writers write them in that order. When a
+--- key is written twice, the last value wins and the key keeps the position
+--- of its first appearance: `{"a": 1, "b": 2, "a": 3}` reads as
+--- `{"a": 3, "b": 2}`.
 ---
 --- **Strings are Unicode scalar values.** A `\u` escape of a surrogate pair is
 --- the one code point the pair encodes. A surrogate escape that is not half of
@@ -26,11 +29,11 @@ export (JSON(..), ParseError(..), parse, get, pretty, compact, quote, maxDepth)
 import Turkey.String (String(..), bytesOf)
 import Turkey.Array as Storage
 
---- A JSON value. An object's members keep the order they are given in,
---- duplicate keys included, and are written in that order. Two values are
---- equal when they are the same kind with equal contents, members compared in
---- order; a `JFloat` compares as a `Float` does, so `JFloat(1.0)` is not
---- `JInt(1)`.
+--- A JSON value. An object's members are written in the map's order, the
+--- order their keys were first put. Two values are equal when they are the
+--- same kind with equal contents; two objects are equal when they hold the
+--- same keys with equal values, in any order. A `JFloat` compares as a
+--- `Float` does, so `JFloat(1.0)` is not `JInt(1)`.
 type JSON : Eq
 	= JNull
 	| JBool(Bool)
@@ -38,7 +41,7 @@ type JSON : Eq
 	| JFloat(Float)
 	| JString(String)
 	| JArray(Vec JSON)
-	| JObject(Vec (String, JSON))
+	| JObject(Map String JSON)
 
 --- Shows a value as `compact` writes it, and so panics on a `JFloat` that is
 --- NaN or infinite.
@@ -186,7 +189,7 @@ fun parseArray(p : Parser) -> Either ParseError JSON {
 
 fun parseObject(p : Parser) -> Either ParseError JSON {
 	enter(p)?
-	let members : Vec (String, JSON) = []
+	let members : Map String JSON = Map.new()
 	skipSpace(p)
 	if peek(p) == 0x7D {
 		advance(p)
@@ -201,7 +204,8 @@ fun parseObject(p : Parser) -> Either ParseError JSON {
 		if peek(p) != 0x3A { return Left(failure(p, "':'")) }
 		advance(p)
 		skipSpace(p)
-		Vec.push(members, (key, parseValue(p)?))
+		-- A key read before keeps its position and takes the new value.
+		Map.put(members, key, parseValue(p)?)
 		skipSpace(p)
 		match peek(p) {
 			0x2C -> advance(p)
@@ -370,17 +374,19 @@ fun skipDigits(p : Parser) -> Unit {
 
 -- -- lookup -----------------------------------------------------------------
 
---- Returns the value of the last member of `j` whose key is `key`, or `None`
---- if `j` has no such member or is not an object.
+--- Returns the object whose members are `pairs`, in order. A key that
+--- appears twice takes the later value, at the earlier position.
+fun object[Iterator c, Item c ~ (String, JSON)](pairs : c) -> JSON {
+	let members = Map.new()
+	for (key, value) in pairs { Map.put(members, key, value) }
+	JObject(members)
+}
+
+--- Returns the value of `j`'s member `key`, or `None` if `j` has no such
+--- member or is not an object.
 fun get(j : JSON, key : String) -> Option JSON = match j {
-	JObject(members) -> {
-		for var i = len(members) - 1; i >= 0; i = i - 1 {
-			let (k, value) = members[i]
-			if k == key { return Some(value) }
-		}
-		None
-	}
-	_ -> None
+	JObject(members) -> Map.get(members, key)
+	_                -> None
 }
 
 -- -- writing ----------------------------------------------------------------
@@ -407,9 +413,10 @@ fun pretty(j : JSON, depth : Int, out : String.Builder) -> Unit = match j {
 	JObject(members) -> {
 		if len(members) == 0 { return String.push(out, "{}") }
 		String.push(out, "{")
-		for var i = 0; i < len(members); i = i + 1 {
-			let (key, value) = members[i]
-			String.push(out, if i == 0 { "\n" } else { ",\n" })
+		var first = True
+		for (key, value) in members {
+			String.push(out, if first { "\n" } else { ",\n" })
+			first = False
 			indent(depth + 1, out)
 			quote(key, out)
 			String.push(out, ": ")
@@ -437,9 +444,10 @@ fun compact(j : JSON, out : String.Builder) -> Unit = match j {
 	}
 	JObject(members) -> {
 		String.push(out, "{")
-		for var i = 0; i < len(members); i = i + 1 {
-			let (key, value) = members[i]
-			if i > 0 { String.push(out, ",") }
+		var first = True
+		for (key, value) in members {
+			if !first { String.push(out, ",") }
+			first = False
 			quote(key, out)
 			String.push(out, ":")
 			compact(value, out)

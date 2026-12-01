@@ -73,6 +73,7 @@ import Turkey.Exhaustive as Exhaustive
 import Turkey.Prelude as P
 import Turkey.Solved (
 	Abstraction(..),
+	Export(..),
 	Use(..),
 	InstanceCheck(..),
 	newAbstraction,
@@ -681,45 +682,72 @@ fun evaluationOrder(g : Generator, items : Vec Stmt) -> Vec Stmt {
 		Map.put(byKey, key, items[i])
 		for id in itemBinders(g, items[i]) { Map.put(ownerOf, id, key) }
 	}
-	-- A call to a class method references the class method, not the instance
+	-- A use of a class method references the class method, not the instance
 	-- method it runs, so the references alone miss what an instance method
-	-- reads. Each instance of the group is a node of its own, which depends
-	-- on what its methods read, and every node depends on the instances
-	-- whose dictionaries its uses were given. An instance method may call any
-	-- method of a dictionary it is handed, so the node is the instance and not
-	-- the method.
+	-- reads. Each method of an instance of the group is a node of its own,
+	-- and a use of a class method whose dictionary is an instance's depends on
+	-- that one method. A dictionary passed on -- to a constrained function, as
+	-- a superclass, or for an instance's context -- may have any of its
+	-- methods called, so a node that passes one depends on the instance's own
+	-- node, which depends on every method of the instance.
+	let order = Order { g = g, ownerOf = ownerOf, methods = Set.new() }
+	for check in g.instanceChecks {
+		for m in check.inst.decl.methods { Set.add(order.methods, methodKey(check.inst, m.name)) }
+		for (name, _) in check.defaults { Set.add(order.methods, methodKey(check.inst, name)) }
+	}
 	let graph = Map.new()
 	for var i = 0; i < len(items); i = i + 1 {
 		let edges = Set.new()
-		addReferences(g, ownerOf, ChStmt(items[i]), edges)
+		addReferences(order, ChStmt(items[i]), edges)
 		Map.put(graph, "item" + Int.toString(i), edges)
+	}
+	-- A binder whose scheme is a wrapper around its group's passes its group
+	-- dictionaries, so its item depends on the instances they are built from.
+	for (_, a) in Map.entries(g.types.abstractions) {
+		for (id, x) in Map.entries(a.exports) {
+			if let Some(key) = Map.get(ownerOf, id) {
+				if let Some(edges) = Map.get(graph, key) {
+					for hole in x.use.holes { addInstances(hole, edges) }
+				}
+			}
+		}
 	}
 	-- Inserted after the items, so that the walk starts from the items in
 	-- written order and reaches an instance only through an item that needs
 	-- it.
-	let instanceNames = Map.new()
+	let nodeNames = Map.new()
 	for check in g.instanceChecks {
-		let edges = Set.new()
-		for m in check.inst.decl.methods { addReferences(g, ownerOf, ChFun(m), edges) }
-		let defaults = match Map.get(g.classes.classes, check.inst.cls) {
+		let inst = check.inst
+		let described = "the instance '" + Ty.showPred(Ty.pred(inst.cls, [inst.head])) + "'"
+		let whole = Set.new()
+		let addMethod = fun(name : String, edges : Set.Set String) {
+			let key = methodKey(inst, name)
+			Map.put(graph, key, edges)
+			Map.put(nodeNames, key, "'" + Ty.bareName(name) + "' in " + described)
+			Set.add(whole, key)
+		}
+		for m in inst.decl.methods {
+			let edges = Set.new()
+			addReferences(order, ChFun(m), edges)
+			addMethod(m.name, edges)
+		}
+		let defaults = match Map.get(g.classes.classes, inst.cls) {
 			Some(info) -> info.defaults
 			None       -> Map.new()
 		}
 		for (name, hole) in check.defaults {
+			let edges = Set.new()
 			if let Some(impl) = Map.get(defaults, name) {
-				addReferences(g, ownerOf, ChFun(impl.decl), edges)
+				addReferences(order, ChFun(impl.decl), edges)
 			}
+			-- The instance's own dictionary, which the default is applied to.
 			addInstances(hole, edges)
+			addMethod(name, edges)
 		}
-		for (_, hole) in check.supers { addInstances(hole, edges) }
-		for (_, _, hole) in check.fields { addInstances(hole, edges) }
-		let key = instanceKey(check.inst)
-		Map.put(graph, key, edges)
-		Map.put(
-			instanceNames,
-			key,
-			"the instance '" + Ty.showPred(Ty.pred(check.inst.cls, [check.inst.head])) + "'",
-		)
+		for (_, hole) in check.supers { addInstances(hole, whole) }
+		for (_, _, hole) in check.fields { addInstances(hole, whole) }
+		Map.put(graph, instanceKey(inst), whole)
+		Map.put(nodeNames, instanceKey(inst), described)
 	}
 	let out = Vec.new(len(items))
 	for component in Deps.sccs(graph) {
@@ -730,7 +758,7 @@ fun evaluationOrder(g : Generator, items : Vec Stmt) -> Vec Stmt {
 				Vec.push(group, item)
 				for n in itemNames(item) { Vec.push(names, "'" + Ty.shortName(n) + "'") }
 			}
-			if let Some(name) = Map.get(instanceNames, key) { Vec.push(names, name) }
+			if let Some(name) = Map.get(nodeNames, key) { Vec.push(names, name) }
 		}
 		let holdsValue = Iter.any(group, fun(item) = match item.kind {
 			SFun(_) -> False
@@ -750,29 +778,56 @@ fun evaluationOrder(g : Generator, items : Vec Stmt) -> Vec Stmt {
 	out
 }
 
--- Adds to `edges` the key of each item of `ownerOf` that `c` references, and
--- of each instance whose dictionary a use in `c` was given.
-fun addReferences(
-	g : Generator,
-	ownerOf : Map Int String,
-	c : Child,
-	edges : Set.Set String,
-) -> Unit {
-	for id in Set.elements(Deps.referencesIn(g.binders, c)) {
-		if let Some(key) = Map.get(ownerOf, id) { Set.add(edges, key) }
-	}
-	addUseInstances(g, c, edges)
+-- What `evaluationOrder` reads to find a node's edges.
+type Order = Order {
+	g : Generator
+	--- The key of the item that binds each top-level binder.
+	ownerOf : Map Int String
+	--- The key of every instance method of the group, by `methodKey`.
+	methods : Set.Set String
 }
 
-fun addUseInstances(g : Generator, c : Child, edges : Set.Set String) -> Unit {
-	if let ChExpr(e) = c {
-		if let Some(u) = Map.get(g.types.uses, e.id) {
-			for hole in u.holes { addInstances(hole, edges) }
-		}
-		for ref in Binders.methodRefs(e) { addUseInstances(g, ChExpr(ref), edges) }
+-- Adds to `edges` the key of each item that `c` references, and of each
+-- instance method or instance a use in `c` needs.
+fun addReferences(order : Order, c : Child, edges : Set.Set String) -> Unit {
+	for id in Set.elements(Deps.referencesIn(order.g.binders, c)) {
+		if let Some(key) = Map.get(order.ownerOf, id) { Set.add(edges, key) }
 	}
-	for child in children(c) { addUseInstances(g, child, edges) }
+	addUseInstances(order, c, edges)
 }
+
+fun addUseInstances(order : Order, c : Child, edges : Set.Set String) -> Unit {
+	if let ChExpr(e) = c {
+		if let Some(u) = Map.get(order.g.types.uses, e.id) {
+			for var i = 0; i < len(u.holes); i = i + 1 {
+				-- The class's own dictionary is a method use's first, and the
+				-- use runs only the one method from it.
+				let method = if i == 0 { u.method } else { None }
+				match method {
+					Some(m) -> addMethodUse(order, u.holes[i], m.name, edges)
+					None    -> addInstances(u.holes[i], edges)
+				}
+			}
+		}
+		for ref in Binders.methodRefs(e) { addUseInstances(order, ChExpr(ref), edges) }
+	}
+	for child in children(c) { addUseInstances(order, child, edges) }
+}
+
+-- Adds to `edges` the key of the method `name` of the instance the evidence in
+-- `hole` names, and of each instance its context's evidence builds a
+-- dictionary from. A derived instance's methods have no nodes of their own,
+-- and stand for the instance's.
+fun addMethodUse(order : Order, hole : Hole, name : String, edges : Set.Set String) -> Unit =
+	match hole.proof {
+		Some(ByInstance(inst, _, holes)) -> {
+			let key = methodKey(inst, name)
+			Set.add(edges, if Set.contains(order.methods, key) { key } else { instanceKey(inst) })
+			for h in holes { addInstances(h, edges) }
+		}
+		Some(Same(other)) -> addMethodUse(order, other, name, edges)
+		_                 -> {}
+	}
 
 -- Adds to `edges` the key of each instance the evidence in `hole` builds a
 -- dictionary from, its context's included.
@@ -789,6 +844,11 @@ fun addInstances(hole : Hole, edges : Set.Set String) -> Unit = match hole.proof
 -- instances of one class never share a head constructor, so the pair names
 -- the instance.
 fun instanceKey(inst : InstInfo) -> String = "instance " + inst.cls + " " + Classes.instCon(inst)
+
+-- Returns the node of `evaluationOrder`'s graph that stands for the method
+-- `name` of `inst`.
+fun methodKey(inst : InstInfo, name : String) -> String =
+	"method " + inst.cls + " " + Classes.instCon(inst) + " " + Ty.bareName(name)
 
 -- Returns whether `d` has a complete signature: every parameter and its result
 -- annotated, so that its scheme is known before its body is solved

@@ -176,6 +176,7 @@ atom ::= INT | FLOAT | STRING | CHAR
        | "do" block
        | "fun" "(" (pattern ("," pattern)*)? ")" ("->" type)? fun-body
        | "_"                                                     -- placeholder
+       | "?"                                                     -- hole
        | "\" expression                                          -- placeholder function
        | if-expr
        | "while" conditions block

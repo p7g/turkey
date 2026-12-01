@@ -494,8 +494,8 @@ Precisely, a line break is a separator when all three of these hold:
    name, a literal, `)`, `]`, `}`, `return`, `break`, `continue`, `?`, or
    `!`.
 2. **The token after it can start a statement**: an identifier, a constructor
-   name, a literal, `(`, `[`, `{`, `-`, `!`, `..`, `\`, or one of the keywords
-   `class`, `continue`, `break`, `do`, `for`, `foreign`, `fun`, `if`,
+   name, a literal, `(`, `[`, `{`, `-`, `!`, `..`, `\`, `?`, or one of the
+   keywords `class`, `continue`, `break`, `do`, `for`, `foreign`, `fun`, `if`,
    `import`, `instance`, `let`, `loop`, `match`, `module`, `return`, `type`,
    `var`, `while`.
 3. **The innermost bracket around it is not `(` or `[`.** Inside parentheses
@@ -545,6 +545,9 @@ break changes the meaning of a program:
   included, continues the line before it.
 * A line that starts with `(` or `[` begins a new statement. It is not a call
   or an index applied to the line before.
+* A line that starts with `?` begins a new statement, which starts with a
+  [hole](expressions.md#holes). So a postfix [`?`](do-notation.md) must be on
+  the same line as its operand.
 * A line that ends in `!` ends the statement there, because a postfix
   [`!`](do-notation.md#unwrapping-with-) can end one. So a prefix `!` must
   be on the same line as its operand:

@@ -4,7 +4,7 @@ Almost everything in a Turkey function body is an expression, including
 blocks, `if`, `match` and the loops, which are covered in [Statements and
 control flow](statements.md). This chapter covers the rest: operators,
 function calls, field access, projection, indexing, record construction,
-tuples, array literals, and type annotations.
+tuples, array literals, type annotations, and holes.
 
 ## Evaluation order
 
@@ -1063,6 +1063,44 @@ fun main() {
 ["Ada"]
 3.0
 ```
+
+## Holes
+
+**Syntax**
+
+```ebnf
+hole ::= "?"
+```
+
+A `?` where an expression belongs is a *hole*: a placeholder for an
+expression not written yet. A program with a hole does not compile. Instead,
+for each hole, the compiler reports the type the missing expression must
+have, with a note for each local variable in scope there, giving its type.
+Every hole in the program is reported, not only the first.
+
+<!-- error: this hole needs a value of type 'Float' -->
+```kotlin
+type Shape = Circle(Float) | Square(Float)
+
+fun area(shape) = match shape {
+    Circle(r) -> ?
+    Square(side) -> side * side
+}
+```
+
+The compiler reports that the hole needs a `Float`, because the other arm is
+one, and notes that `shape` is a `Shape` and `r` is a `Float`. A hole has
+whatever type its surroundings give it. Where nothing decides that type, the
+report names a type variable, such as `a`.
+
+> **For readers new to this:** a hole is sometimes called a *typed hole*.
+> Write `?` where you are unsure what goes, and the compiler tells you what
+> type fits there and what is in scope to build it from.
+
+A `?` after an expression is the [`?` operator](do-notation.md), and a `?`
+where an expression starts is a hole: `f(?)` passes a hole to `f`, and `f()?`
+applies `?` to `f()`. A line that starts with `?` starts a new statement
+([Line breaks](lexical.md#line-breaks-and-semicolons)).
 
 ## Variables and constructors
 

@@ -389,20 +389,19 @@ fun freshCell(g : Generator) -> VarCell {
 -- -- the program -------------------------------------------------------------------
 
 --- Build the constraint of a component of modules -- modules that import each
---- other, or one module that imports none of its importers -- and their
---- evaluation order. Each module comes with its name, which owns its classes
---- and instances for the orphan rule. Everything else is already qualified by
---- module, so the component's declarations are generated as one program: its
---- types declared together, and its bindings grouped by what they use whichever
---- module they are in.
+--- other, or one module that imports none of its importers -- and return it
+--- with their top-level items in written order, module by module, which is
+--- what `evaluationOrder` takes. Each module comes with its name, which owns
+--- its classes and instances for the orphan rule. Everything else is already
+--- qualified by module, so the component's declarations are generated as one
+--- program: its types declared together, and its bindings grouped by what they
+--- use whichever module they are in.
 ---
---- The evaluator reuses that order, so a binding is always initialized before
---- anything that reads it. The constraint has the same shape: one binder per
---- binding group, in that order. They follow one another rather than nest,
---- because a top-level binder's names outlive it: the solver also writes them
---- to its top-level environment, which every later group looks names up
---- through. So the constraint is as deep as one group, not as deep as the
---- module is long.
+--- The constraint has one binder per binding group, dependencies first. They
+--- follow one another rather than nest, because a top-level binder's names
+--- outlive it: the solver also writes them to its top-level environment, which
+--- every later group looks names up through. So the constraint is as deep as
+--- one group, not as deep as the module is long.
 fun generate(g : Generator, modules : Vec (String, Program)) -> (Vec Stmt, Constraint) {
 	-- Until `solve` is done, an instance derived now is checked.
 	g.classes.open = True
@@ -539,7 +538,6 @@ fun generate(g : Generator, modules : Vec (String, Program)) -> (Vec Stmt, Const
 	}
 
 	let groups = Vec.new(8)
-	let ordered = Vec.new(16)
 	bindSignatures(g, items)
 	for component in Deps.sccs(graph) {
 		let group = Vec.new(len(component))
@@ -557,7 +555,6 @@ fun generate(g : Generator, modules : Vec (String, Program)) -> (Vec Stmt, Const
 		if !checkGroupRecursion(group, Vec.sort(boundNames), component, graph, named) {
 			Vec.push(groups, (group, guessedGroupAdvice(group, component, graph, named)))
 		}
-		for item in group { Vec.push(ordered, item) }
 	}
 
 	-- Each group is a unit of diagnostics, as it is when solved: one wrong
@@ -579,7 +576,7 @@ fun generate(g : Generator, modules : Vec (String, Program)) -> (Vec Stmt, Const
 	-- otherwise free.
 	genMethodBodies(g, classDecls, instDecls)
 	let _ = genDerived(g)
-	(ordered, pop(g))
+	(items, pop(g))
 }
 
 -- Emits the ambiguity check (`C.checkAmbiguity`) of each class method's
@@ -754,8 +751,31 @@ fun evaluationOrder(g : Generator, items : Vec Stmt) -> Vec Stmt {
 		Map.put(graph, instanceKey(inst), whole)
 		Map.put(nodeNames, instanceKey(inst), (described, None))
 	}
+	-- The walk starts from the items in written order and visits a node's
+	-- successors by `firstItem`, so the bindings an item needs are
+	-- initialized in written order too. A component's members are sorted
+	-- only to name them in a stable order: a component of more than one
+	-- node holds functions alone, or is reported below.
+	let starts = Vec.new(len(graph))
+	for var i = 0; i < len(items); i = i + 1 { Vec.push(starts, "item" + Int.toString(i)) }
+	for (key, _) in Map.entries(graph) {
+		if !Map.contains(byKey, key) { Vec.push(starts, key) }
+	}
+	let first = firstItems(graph, len(items))
+	let components = Vec.new(len(graph))
+	Deps.components(
+		Vec.toArray(starts),
+		fun(key) {
+			let next = Array.filter(
+				Set.elements(Map.getOr(graph, key, Set.new())),
+				Map.contains(graph, _),
+			)
+			Array.sortByKey(next, fun(k) = Map.getOr(first, k, len(items)))
+		},
+		fun(component) = Vec.push(components, Vec.sort(component)),
+	)
 	let out = Vec.new(len(items))
-	for component in Deps.sccs(graph) {
+	for component in components {
 		let group = Vec.new(len(component))
 		let names = Vec.new(len(component))
 		for key in component {
@@ -787,6 +807,44 @@ fun evaluationOrder(g : Generator, items : Vec Stmt) -> Vec Stmt {
 			)
 		}
 		for item in group { Vec.push(out, item) }
+	}
+	out
+}
+
+-- Returns, for each node of `evaluationOrder`'s graph, the index of the
+-- first-written item among the node itself and what it reaches through
+-- instance and method nodes: an item's own index, and for an instance or
+-- method node the least over its successors. A node that reaches no item has
+-- none. An item's own dependencies do not count, since its walk initializes
+-- them before it whatever its rank.
+fun firstItems(graph : Map String (Set.Set String), count : Int) -> Map String Int {
+	let out = Map.new()
+	for var i = 0; i < count; i = i + 1 { Map.put(out, "item" + Int.toString(i), i) }
+	-- The instance and method nodes alone, whose components come out
+	-- dependencies first, so each successor's rank is known by the time a
+	-- component needs it. Every node of a component reaches what the others
+	-- do, so they share one rank.
+	let others = Map.new()
+	for (key, edges) in Map.entries(graph) {
+		if !Map.contains(out, key) { Map.put(others, key, edges) }
+	}
+	for component in Deps.sccs(others) {
+		var least : Option Int = None
+		for key in component {
+			for next in Set.elements(Map.getOr(graph, key, Set.new())) {
+				if let Some(i) = Map.get(out, next) {
+					least = Some(
+						match least {
+							Some(l) -> if i < l { i } else { l }
+							None    -> i
+						},
+					)
+				}
+			}
+		}
+		if let Some(i) = least {
+			for key in component { Map.put(out, key, i) }
+		}
 	}
 	out
 }

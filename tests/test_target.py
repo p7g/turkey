@@ -124,6 +124,19 @@ def test_wasm_reaches_no_unsupported_call(tmp_path: Path, source: str) -> None:
     assert b"unsupported on wasm32-wasi" not in lowered.stdout
 
 
+def test_wasm_reaches_the_unsupported_call_a_lookup_makes(tmp_path: Path) -> None:
+    """A program that looks a name up on wasm32-wasi is the one that reaches
+    the panic: the system resolver is built by the lookup, not by importing
+    `Net`, so the test above sees no panic in a program that only imports it."""
+    path = tmp_path / "Main.gob"
+    path.write_text("import Net\n\nfun main() { print(Net.lookupUnbounded(\"localhost\")) }\n",
+                    encoding="utf-8")
+    lowered = _boot("build", "--target", "wasm32-wasi", "--dump", "ssa",
+                    "-o", str(tmp_path / "out.wasm"), str(path))
+    assert lowered.returncode == 0, lowered.stderr.decode()
+    assert b"unsupported on wasm32-wasi" in lowered.stdout
+
+
 def test_target_without_a_value_is_refused() -> None:
     result = _boot("check", str(SOURCE), "--target")
     assert result.returncode == 2

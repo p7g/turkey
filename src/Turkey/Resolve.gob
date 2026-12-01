@@ -116,6 +116,9 @@ type R = R {
 	-- `x as y`, writes that name, by the name. Empty unless `defs` is
 	-- recording.
 	var renames : Map String Span
+	-- The name the module is loaded under, which begins the internal name of
+	-- each of its declarations.
+	moduleName : String
 }
 
 --- `operators` is the table `operators` makes, and `binders` the one `declare`
@@ -134,6 +137,7 @@ fun program(m : Module, operators : Map String (Group, String), binders : Binder
 		typeVars       = Map.new()
 		qualifierSites = Map.new()
 		renames        = Map.new()
+		moduleName     = m.name
 	}
 	if r.defs.recording {
 		r.qualifierSites = qualifierSites(m)
@@ -1261,9 +1265,14 @@ fun noteName(r : R, outer : Span, written : String, target : Target, internal : 
 -- reads, and its last component the declaration.
 fun noteWritten(r : R, where : Span, written : String, target : Target, internal : String) -> Unit {
 	-- A name an import brings under another name means where the import
-	-- writes that name, unless the module declares the name itself.
+	-- writes that name, unless the module declares the name itself. What the
+	-- name means may be declared under the same name elsewhere, and reach
+	-- here through another module's rename, so only the declaring module
+	-- tells the two apart.
 	if let Some(at) = Map.get(r.renames, written) {
-		if shortName(internal) != written { return note(r, where, written, ToSpan(at)) }
+		if Prelude.moduleOf(internal) != Some(r.moduleName) {
+			return note(r, where, written, ToSpan(at))
+		}
 	}
 	let Some((qualifier, means)) = qualifierOf(r, written, internal) else {
 		return note(r, where, written, target)
@@ -1288,8 +1297,12 @@ fun qualifierOf(r : R, written : String, internal : String) -> Option (String, T
 		if let Some(modules) = Map.get(r.scope.qualifiers, prefix) {
 			if len(modules) == 0 { return None }
 			let m = readThrough(modules, shortName(written), internal)
-			for (name, at) in Map.getOr(r.qualifierSites, prefix, []) {
-				if name == m.name || name == "" { return Some((prefix, ToSpan(at))) }
+			let sites = Map.getOr(r.qualifierSites, prefix, [])
+			for (name, at) in sites {
+				if name == m.name { return Some((prefix, ToSpan(at))) }
+			}
+			for (name, at) in sites {
+				if name == "" { return Some((prefix, ToSpan(at))) }
 			}
 			return Some((prefix, fileOf(m)))
 		}
@@ -1331,10 +1344,12 @@ fun shortName(name : String) -> String {
 
 -- Where each qualifier that `m`'s import lines declare is written, with the
 -- name of the module it reads there: an import's alias, and each new name
--- `module Q as R` gives a qualifier, which reads whatever `Q` does and is
--- paired with no module name. Two imports may share an alias, so a qualifier
--- may have several sites. A qualifier that is an import's own module name
--- declares nothing, and means the module's file.
+-- `module Q as R` gives a qualifier, which reads the modules `Q` does in the
+-- imported module's exports. A site whose modules cannot be found is paired
+-- with no module name, and is chosen only when no other site matches. Two
+-- imports may share an alias, so a qualifier may have several sites. A
+-- qualifier that is an import's own module name declares nothing, and means
+-- the module's file.
 fun qualifierSites(m : Module) -> Map String (Vec (String, Span)) {
 	let out = Map.new()
 	let add = fun(qualifier, site) = match Map.get(out, qualifier) {
@@ -1351,11 +1366,25 @@ fun qualifierSites(m : Module) -> Map String (Vec (String, Span)) {
 				entry.rename,
 				entry.renameSpan,
 			) {
-				if to != "_" { add(to, ("", at)) }
+				if to != "_" {
+					let from = Map.getOr(m.imported, imp.name, imp.name)
+					let read = qualifiedModules(m, from, entry.item.name)
+					for q in read { add(to, (q.name, at)) }
+					if len(read) == 0 { add(to, ("", at)) }
+				}
 			}
 		}
 	}
 	out
+}
+
+-- The modules that the qualifier `q` in the exports of the module `from`,
+-- one that `m` imports, reads.
+fun qualifiedModules(m : Module, from : String, q : String) -> Vec Module {
+	for found in Modules.reachable(m.scope) {
+		if found.name == from { return Map.getOr(found.exports.qualifiers, q, []) }
+	}
+	[]
 }
 
 -- Where each name that `p`'s import lists bring under another name, `x as
@@ -1555,12 +1584,15 @@ fun listItem(
 	if item.qualifier {
 		let modules = Map.getOr(scope.qualifiers, item.name, [])
 		if len(modules) == 0 { return }
-		-- A qualifier two imports share is exported once, and means both.
+		-- A `module` item must name one module, so its qualifier is
+		-- declared by one import at most.
 		let declared = Map.getOr(sites, item.name, [])
-		for (_, at) in declared { found(out, item.nameSpan, item.name, at) }
-		if len(declared) == 0 {
-			found(out, item.nameSpan, item.name, Source.span(modules[0].file, 1, 1))
+		let means = if len(declared) > 0 {
+			declared[0].1
+		} else {
+			Source.span(modules[0].file, 1, 1)
 		}
+		found(out, item.nameSpan, item.name, means)
 		for entry in Option.unwrapOr(item.list, []) {
 			listItem(binders, entry.item, modules[0].exports, Map.new(), out)
 		}

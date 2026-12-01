@@ -64,6 +64,13 @@ PROGRAMS: dict[str, tuple[dict[str, str | bytes], str, bool, bool]] = {
     "evaluation_order_error": (
         {"Main.gob": "let a : Int = b + 1\nlet b : Int = a\n\nfun main() { print(a) }\n"},
         "Main.gob", True, False),
+    # A construct desugaring refuses, in the second of two functions that hold
+    # a `?`, so the first is translated before the compile stops.
+    "unsupported": (
+        {"Main.gob": "fun g(o : Option Int) -> Option Int {\n\tlet a = o?\n\tSome(a + 1)\n}\n\n"
+                     "fun f(o : Option Int) -> Option Int {\n\tprint([return Some(o?)])\n"
+                     "\tSome(1)\n}\n\nfun main() { print(f(g(Some(1)))) }\n"},
+        "Main.gob", False, False),
     # A `main` that is not an entry point.
     "main_error": ({"Main.gob": "fun main() -> Int = 1\n"}, "Main.gob", True, False),
     # A finding of the checks, which does not fail the check.
@@ -204,3 +211,19 @@ def test_the_declaration_dump_stops_on_an_error(tmp_path: Path) -> None:
     assert result.stderr == (
         "Main.gob:1:12: type error: 'Option' has kind * -> *, but a type of kind * is "
         "needed here\n")
+
+
+def test_a_refusal_stops_before_the_next_module(tmp_path: Path) -> None:
+    # `Main` imports `Refused`, so `Refused` is resolved and desugared first,
+    # and its refusal stops the compile before `Main`'s own error is found.
+    programs = {
+        "refused_then_unresolved": (
+            {"Main.gob": "import Refused\n\nfun main() { print(nowhere(Refused.f(Some(1)))) }\n",
+             "Refused.gob": "export (f)\n\nfun f(o : Option Int) -> Option Int {\n"
+                            "\tprint([return Some(o?)])\n\tSome(1)\n}\n"},
+            "Main.gob", False, False),
+    }
+    compare(tmp_path, REPO_ROOT / "lib", programs)
+    output = checked_alone(tmp_path, REPO_ROOT / "lib", "refused_then_unresolved/Main.gob")
+    assert "unsupported" in output
+    assert "nowhere" not in output

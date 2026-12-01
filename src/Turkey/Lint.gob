@@ -19,6 +19,7 @@ export (
 	Levels(..),
 	defaultLevels,
 	levelOf,
+	withRun,
 	begin,
 	claim,
 	owned,
@@ -62,6 +63,7 @@ export (
 --- code, it
 --- covers the findings that begin on its line.
 
+import ScopedValue (ScopedValue)
 import Data.Set as Set
 import System.Env as Env
 import System.File as File
@@ -223,25 +225,50 @@ fun levelOf(levels : Levels, c : Check) -> Level =
 
 -- -- running ------------------------------------------------------------------------
 --
--- One run for the process at a time, which `begin` resets: a compile loads
--- its modules a long way below the driver, and the front end runs on one
--- thread. Two compiles running at once would share it.
+-- One run per compile, bound by `withRun` and reset by `begin`: a compile
+-- loads its modules a long way below the driver, so the run is reached
+-- through a scoped value rather than passed. The front end, which claims
+-- modules and holds findings, runs on one thread, so no two threads write
+-- the record at once.
+type Run = Run {
+	-- The levels `begin` was given.
+	var levels : Levels
+	-- The modules claimed as own code since `begin`, in the order claimed.
+	var own : Vec File
+	-- Their paths.
+	var ownPaths : Set.Set String
+	-- What the syntactic checks found, held for `runTyped` to hand on with
+	-- its own findings, since a program the front end then rejects reports
+	-- none.
+	var held : Vec Reported
+	-- The `expect` directives of the modules claimed, in the order claimed.
+	var expectations : Vec Expectation
+}
 
--- The levels `begin` was given.
-var levels : Levels = defaultLevels()
+let bound : ScopedValue Run = ScopedValue.new()
 
--- The modules claimed as own code since `begin`, in the order claimed.
-var own : Vec File = []
+--- Returns `f()`, run as one compile's lint run: with nothing claimed,
+--- nothing held and every check at its own level, whatever an enclosing or an
+--- earlier run did. Tasks share the run only when the `runScope` that starts
+--- them runs inside `f`.
+fun withRun(f : fun() -> a) -> a {
+	let fresh = Run {
+		levels       = defaultLevels()
+		own          = []
+		ownPaths     = Set.new()
+		held         = []
+		expectations = []
+	}
+	ScopedValue.with(bound, fresh, f)
+}
 
--- Their paths.
-var ownPaths : Set.Set String = Set.new()
-
--- What the syntactic checks found, held for `runTyped` to hand on with its
--- own findings, since a program the front end then rejects reports none.
-var held : Vec Reported = []
-
--- The `expect` directives of the modules claimed, in the order claimed.
-var expectations : Vec Expectation = []
+-- The running compile's lint run. A function that reads it more than once
+-- takes it once into a local, since `ScopedValue.get` walks the bindings
+-- each time.
+fun current() -> Run = match ScopedValue.get(bound) {
+	Some(r) -> r
+	None    -> error("internal error: a lint run outside 'Lint.withRun'")
+}
 
 -- One `expect` directive: the checks it names, the text whose findings of
 -- theirs it removes, and the names that have removed one.
@@ -250,24 +277,26 @@ type Expectation = Expectation { names : Vec Arg, scope : Span, met : Set.Set St
 --- Starts a run whose checks report at `given`: forgets every module claimed
 --- and every finding held.
 fun begin(given : Levels) -> Unit {
-	levels = given
-	own = []
-	ownPaths = Set.new()
-	held = []
-	expectations = []
+	let lint = current()
+	lint.levels = given
+	lint.own = []
+	lint.ownPaths = Set.new()
+	lint.held = []
+	lint.expectations = []
 }
 
 --- Makes `f` own code for this run, with `directives`, the directives in it.
 --- Call it before anything rewrites `f.program`, since what an `expect`
 --- covers is found in the tree as written.
 fun claim(f : File, directives : Vec Directive) -> Unit {
-	Vec.push(own, f)
-	Set.add(ownPaths, f.path)
+	let lint = current()
+	Vec.push(lint.own, f)
+	Set.add(lint.ownPaths, f.path)
 	if len(directives) == 0 { return }
 	let (coverable, all) = nodeSpans(f)
 	for d in directives {
 		let Expect(names) = d.kind
-		Vec.push(expectations, Expectation {
+		Vec.push(lint.expectations, Expectation {
 			names = names
 			scope = scopeOf(d, coverable, all)
 			met   = Set.new()
@@ -398,17 +427,18 @@ fun unexpected(registry : Array Check, name : String) -> Option String =
 	}
 
 --- Returns every module claimed since `begin`.
-fun owned() -> Vec File = own
+fun owned() -> Vec File = current().own
 
 --- Returns whether the module at `path` has been claimed since `begin`.
-fun isOwn(path : String) -> Bool = Set.contains(ownPaths, path)
+fun isOwn(path : String) -> Bool = Set.contains(current().ownPaths, path)
 
 --- Runs every `BeforeDesugar` check of `registry` on `f`, and holds what
 --- they find.
 fun runSyntactic(registry : Array Check, f : File) -> Unit {
+	let lint = current()
 	for c in registry {
 		if let BeforeDesugar(run) = c.tier {
-			if runs(c) { collect(c, run(f), held) }
+			if runs(lint, c) { collect(lint, c, run(f), lint.held) }
 		}
 	}
 }
@@ -418,18 +448,19 @@ fun runSyntactic(registry : Array Check, f : File) -> Unit {
 --- what `expect` directives remove, and with the `Expectations` check's
 --- findings.
 fun runTyped(registry : Array Check, types : TypeTable) -> Vec Reported {
-	let found = held
-	held = []
-	for f in own {
+	let lint = current()
+	let found = lint.held
+	lint.held = []
+	for f in lint.own {
 		for c in registry {
 			if let AfterChecking(run) = c.tier {
-				if runs(c) { collect(c, run(f, types), found) }
+				if runs(lint, c) { collect(lint, c, run(f, types), found) }
 			}
 		}
 	}
-	let out = Vec.filter(found, fun(r) = !removed(r))
+	let out = Vec.filter(found, fun(reported) = !removed(lint, reported))
 	for c in registry {
-		if let Expectations = c.tier { unmet(c, out) }
+		if let Expectations = c.tier { unmet(lint, c, out) }
 	}
 	out
 }
@@ -437,10 +468,10 @@ fun runTyped(registry : Array Check, types : TypeTable) -> Vec Reported {
 -- Whether an `expect` removes `r`, and if one does, marks its name met. Of
 -- the `expect`s that cover `r` and name its check, the innermost removes it:
 -- the one whose text begins last, and of those, ends first.
-fun removed(r : Reported) -> Bool {
+fun removed(lint : Run, r : Reported) -> Bool {
 	let at = r.finding.span
 	var by = None
-	for e in expectations {
+	for e in lint.expectations {
 		if e.scope.file != at.file || !Iter.any(e.names, _.text == r.check) { continue }
 		if Source.before(at.line, at.col, e.scope.line, e.scope.col)
 				|| !Source.before(at.line, at.col, e.scope.endLine, e.scope.endCol) {
@@ -470,10 +501,10 @@ fun inside(a : Span, b : Span) -> Bool =
 
 -- Adds a finding of `c`, the `Expectations` check, to `out` for each name
 -- of each `expect` that removed nothing.
-fun unmet(c : Check, out : Vec Reported) -> Unit {
-	let level = levelOf(levels, c)
+fun unmet(lint : Run, c : Check, out : Vec Reported) -> Unit {
+	let level = levelOf(lint.levels, c)
 	if let Allow = level { return }
-	for e in expectations {
+	for e in lint.expectations {
 		for name in e.names {
 			if Set.contains(e.met, name.text) { continue }
 			Vec.push(out, Reported {
@@ -495,16 +526,17 @@ fun unmet(c : Check, out : Vec Reported) -> Unit {
 -- suite checks fixes, so that its fixes are checked too, or when an `expect`
 -- names it, so that the `expect` is met. Its findings are then kept at
 -- `Allow`, which reports and fixes nothing.
-fun runs(c : Check) -> Bool = match levelOf(levels, c) {
-	Allow -> checkingFixes() || Iter.any(expectations, fun(e) = Iter.any(e.names, _.text == c.name))
-	_     -> True
+fun runs(lint : Run, c : Check) -> Bool = match levelOf(lint.levels, c) {
+	Allow -> checkingFixes()
+		|| Iter.any(lint.expectations, fun(e) = Iter.any(e.names, _.text == c.name))
+	_ -> True
 }
 
 -- Keeps the findings of `c` that are in own code.
-fun collect(c : Check, found : Vec Finding, into : Vec Reported) -> Unit {
-	let level = levelOf(levels, c)
+fun collect(lint : Run, c : Check, found : Vec Finding, into : Vec Reported) -> Unit {
+	let level = levelOf(lint.levels, c)
 	for f in found {
-		if isOwn(f.span.file) {
+		if Set.contains(lint.ownPaths, f.span.file) {
 			Vec.push(into, Reported { check = c.name, level = level, finding = f })
 		}
 	}
@@ -644,7 +676,7 @@ fun rewrite(fixes : Vec (String, Fix)) -> Either String Unit {
 			}
 		}
 	}
-	for f in own {
+	for f in current().own {
 		let edits = match Map.get(byFile, f.path) {
 			Some(edits) -> edits
 			None        -> continue

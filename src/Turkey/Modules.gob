@@ -420,8 +420,12 @@ type Loader = Loader {
 	--- The working directory when the loader was made, which a relative
 	--- document name and a relative search root are taken against.
 	directory : Option String
-	--- The entry's absolute path, as `documentPath` gives it, if it has one.
-	var entryPath : Option String
+	--- The entry's absolute path and source, when the entry has to be found by
+	--- path: when documents are open, or the entry is named by a URI. Otherwise
+	--- the entry is only compared by its spelling, as it is for a program read
+	--- from disk alone.
+	var entryPath   : Option String
+	var entrySource : Option Source
 }
 
 -- A module the walk has read, whose component is not finished.
@@ -435,6 +439,10 @@ type Opened = Opened {
 	parsedWith : Int
 }
 
+--- Returns a loader that looks for modules under `search`: the program's
+--- directories first, and the shipped library last. It holds no document yet
+--- (`openDocument`), and reads each module once, so a caller makes a new loader
+--- for each check.
 fun newLoader(search : Array String) -> Loader = Loader {
 	search       = search
 	own          = programRoots(search)
@@ -451,6 +459,7 @@ fun newLoader(search : Array String) -> Loader = Loader {
 	documents    = Map.new()
 	directory    = Env.currentDirectory()
 	entryPath    = None
+	entrySource  = None
 }
 
 --- Registers `text` as the text of the document `name`, which the loader reads
@@ -467,6 +476,8 @@ fun newLoader(search : Array String) -> Loader = Loader {
 --- the result is `False`. Such a document, `untitled:` say, reaches the loader
 --- only as the entry given to `loadEntry`, and is never imported.
 --- Registering a path again replaces the text, whatever name it had before.
+--- The entry given to `loadEntry` is read from the source it is given, even
+--- when its own path is also a document with other text.
 ---
 --- A name that is a relative path, and a relative search root, are taken
 --- against the working directory that was current when the loader was made,
@@ -589,9 +600,13 @@ fun cleanPath(path : String) -> String {
 fun loadEntry(l : Loader, source : Source, name : String) -> Module {
 	l.entry = source.name
 	-- The entry is a document too, with the text it was given, so that a module
-	-- that imports its file finds it, saved or not, and is refused.
-	l.entryPath = pathIn(l.directory, source.name)
-	if let Some(path) = l.entryPath { Map.put(l.documents, path, source) }
+	-- that imports its file finds it, saved or not, and is refused. A program
+	-- read from disk alone has nothing to find by path, and keeps its
+	-- comparison by spelling.
+	if len(l.documents) > 0 || hasScheme(source.name) {
+		l.entryPath = pathIn(l.directory, source.name)
+		l.entrySource = Some(source)
+	}
 	Deps.components(
 		[name],
 		fun(n) = read(l, n, if n == name { Some(source) } else { None }),
@@ -744,8 +759,10 @@ fun resolvePath(l : Loader, module_ : String) -> (String, Bool, Option String) {
 
 -- Returns the open document whose path is `file`, if the caller opened one.
 fun documentAt(l : Loader, file : String) -> Option Source {
-	if len(l.documents) == 0 { return None }
+	if len(l.documents) == 0 && Option.isNone(l.entryPath) { return None }
 	let path = absolute(l, file)?
+	-- The entry wins over a document of the same path.
+	if l.entryPath == Some(path) { return l.entrySource }
 	Map.get(l.documents, path)
 }
 
@@ -859,10 +876,10 @@ fun foldCase(s : String) -> String {
 -- without the `./` that may have come with it.
 fun isEntryFile(l : Loader, file : String) -> Bool {
 	if withoutDot(file) == withoutDot(l.entry) { return True }
-	match (pathIn(l.directory, file), l.entryPath) {
-		(Some(a), Some(b)) -> a == b
-		_                  -> False
+	if let Some(entry) = l.entryPath {
+		return pathIn(l.directory, file) == Some(entry)
 	}
+	False
 }
 
 fun withoutDot(path : String) -> String = Option.unwrapOr(String.stripPrefix(path, "./"), path)

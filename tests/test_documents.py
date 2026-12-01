@@ -23,6 +23,7 @@ from tests import bootc, toolchain
 
 DRIVER = """\
 import System.Env as Env
+import System.File as File
 import Turkey.Diag as Diag
 import Turkey.Modules as Modules
 import Turkey.Source (Source(..))
@@ -32,7 +33,7 @@ fun main() {
     let mode = args[0]
     let root = args[1]
     let library = Option.unwrapOr(Env.get("TURKEY_LIB"), "")
-    let l = Modules.newLoader([root, library])
+    let l = Modules.newLoader(if mode == "libentry" { [".", root] } else { [root, library] })
     match mode {
         "untitled" -> {
             let _ = Modules.openDocument(
@@ -72,6 +73,27 @@ fun main() {
             let text = "import Helper (h)\\nfun main() = print(h())\\n"
             let _ = Modules.loadEntry(l, Source { name = "file://" + root + "/Tool.gob", text = text }, "Main")
             Diag.stopOnErrors()
+        }
+        "diskonly" -> {
+            let text = "import Tool\\nfun main() = print(1)\\n"
+            let _ = Modules.loadEntry(l, Source { name = "./Tool.gob", text = text }, "Main")
+            Diag.stopOnErrors()
+        }
+        "libentry" -> {
+            -- `args[2]` is the library's own `Data/Vec.gob`, as an absolute path.
+            let text = match File.readText(args[2]) {
+                Right(t) -> t
+                Left(_)  -> error("cannot read " + args[2])
+            }
+            let _ = Modules.loadEntry(l, Source { name = args[2], text = text }, "Main")
+            Diag.stopOnErrors()
+        }
+        "samepath" -> {
+            let _ = Modules.openDocument(l, "file://" + root + "/Main.gob", "this is not a program")
+            let text = "fun main() = print(1)\\n"
+            let m = Modules.loadEntry(l, Source { name = root + "/Main.gob", text = text }, "Main")
+            Diag.stopOnErrors()
+            print(m.text)
         }
         "shadows" -> {
             -- `args[2]` is the entry's text, then come documents as name, text.
@@ -272,3 +294,39 @@ def test_an_unsaved_module_spelled_in_another_case_says_so(
                       document, "export (x)\nfun x() = 1\n")
     assert result.returncode == 1
     assert f"'{document}' differs from its name only in case" in result.stderr, result.stderr
+
+
+def _in(driver: Path, cwd: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [str(driver), *args], capture_output=True, text=True, timeout=60, cwd=cwd,
+        env=dict(os.environ, TURKEY_LIB=str(bootc.REPO_ROOT / "lib")))
+
+
+def test_a_program_read_from_disk_quotes_the_entry_as_it_always_has(
+        driver: Path, tmp_path: Path) -> None:
+    """With no document open, the refusal quotes the file beside the entry
+    without the `./` the entry was named with."""
+    (tmp_path / "Tool.gob").write_text("fun other() = 1\n", encoding="utf-8")
+    result = _in(driver, tmp_path, "diskonly", ".")
+    assert result.returncode == 1
+    assert "'Tool.gob' is the entry module" in result.stderr, result.stderr
+
+
+def test_an_entry_inside_the_library_is_loaded_twice_from_disk(
+        driver: Path, tmp_path: Path) -> None:
+    """With no document open, an entry that is a library file named by an
+    absolute path and a library root named relatively compare by spelling, so
+    the Prelude's import of that file is a second module, not a refusal of the
+    entry. (The entry itself is refused for the library's own imports of
+    `Turkey.*`, which a program may not make.)"""
+    vec = bootc.REPO_ROOT / "lib" / "Data" / "Vec.gob"
+    result = _in(driver, bootc.REPO_ROOT, "libentry", "lib", str(vec))
+    assert "the entry cannot be imported" not in result.stderr, result.stderr
+    assert "is part of the implementation" in result.stderr, result.stderr
+
+
+def test_the_entry_text_wins_over_a_document_of_its_path(
+        driver: Path, tmp_path: Path) -> None:
+    result = _run(driver, "samepath", str(tmp_path))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "fun main() = print(1)\n\n"

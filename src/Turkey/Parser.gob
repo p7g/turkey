@@ -58,8 +58,8 @@ type P = P {
 
 --- Returns the program `source` holds, read knowing the type names `known`
 --- besides its own. A lex or parse error stops the compile (`Diag.stop`), and
---- what is returned then is a placeholder that holds nothing of `source`: the
---- caller checks `Diag.stopped` before it reads it.
+--- the program returned then ends in a `DError` for the declaration the error
+--- is in, or for the whole file after a lex error.
 fun parse(source : Source, known : Vec String) -> Program {
 	let lexed = Lexer.tokenize(source)
 	let toks = lexed.tokens
@@ -83,7 +83,7 @@ fun parse(source : Source, known : Vec String) -> Program {
 	}
 	-- A lex error leaves tokens that need not end in an EOF, and nothing to
 	-- parse.
-	if Diag.stopped() { return missingProgram(p) }
+	if Diag.stopped() { return unlexedProgram(p) }
 	parseProgram(p)
 }
 
@@ -198,12 +198,16 @@ fun isOperatorRun(tok : Token) -> Bool = match tok.kind {
 -- errors it finds there are only the first one seen again, so they are
 -- dropped.
 --
--- A site returns `fallback` at once when the code after it relies on the
--- error's condition being false, such as an index into a list it found
--- empty, and otherwise goes on, since the cursor is at end of input either
--- way. A fallback is any value of the right type that leads its caller to no
--- panic: the program `parse` returns after a stop is never read, and the
--- `missing` functions below make the fallback nodes.
+-- `parseProgram` keeps nothing of the declaration the parse stopped in: it
+-- becomes a `DError`. So a fallback is never seen outside the parser, and a
+-- site may return any value of the right type that leads its caller to no
+-- panic. A site returns at once when the code after it relies on the error's
+-- condition being false, such as an index into a list it found empty, and
+-- otherwise goes on, since the cursor is at end of input either way.
+--
+-- A loop added to the parser must test `inside`, or stop at a token that end
+-- of input is not, or have every site in it return: a stopped parse reads
+-- end of input from then on, and nothing else ends the loop.
 fun oops(p : P, message : String, where : Span, fallback : a) -> a {
 	if !p.stopped {
 		p.stopped = True
@@ -221,18 +225,6 @@ fun fatal(p : P, message : String, where : Span) -> a =
 -- `closer`, and the parse has not stopped. A stopped parse is at end of input,
 -- which ends no such list by itself.
 fun inside(p : P, closer : String) -> Bool = !p.stopped && !at(p, closer)
-
--- The fallbacks `oops` returns for a node: one of the right type, spanning
--- `where`. Never kept.
-fun missingExpr(p : P, where : Span) -> Expr = exprNode(p, where, EHole)
-
-fun missingPat(p : P, where : Span) -> Pat = patNode(p, where, PWild)
-
-fun missingType(p : P, where : Span) -> Type = Type {
-	id   = freshId(p)
-	span = where
-	kind = TETuple([])
-}
 
 -- Returns how a message names a token: as the user wrote it, in quotes. A
 -- string or character literal carries its own quotes, a keyword says it is
@@ -352,62 +344,34 @@ let patternStart = ["INT", "FLOAT", "STRING", "STRING_START", "CHAR", "IDENT", "
 fun parseProgram(p : P) -> Program {
 	let s = cur(p).span
 	skipNewlines(p)
+	let imports = Vec.new(4)
+	let decls = Vec.new(16)
 	-- The export declaration comes first, so that what a module offers is the
 	-- first thing its reader sees.
 	var exportDecl : Option ExportDecl = None
 	if at(p, "export") {
+		let start = cur(p).span
 		exportDecl = Some(parseExportDecl(p))
 		endOfStatement(p)
+		if p.stopped {
+			exportDecl = None
+			Vec.push(decls, DError(close(p, start)))
+		}
 	}
-	let imports = Vec.new(4)
-	let decls = Vec.new(16)
 	skipNewlines(p)
 	while !at(p, "EOF") {
-		if at(p, "import") {
-			Vec.push(imports, parseImport(p))
-		} else if at(p, "type") {
-			Vec.push(decls, DType(parseTypeDecl(p)))
-		} else if at(p, "class") {
-			Vec.push(decls, DClass(parseClassDecl(p)))
-		} else if at(p, "instance") {
-			Vec.push(decls, DInstance(parseInstanceDecl(p)))
-		} else if at(p, "foreign") {
-			parseForeign(p, decls)
-		} else if at(p, "fun") {
-			let s2 = cur(p).span
-			Vec.push(decls, DStmt(mkStmt(p, s2, SFun(parseFunDecl(p, False)))))
-		} else if at(p, "let") || at(p, "var") {
-			Vec.push(decls, DStmt(parseBindingStmt(p)))
-		} else if atInfix(p) {
-			Vec.push(decls, DInfix(parseInfixDecl(p)))
-		} else if at(p, "export") {
-			if Option.isSome(exportDecl) {
-				oops(
-					p,
-					"this file already has an export declaration; " + "merge the two",
-					cur(p).span,
-					(),
-				)
-			}
-			oops(
-				p,
-				"this 'export' comes after an import or declaration; "
-					+ "move it to the top of the file",
-				cur(p).span,
-				(),
-			)
-		} else if at(p, "module") {
-			oops(
-				p,
-				"'module' cannot begin a declaration; write 'export (...)' "
-					+ "to list the module's exports",
-				cur(p).span,
-				(),
-			)
-		} else {
-			oops(p, "expected a top-level declaration, found " + describe(cur(p)), cur(p).span, ())
-		}
+		let start = cur(p).span
+		let kept = Kept { imports = len(imports), decls = len(decls), letElses = len(p.letElses) }
+		parseTopLevel(p, exportDecl, imports, decls)
 		endOfStatement(p)
+		-- What the parse read after it stopped is end of input: EOF tokens,
+		-- empty names, lists cut short. None of it is what the program wrote,
+		-- so nothing made from this declaration is kept. The stop leaves the
+		-- cursor at end of input, so this is the last declaration.
+		if p.stopped {
+			discardFrom(p, kept, imports, decls)
+			Vec.push(decls, DError(close(p, start)))
+		}
 	}
 	Program {
 		span         = close(p, s)
@@ -423,18 +387,93 @@ fun parseProgram(p : P) -> Program {
 	}
 }
 
--- The fallback for a whole program: no declarations.
-fun missingProgram(p : P) -> Program = Program {
-	span         = Source.span(p.file, 1, 1)
-	exportDecl   = None
-	imports      = []
-	decls        = []
-	letElses     = p.letElses
-	labels       = p.labels
-	names        = p.names
-	doStatements = []
-	comments     = p.comments
-	blankLines   = p.blankLines
+-- Reads one import or top-level declaration into `imports` or `decls`.
+fun parseTopLevel(
+	p : P,
+	exportDecl : Option ExportDecl,
+	imports : Vec ImportDecl,
+	decls : Vec Decl,
+) -> Unit {
+	if at(p, "import") {
+		Vec.push(imports, parseImport(p))
+	} else if at(p, "type") {
+		Vec.push(decls, DType(parseTypeDecl(p)))
+	} else if at(p, "class") {
+		Vec.push(decls, DClass(parseClassDecl(p)))
+	} else if at(p, "instance") {
+		Vec.push(decls, DInstance(parseInstanceDecl(p)))
+	} else if at(p, "foreign") {
+		parseForeign(p, decls)
+	} else if at(p, "fun") {
+		let s2 = cur(p).span
+		Vec.push(decls, DStmt(mkStmt(p, s2, SFun(parseFunDecl(p, False)))))
+	} else if at(p, "let") || at(p, "var") {
+		Vec.push(decls, DStmt(parseBindingStmt(p)))
+	} else if atInfix(p) {
+		if let Some(i) = parseInfixDecl(p) { Vec.push(decls, DInfix(i)) }
+	} else if at(p, "export") {
+		if Option.isSome(exportDecl) {
+			oops(
+				p,
+				"this file already has an export declaration; " + "merge the two",
+				cur(p).span,
+				(),
+			)
+		}
+		oops(
+			p,
+			"this 'export' comes after an import or declaration; "
+				+ "move it to the top of the file",
+			cur(p).span,
+			(),
+		)
+	} else if at(p, "module") {
+		oops(
+			p,
+			"'module' cannot begin a declaration; write 'export (...)' "
+				+ "to list the module's exports",
+			cur(p).span,
+			(),
+		)
+	} else {
+		oops(p, "expected a top-level declaration, found " + describe(cur(p)), cur(p).span, ())
+	}
+}
+
+-- How much of the program was kept before a top-level item: the lengths of
+-- the lists the item may add to.
+type Kept = Kept { imports : Int, decls : Int, letElses : Int }
+
+-- Drops what was added after `kept`. The node ids an item recorded in
+-- `labels` and `names` stay, but those maps are read by the id of a node in
+-- the tree, so an entry for a dropped node is never read.
+fun discardFrom(p : P, kept : Kept, imports : Vec ImportDecl, decls : Vec Decl) -> Unit {
+	while len(imports) > kept.imports { let _ = Vec.pop(imports) }
+	while len(decls) > kept.decls { let _ = Vec.pop(decls) }
+	while len(p.letElses) > kept.letElses { let _ = Vec.pop(p.letElses) }
+}
+
+-- What `parse` returns after a lex error: the whole file, as a declaration
+-- that did not parse.
+fun unlexedProgram(p : P) -> Program {
+	let whole = if len(p.lines) == 0 {
+		Source.span(p.file, 1, 1)
+	} else {
+		let last = p.lines[len(p.lines) - 1]
+		Source.endingAt(Source.span(p.file, 1, 1), len(p.lines), String.codePointCount(last) + 1)
+	}
+	Program {
+		span         = whole
+		exportDecl   = None
+		imports      = []
+		decls        = [DError(whole)]
+		letElses     = []
+		labels       = Map.new()
+		names        = Map.new()
+		doStatements = []
+		comments     = []
+		blankLines   = []
+	}
 }
 
 fun endOfStatement(p : P) -> Unit {
@@ -710,15 +749,18 @@ fun startsUpper(name : String) -> Bool = match String.decode(name, String.start(
 fun atInfix(p : P) -> Bool =
 	at(p, "IDENT") && text(cur(p)) == "infix" && Token.kindName(peek(p, 1).kind) == "CONID"
 
-fun parseInfixDecl(p : P) -> InfixDecl {
+-- Returns the declaration, or `None` after a parse error in its group, which
+-- no `Group` can stand for.
+fun parseInfixDecl(p : P) -> Option InfixDecl {
 	step(p)
 	let groupTok = expectWhat(p, "CONID", "a precedence group")
 	let group = match Fixity.groupNamed(text(groupTok)) {
 		Some(g) -> g
-		None -> fatal(
+		None -> return oops(
 			p,
 			"unknown precedence group '" + text(groupTok) + "'; the groups are " + Fixity.groupList,
 			groupTok.span,
+			None,
 		)
 	}
 	skipWhat(p, "(", "'(' before the operator")
@@ -747,14 +789,14 @@ fun parseInfixDecl(p : P) -> InfixDecl {
 			targetTok.span,
 		)
 	}
-	InfixDecl {
+	Some(InfixDecl {
 		span       = close(p, opTok.span)
 		group      = group
 		op         = text(opTok)
 		target     = target
 		written    = target
 		targetSpan = close(p, targetTok.span)
-	}
+	})
 }
 
 -- -- type declarations ---------------------------------------------------------------
@@ -1106,7 +1148,7 @@ fun parseAtype(p : P) -> Type {
 			mkType(p, tok.span, TEFun(params, parseTypeExpr(p)))
 		}
 		"(" -> parseParenType(p, tok)
-		_ -> oops(p, "expected a type, found " + describe(tok), tok.span, missingType(p, tok.span))
+		_   -> fatal(p, "expected a type, found " + describe(tok), tok.span)
 	}
 }
 
@@ -1480,7 +1522,7 @@ fun parseContext(p : P) -> Vec Pred {
 	step(p)
 	let preds = Vec.new(2)
 	loop {
-		Vec.push(preds, parsePredEntry(p))
+		if let Some(pred) = parsePredEntry(p) { Vec.push(preds, pred) }
 		if !eat(p, ",") { break }
 		if at(p, "]") { break }
 	}
@@ -1488,21 +1530,23 @@ fun parseContext(p : P) -> Vec Pred {
 	preds
 }
 
-fun parsePredEntry(p : P) -> Pred {
+-- Returns one entry of a context, or `None` after a parse error: no `Pred`
+-- can stand for an entry that is neither a constraint nor an equality.
+fun parsePredEntry(p : P) -> Option Pred {
 	let s = cur(p).span
 	let written = parseTypeExpr(p)
 	if eat(p, "~") {
 		let other = parseTypeExpr(p)
-		return Pred { span = close(p, s), kind = PEq(written, other) }
+		return Some(Pred { span = close(p, s), kind = PEq(written, other) })
 	}
 	match bareType(written).kind {
 		TECon(name, args) -> {
 			if len(args) == 1 {
-				return Pred { span = close(p, s), kind = PClass(name, args[0]) }
+				return Some(Pred { span = close(p, s), kind = PClass(name, args[0]) })
 			}
-			fatal(p, contextShape, s)
+			oops(p, contextShape, s, None)
 		}
-		_ -> fatal(p, contextShape, s)
+		_ -> oops(p, contextShape, s, None)
 	}
 }
 
@@ -1558,7 +1602,7 @@ fun parseInstanceContext(p : P) -> Vec Pred {
 	if !eat(p, ":") { return [] }
 	let preds = Vec.new(2)
 	loop {
-		Vec.push(preds, parsePredEntry(p))
+		if let Some(pred) = parsePredEntry(p) { Vec.push(preds, pred) }
 		if !eat(p, ",") { break }
 		skipNewlines(p)
 		if at(p, "{") { break }
@@ -1821,12 +1865,7 @@ fun parsePatternAtom(p : P) -> Pat {
 				tok.span,
 			)
 		"(" -> parseParenPattern(p, tok)
-		_ -> oops(
-			p,
-			"expected a pattern, found " + describe(tok),
-			tok.span,
-			missingPat(p, tok.span),
-		)
+		_   -> fatal(p, "expected a pattern, found " + describe(tok), tok.span)
 	}
 }
 
@@ -1985,13 +2024,7 @@ fun parseUnary(p : P) -> Expr {
 	if isOperatorRun(cur(p)) && !at(p, "!") && !at(p, "-") {
 		let hint = splitHint(cur(p))
 		if hint != "" {
-			let found = cur(p)
-			return oops(
-				p,
-				"expected an expression, found " + describe(found) + hint,
-				found.span,
-				missingExpr(p, found.span),
-			)
+			fatal(p, "expected an expression, found " + describe(cur(p)) + hint, cur(p).span)
 		}
 	}
 	if at(p, "!") || at(p, "-") {
@@ -2146,12 +2179,7 @@ fun parseAtom(p : P) -> Expr {
 			step(p)
 			mkExpr(p, tok.span, EContinue)
 		}
-		_ -> oops(
-			p,
-			"expected an expression, found " + describe(tok),
-			tok.span,
-			missingExpr(p, tok.span),
-		)
+		_ -> fatal(p, "expected an expression, found " + describe(tok), tok.span)
 	}
 }
 
@@ -2218,13 +2246,7 @@ fun parseInterp(p : P, tok : Token) -> Expr {
 				let e = mkExpr(p, Source.through(tok.span, next.span), EInterp(pieces, holes))
 				return closeAround(p, e, holes)
 			}
-			-- The loop has no `break`, so the site must return.
-			_ -> return oops(
-				p,
-				"expected '}' to close this hole, found " + describe(next),
-				next.span,
-				missingExpr(p, tok.span),
-			)
+			_ -> fatal(p, "expected '}' to close this hole, found " + describe(next), next.span)
 		}
 	}
 }

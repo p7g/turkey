@@ -1697,19 +1697,23 @@ fun dumpTypes(b : String.Builder, checked : Checked, entry : Modules.Module) -> 
 
 -- Every name the program's own modules write, with the declaration it means:
 -- a line `FILE:L:C-L:C NAME -> FILE:L:C-L:C` each, in order of file and
--- position, where each range ends before its second position. A declaration
--- in the library is named by its path under the library, after `<lib>/`, so
--- that the dump reads the same wherever the library is.
+-- position, where each range ends before its second position. A use at a
+-- punned field ends in ` (pun)`. A declaration in the library is named by its
+-- path under the library, after `<lib>/`, and the text at its span in place
+-- of the position, so that an edit to the library moves no line of the dump
+-- that does not name what was edited.
 fun dumpDefinitions(
 	b : String.Builder,
 	checked : Checked,
 	groups : Vec (Vec Modules.Module),
 ) -> Unit {
-	let modules = Vec.new(8)
+	let modules = []
 	let own = Set.new()
+	let texts = Map.new()
 	for group in groups {
 		for m in group {
 			Vec.push(modules, m)
+			Map.put(texts, m.file, m.text)
 			if !m.library { Set.add(own, m.file) }
 		}
 	}
@@ -1718,17 +1722,38 @@ fun dumpDefinitions(
 		fun(d) = Set.contains(own, d.span.file),
 	)
 	let library = libRoot() + "/"
-	let shown = fun(s : Source.Span) {
-		let file = match String.stripPrefix(s.file, library) {
-			Some(rest) -> "<lib>/" + rest
-			None       -> s.file
+	let at = fun(s : Source.Span) = "${s.file}:${s.line}:${s.col}-${s.endLine}:${s.endCol}"
+	let declared = fun(s : Source.Span) = match String.stripPrefix(s.file, library) {
+		None -> at(s)
+		Some(rest) -> if Source.isEmpty(s) {
+			"<lib>/" + rest
+		} else {
+			"<lib>/" + rest + " '" + textAt(Map.getOr(texts, s.file, ""), s) + "'"
 		}
-		"${file}:${s.line}:${s.col}-${s.endLine}:${s.endCol}"
 	}
-	let key = fun(d : Resolve.Definition) = (d.span.file, d.span.line, d.span.col, d.span.endCol)
+	let key = fun(d : Resolve.Definition) = (
+		d.span.file,
+		d.span.line,
+		d.span.col,
+		d.span.endCol,
+		d.declared.file,
+		d.declared.line,
+		d.declared.col,
+	)
 	for d in Vec.sortByKey(found, key) {
-		String.push(b, shown(d.span) + " " + d.name + " -> " + shown(d.declared) + "\n")
+		let pun = if d.pun { " (pun)" } else { "" }
+		String.push(b, at(d.span) + " " + d.name + " -> " + declared(d.declared) + pun + "\n")
 	}
+}
+
+-- The text of `text` at `s`, a span on one line.
+fun textAt(text : String, s : Source.Span) -> String {
+	let lines = String.lines(text)
+	if s.line < 1 || s.line > len(lines) { return "" }
+	let chars = String.toCodePoints(lines[s.line - 1])
+	let from = min(s.col - 1, len(chars))
+	let to = min(max(s.endCol - 1, from), len(chars))
+	String.fromCodePoints(Array.slice(chars, from, to))
 }
 
 -- What `--types` writes: the inferred type of each top-level binding and

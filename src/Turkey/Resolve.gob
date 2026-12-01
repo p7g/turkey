@@ -50,13 +50,25 @@ export (program, arities, operators, declare, protocolMethod, Definition(..), de
 --- When the binder table's `definitions` is recording, the walk also records
 --- there what each name the program writes means, in every namespace, and
 --- where each declaration's name is written; `definitions` reads it back.
---- An operator means its `infix` declaration. The class method that sugar
---- calls records nothing, because the program writes no name for it: an
---- operator with no `infix` declaration, such as a unary `-`, a bracket, a
---- `for` loop's `iter` and `next`, `?` and `!`. Neither does a name whose
---- meaning needs types: a field read `x.f`, a method call `x.f()`, or the
---- instance that a call of a class method selects. A call of a class method
+--- An operator means its `infix` declaration. A qualifier means the alias, or
+--- the module name, on the import line that introduces it, and a qualifier
+--- no import line writes means the module's file. A call of a class method
 --- means the method's declaration in its class.
+---
+--- These names record nothing:
+---
+--- * The class method that sugar calls, because the program writes no name
+---   for it: an operator with no `infix` declaration, such as a unary `-`, a
+---   bracket, a `for` loop's `iter` and `next`, `?` and `!`.
+--- * A name whose meaning needs types: a field read `x.f`, a method call
+---   `x.f()`, the instance that a call of a class method selects.
+--- * A type variable that no written name binds: one in a function's
+---   signature, an annotation or an instance head, each bound where it first
+---   occurs. So do an associated type's parameter, `type Label d`, which
+---   must be the class's own, and a variable a constructor's bracket binds,
+---   `C[s]`, which has no span to mean.
+--- * The new name an import gives, `x as y`. A use of `y` means `x`'s
+---   declaration.
 
 import Data.Set as Set
 import Turkey.Ast (..)
@@ -97,6 +109,9 @@ type R = R {
 	-- is written: a type's parameters, a class's parameter. Empty elsewhere,
 	-- since a function's type variables are bound by no written name.
 	var typeVars : Map String Span
+	-- Where each qualifier the module's imports introduce is written, as
+	-- `qualifierSites` finds them. Empty unless `defs` is recording.
+	var qualifierSites : Map String Span
 }
 
 --- `operators` is the table `operators` makes, and `binders` the one `declare`
@@ -108,16 +123,18 @@ fun program(
 	binders : Binders.Table,
 ) -> Unit {
 	let r = R {
-		scope     = scope
-		locals    = Vec.new(4)
-		operators = operators
-		binders   = binders
-		owner     = 0
-		defs      = binders.definitions
-		labels    = p.labels
-		names     = p.names
-		typeVars  = Map.new()
+		scope          = scope
+		locals         = Vec.new(4)
+		operators      = operators
+		binders        = binders
+		owner          = 0
+		defs           = binders.definitions
+		labels         = p.labels
+		names          = p.names
+		typeVars       = Map.new()
+		qualifierSites = Map.new()
 	}
+	if r.defs.recording { r.qualifierSites = qualifierSites(p) }
 	-- Each top-level declaration is a unit of diagnostics (`Diag.beginUnit`):
 	-- one undeclared operator in a chain is reported once, not again as a
 	-- precedence error against the placeholder group it was given.
@@ -133,6 +150,9 @@ fun program(
 		}
 		let _ = Diag.endUnit()
 	}
+	-- Nothing after this walk reads them, and they hold an entry per name.
+	p.labels = Map.new()
+	p.names = Map.new()
 }
 
 --- Every module's top-level functions and class methods, by the internal names
@@ -399,8 +419,8 @@ fun typeDecl(r : R, d : TypeDecl) -> Unit {
 			)
 		}
 	}
-	let params = typeVariables(r, d.params, d.paramSpans)
-	r.typeVars = params
+	if r.defs.recording { r.typeVars = typeVariables(d.params, d.paramSpans) }
+	let params = r.typeVars
 	if let Some(a) = d.alias {
 		typeExpr(r, a)
 	}
@@ -416,7 +436,7 @@ fun typeDecl(r : R, d : TypeDecl) -> Unit {
 				}
 			}
 			-- A variable the constructor's bracket binds shadows a parameter.
-			r.typeVars = withoutAll(params, v.binders)
+			if r.defs.recording { r.typeVars = withoutAll(params, v.binders) }
 			context(r, v.context)
 			for a in v.args { typeExpr(r, a) }
 			if let Some(fs) = v.fields {
@@ -424,13 +444,13 @@ fun typeDecl(r : R, d : TypeDecl) -> Unit {
 			}
 		}
 	}
-	r.typeVars = Map.new()
+	if r.defs.recording { r.typeVars = Map.new() }
 }
 
 fun classDecl(r : R, d : ClassDecl) -> Unit {
 	d.name = cls(r, d.name, d.span)
 	declareName(r, r.defs.classes, d.name, d.nameSpan)
-	r.typeVars = typeVariables(r, [d.param], [d.paramSpan])
+	if r.defs.recording { r.typeVars = typeVariables([d.param], [d.paramSpan]) }
 	context(r, d.supers)
 	for meth in d.methods {
 		meth.name = d.name + "." + meth.name
@@ -442,7 +462,7 @@ fun classDecl(r : R, d : ClassDecl) -> Unit {
 		fam.name = d.name + "." + fam.name
 		declareName(r, r.defs.types, fam.name, fam.nameSpan)
 	}
-	r.typeVars = Map.new()
+	if r.defs.recording { r.typeVars = Map.new() }
 }
 
 fun instanceDecl(r : R, d : InstanceDecl) -> Unit {
@@ -582,7 +602,7 @@ fun pattern(r : R, p : Pat) -> Unit = match p.kind {
 		noteNode(r, p.id, name, ToConstructor(target), target)
 		p.kind = PRecord(target, fields, rest)
 		for (label, sub) in fields {
-			noteLabel(r, sub.id, label, target)
+			noteLabel(r, sub.id, label, target, punned(r, sub.id, sub.span))
 			pattern(r, sub)
 		}
 	}
@@ -702,10 +722,14 @@ fun expr(r : R, e : Expr) -> Unit = match e.kind {
 		noteName(r, e.span, name, ToConstructor(target), target)
 		e.kind = ERecord(target, fields)
 		for (label, value) in fields {
-			-- A punned field, `C { x }`, is one name with two meanings, and
-			-- the table keeps the variable's: what the name reads.
-			if !punned(r, value) { noteLabel(r, value.id, label, target) }
+			let pun = punned(r, value.id, value.span)
+			let before = len(r.defs.uses)
+			noteLabel(r, value.id, label, target, pun)
 			expr(r, value)
+			-- The variable a punned field reads is the other use at its label.
+			if pun {
+				for i in Int.range(before, len(r.defs.uses)) { r.defs.uses[i].pun = True }
+			}
 		}
 	}
 	ECall(fn, args) -> {
@@ -1205,13 +1229,13 @@ fun infixDecl(r : R, d : InfixDecl) -> Unit {
 		declareName(r, r.defs.operators, id, firstOf(d.span, String.byteLength(d.op)))
 	}
 	if let Some(id) = Binders.named(r.binders, d.target) {
-		note(r, d.targetSpan, Binders.binderAt(r.binders, id).name, ToBinder(id))
+		noteWritten(r, d.targetSpan, d.written, ToBinder(id), d.target)
 	}
 }
 
 -- Records that `name`, written at `where`, means `target`.
 fun note(r : R, where : Span, name : String, target : Target) -> Unit =
-	Vec.push(r.defs.uses, Use { span = where, name = name, target = target })
+	Vec.push(r.defs.uses, Use { span = where, name = name, target = target, pun = False })
 
 -- Records that `written`, the name of the type or pattern `nodeId`, means
 -- `target`, whose internal name is `internal`. A node the parser did not make
@@ -1232,15 +1256,10 @@ fun noteName(r : R, outer : Span, written : String, target : Target, internal : 
 -- `internal`. A qualified name is two uses: its qualifier means the module it
 -- reads, and its last component the declaration.
 fun noteWritten(r : R, where : Span, written : String, target : Target, internal : String) -> Unit {
-	let Some((qualifier, file)) = qualifierOf(r.scope, written, internal) else {
+	let Some((qualifier, means)) = qualifierOf(r, written, internal) else {
 		return note(r, where, written, target)
 	}
-	note(
-		r,
-		firstOf(where, String.byteLength(qualifier)),
-		qualifier,
-		ToSpan(Source.span(file, 1, 1)),
-	)
+	note(r, firstOf(where, String.byteLength(qualifier)), qualifier, means)
 	let short = match String.rsplitOnce(written, ".") {
 		Some((_, last)) -> last
 		None            -> written
@@ -1248,35 +1267,68 @@ fun noteWritten(r : R, where : Span, written : String, target : Target, internal
 	note(r, lastOf(where, String.byteLength(short)), short, target)
 }
 
--- Returns the longest qualifier `written` begins with that is in `scope`,
--- and the file of the module it means. Of several modules under one
--- qualifier, the one that declares `internal` is the one meant.
-fun qualifierOf(scope : Scope, written : String, internal : String) -> Option (String, String) {
+-- Returns the longest qualifier `written` begins with that is in scope, and
+-- what it means: where an import line of the module writes it, or else, for
+-- a qualifier no import line writes, such as the Prelude's, the file of the
+-- module it reads. Of several modules under one qualifier, the one that
+-- declares `internal` is the one meant.
+fun qualifierOf(r : R, written : String, internal : String) -> Option (String, Target) {
 	var prefix = written
 	while let Some((before, _)) = String.rsplitOnce(prefix, ".") {
 		prefix = before
-		if let Some(modules) = Map.get(scope.qualifiers, prefix) {
+		if let Some(modules) = Map.get(r.scope.qualifiers, prefix) {
+			if let Some(at) = Map.get(r.qualifierSites, prefix) {
+				return Some((prefix, ToSpan(at)))
+			}
 			if len(modules) == 0 { return None }
 			let owner = Prelude.moduleOf(internal)
 			for m in modules {
-				if Some(m.name) == owner { return Some((prefix, m.file)) }
+				if Some(m.name) == owner { return Some((prefix, fileOf(m))) }
 			}
-			return Some((prefix, modules[0].file))
+			return Some((prefix, fileOf(modules[0])))
 		}
 	}
 	None
 }
 
--- Records, for the field `label` of the constructor `con`, the use whose
--- value or pattern is the node `nodeId`.
-fun noteLabel(r : R, nodeId : Int, label : String, con : String) -> Unit = if r.defs.recording {
-	if let Some(at) = Map.get(r.labels, nodeId) { note(r, at, label, ToField(con, label)) }
+-- What a module name means: the start of the module's file.
+fun fileOf(m : Module) -> Target = ToSpan(Source.span(m.file, 1, 1))
+
+-- Where each qualifier the import lines of `p` introduce is written: an
+-- import's alias, or its module name when it has none, and each `module Q`
+-- its list names.
+fun qualifierSites(p : Program) -> Map String Span {
+	let out = Map.new()
+	for imp in p.imports {
+		match (imp.alias, imp.aliasSpan) {
+			(Some(alias), Some(at)) -> Map.put(out, alias, at)
+			_                       -> Map.put(out, imp.name, imp.nameSpan)
+		}
+		for entry in Option.unwrapOr(imp.items, []) {
+			if entry.item.qualifier { Map.put(out, entry.item.name, entry.item.nameSpan) }
+		}
+	}
+	out
 }
 
--- Whether the field value `value` is a punned field's, `C { x }`, whose
--- label and value are one name.
-fun punned(r : R, value : Expr) -> Bool = match Map.get(r.labels, value.id) {
-	Some(at) -> at.line == value.span.line && at.col == value.span.col
+-- Records, for the field `label` of the constructor `con`, the use whose
+-- value or pattern is the node `nodeId`, and whether the field is punned.
+fun noteLabel(r : R, nodeId : Int, label : String, con : String, pun : Bool) -> Unit =
+	if r.defs.recording {
+		if let Some(at) = Map.get(r.labels, nodeId) {
+			Vec.push(r.defs.uses, Use {
+				span   = at
+				name   = label
+				target = ToField(con, label)
+				pun    = pun
+			})
+		}
+	}
+
+-- Whether the field whose value or pattern is the node `nodeId`, spanned by
+-- `where`, is punned, `C { x }`: its label and its value are one name.
+fun punned(r : R, nodeId : Int, where : Span) -> Bool = match Map.get(r.labels, nodeId) {
+	Some(at) -> at.line == where.line && at.col == where.col
 	None     -> False
 }
 
@@ -1300,12 +1352,9 @@ fun declaredBinder(r : R, nodeId : Int, where : Span) -> Unit = if r.defs.record
 }
 
 -- The type variables `names`, written at `spans`, as `R.typeVars` holds them.
--- Empty when nothing records them.
-fun typeVariables(r : R, names : Vec String, spans : Vec Span) -> Map String Span {
+fun typeVariables(names : Vec String, spans : Vec Span) -> Map String Span {
 	let out = Map.new()
-	if r.defs.recording {
-		for i in Int.range(0, len(names)) { Map.put(out, names[i], spans[i]) }
-	}
+	for i in Int.range(0, len(names)) { Map.put(out, names[i], spans[i]) }
 	out
 }
 
@@ -1345,15 +1394,17 @@ fun lastOf(s : Span, count : Int) -> Span = Span {
 
 --- A name a program writes, at `span` and spelled `name`, and where the name
 --- of the declaration it means is written, `declared`. A module's declaration
---- is the empty span at the start of its file.
+--- is the empty span at the start of its file. `pun` is set for a use at a
+--- punned field, `C { x }`, which has a second `Definition` at its span.
 type Definition = Definition {
 	span     : Span
 	name     : String
 	declared : Span
+	pun      : Bool
 }
 
 --- Returns a `Definition` for each use the definitions table in `binders`
---- recorded, and for each module name and imported name in the import lines of
+--- recorded, and for each name in the import lines and export lists of
 --- `modules`. Returns nothing unless the table was recording while `modules`
 --- were resolved. Leaves out a use whose declaration no source writes, such as
 --- a primitive's. The order is unspecified.
@@ -1362,12 +1413,12 @@ fun definitions(binders : Binders.Table, modules : Vec Module) -> Vec Definition
 	if !binders.definitions.recording { return out }
 	for u in binders.definitions.uses {
 		if let Some(at) = declarationOf(binders, u.target) {
-			Vec.push(out, Definition { span = u.span, name = u.name, declared = at })
+			Vec.push(out, Definition { span = u.span, name = u.name, declared = at, pun = u.pun })
 		}
 	}
 	let byName = Map.new()
 	for m in modules { Map.put(byName, m.name, m) }
-	for m in modules { importLines(binders, m, byName, out) }
+	for m in modules { moduleLines(binders, m, byName, out) }
 	out
 }
 
@@ -1398,9 +1449,11 @@ fun declarationOf(binders : Binders.Table, target : Target) -> Option Span {
 	}
 }
 
--- Adds to `out` the module name of each of `m`'s import lines, meaning the
--- module's file, and each name its list brings, meaning its declaration.
-fun importLines(
+-- Adds to `out` what the names in `m`'s import lines and export list mean.
+-- An import line's module name and alias mean the module's file, and its
+-- list's names their declarations. The export list's names are read in `m`'s
+-- own scope, where a qualifier means the import line that introduces it.
+fun moduleLines(
 	binders : Binders.Table,
 	m : Module,
 	byName : Map String Module,
@@ -1409,41 +1462,81 @@ fun importLines(
 	for imp in m.program.imports {
 		let Some(name) = Map.get(m.imported, imp.name) else { continue }
 		let Some(target) = Map.get(byName, name) else { continue }
-		Vec.push(out, Definition {
-			span     = imp.nameSpan
-			name     = imp.name
-			declared = Source.span(target.file, 1, 1)
-		})
+		let file = Source.span(target.file, 1, 1)
+		found(out, imp.nameSpan, imp.name, file)
+		if let (Some(alias), Some(at)) = (imp.alias, imp.aliasSpan) { found(out, at, alias, file) }
 		for entry in Option.unwrapOr(imp.items, []) {
-			let item = entry.item
-			if item.qualifier { continue }
-			if let Some(at) = exported(binders, target.exports, item.name) {
-				-- An operator's item spans the operator; any other's begins
-				-- with the name.
-				let where = if Modules.isOperatorName(item.name) {
-					item.span
-				} else {
-					firstOf(item.span, String.byteLength(item.name))
-				}
-				Vec.push(out, Definition { span = where, name = item.name, declared = at })
+			listItem(binders, entry.item, target.exports, Map.new(), out)
+		}
+	}
+	if let Some(e) = m.program.exportDecl {
+		let sites = qualifierSites(m.program)
+		for item in e.items { listItem(binders, item, m.scope, sites, out) }
+	}
+}
+
+-- Adds to `out` what the names of one import or export list item mean, read
+-- in `scope`: the imported module's exports, or the exporting module's own
+-- scope. `sites` is where the scope's qualifiers are written, if anywhere.
+fun listItem(
+	binders : Binders.Table,
+	item : ExportItem,
+	scope : Scope,
+	sites : Map String Span,
+	out : Vec Definition,
+) -> Unit {
+	if item.qualifier {
+		let modules = Map.getOr(scope.qualifiers, item.name, [])
+		if len(modules) == 0 { return }
+		let means = match Map.get(sites, item.name) {
+			Some(at) -> at
+			None     -> Source.span(modules[0].file, 1, 1)
+		}
+		found(out, item.nameSpan, item.name, means)
+		for entry in Option.unwrapOr(item.list, []) {
+			listItem(binders, entry.item, modules[0].exports, Map.new(), out)
+		}
+		return
+	}
+	if let Some(at) = declarationIn(binders, scope, item.name) {
+		found(out, item.nameSpan, item.name, at)
+	}
+	-- A type's members are its constructors, and a class's its methods.
+	let subs = Option.unwrapOr(item.subs, [])
+	for i in Int.range(0, len(subs)) {
+		let target = if let Some(internal) = Map.get(scope.cons, subs[i]) {
+			Some(ToConstructor(internal))
+		} else if let Some(internal) = Map.get(scope.values, subs[i]) {
+			Option.map(Binders.named(binders, internal), ToBinder)
+		} else {
+			None
+		}
+		if let Some(t) = target {
+			if let Some(at) = declarationOf(binders, t) {
+				found(out, item.subSpans[i], subs[i], at)
 			}
 		}
 	}
 }
 
--- Where the declaration `exports` gives an importer under `name` has its
--- name written: a value, a type, a class or an operator.
-fun exported(binders : Binders.Table, exports : Scope, name : String) -> Option Span {
-	let target = if let Some(internal) = Map.get(exports.operators, name) {
+-- Adds to `out` that `name`, written at `where`, means the declaration
+-- written at `declared`.
+fun found(out : Vec Definition, where : Span, name : String, declared : Span) -> Unit =
+	Vec.push(out, Definition { span = where, name = name, declared = declared, pun = False })
+
+-- Where the declaration `scope` gives the bare name `name` has its name
+-- written: an operator, a value, a type or a class.
+fun declarationIn(binders : Binders.Table, scope : Scope, name : String) -> Option Span {
+	let target = if let Some(internal) = Map.get(scope.operators, name) {
 		ToOperator(internal)
-	} else if let Some(internal) = Map.get(exports.values, name) {
+	} else if let Some(internal) = Map.get(scope.values, name) {
 		match Binders.named(binders, internal) {
 			Some(id) -> ToBinder(id)
 			None     -> return None
 		}
-	} else if let Some(internal) = Map.get(exports.types, name) {
+	} else if let Some(internal) = Map.get(scope.types, name) {
 		ToType(internal)
-	} else if let Some(internal) = Map.get(exports.classes, name) {
+	} else if let Some(internal) = Map.get(scope.classes, name) {
 		ToClass(internal)
 	} else {
 		return None

@@ -113,7 +113,7 @@ measure() {
             /peak memory footprint/ { peak = $1 }
             /instructions retired/ { ins = $1 }
             END { printf "%s\t%s\t%s\t%s\t%s\t%s\n", s, wall, user, sys,
-                  peak, ins == "" ? "-" : ins }' "$out/time"
+                  peak, (ins == "" ? "-" : ins) }' "$out/time"
         ;;
     *)
         # perf counts the instructions of every thread the compiler starts;

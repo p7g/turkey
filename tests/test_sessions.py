@@ -1,9 +1,11 @@
-"""`src/Turkey/Diag.gob`: what one `Diag.withSession` reports, prints and
-cleans up does not reach another in the same process.
+"""`src/Turkey/Diag.gob` and `src/Turkey/Lint.gob`: what one compile's
+`Diag.withSession` reports, prints and cleans up, and what its
+`Lint.withRun` claims, holds and reports at which level, does not reach
+another compile in the same process.
 
 `src/SessionCases.gob` runs several sessions one after another, one nested in
-another, and one whose tasks run on workers, and prints a line per fact it
-checks.
+another, one whose tasks run on workers, and lint runs with different levels,
+and prints a line per fact it checks.
 """
 
 from pathlib import Path
@@ -32,6 +34,8 @@ def test_sessions_are_independent(tmp_path: Path) -> None:
         "outer session keeps its count: True",
         "outer session still writes text: True",
         "every worker sees its session: True",
+        "first compile denies its warning: True",
+        "second compile warns as a fresh one does: True",
     ]
     # The second session prints its own warning and nothing the first
     # reported.

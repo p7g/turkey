@@ -11,6 +11,8 @@ export (
 	Module(..),
 	Loader(..),
 	newLoader,
+	openDocument,
+	documentPath,
 	loadEntry,
 	ownDeclared,
 	ownScope,
@@ -52,6 +54,7 @@ import Turkey.Ast (..)
 import System.Env as Env
 import System.File as File
 import System.IO as IO
+import URL as URL
 -- `Data.Set` is not one of the Prelude's qualifiers.
 import Data.Set as Set
 import Turkey.Deps as Deps
@@ -411,6 +414,18 @@ type Loader = Loader {
 	--- Directory -> the names in it, for spelling a module's path exactly.
 	--- A directory that cannot be listed has no names.
 	listings : Map String (Array String)
+	--- The open documents with a path, by that path as `documentPath` gives
+	--- it. A module whose file is one of these is read from here, not from disk.
+	documents : Map String Source
+	--- The working directory when the loader was made, which a relative
+	--- document name and a relative search root are taken against.
+	directory : Option String
+	--- The entry's absolute path and source, when the entry has to be found by
+	--- path: when documents are open, or the entry is named by a URI. Otherwise
+	--- the entry is only compared by its spelling, as it is for a program read
+	--- from disk alone.
+	var entryPath   : Option String
+	var entrySource : Option Source
 	-- Documenting sets this: it loads every file as an import of an entry it
 	-- writes, a program's entry file included.
 	--- Whether a module other than the entry may have statements at the top
@@ -429,6 +444,10 @@ type Opened = Opened {
 	parsedWith : Int
 }
 
+--- Returns a loader that looks for modules under `search`: the program's
+--- directories first, and the shipped library last. It holds no document yet
+--- (`openDocument`), and reads each module once, so a caller makes a new loader
+--- for each check.
 fun newLoader(search : Array String) -> Loader = Loader {
 	search             = search
 	own                = programRoots(search)
@@ -442,7 +461,140 @@ fun newLoader(search : Array String) -> Loader = Loader {
 	classMembers       = Map.new()
 	entry              = ""
 	listings           = Map.new()
+	documents          = Map.new()
+	directory          = Env.currentDirectory()
+	entryPath          = None
+	entrySource        = None
 	statementsAnywhere = False
+}
+
+--- Registers `text` as the text of the document `name`, which the loader reads
+--- before the disk for any module whose file is that document, and returns
+--- whether it did. The caller names a document as it likes: a path, or a URI
+--- such as `file:///ws/A.gob` or `untitled:Untitled-1`. Diagnostics about the
+--- document quote `name` exactly as given, and `name` is also what
+--- `Module.file` holds for it.
+---
+--- A document is the module of an import when `documentPath` of `name` is the
+--- path the import resolves to, whether the import is found in the program's
+--- directories or the library's, and whether or not a file of that name exists.
+--- A name with no path (`documentPath` returns `None`) is not registered and
+--- the result is `False`. Such a document, `untitled:` say, reaches the loader
+--- only as the entry given to `loadEntry`, and is never imported.
+--- Registering a path again replaces the text, whatever name it had before.
+--- The entry given to `loadEntry` is read from the source it is given, even
+--- when its own path is also a document with other text.
+---
+--- A name that is a relative path, and a relative search root, are taken
+--- against the working directory that was current when the loader was made,
+--- as the operating system resolves it, with symbolic links followed. A
+--- document's path keeps the spelling it was given, and no link is followed in
+--- it. So a caller that names documents by URI passes absolute search roots
+--- spelled as its documents are: with a workspace reached through a link
+--- (`/tmp` for `/private/tmp`), a relative root would otherwise name the
+--- other spelling and never match a document.
+---
+--- A relative path with a colon before its first `/`, such as `notes:v2.gob`,
+--- starts like a URI, so it is read as one and has no path; the result is
+--- `False`. Writing it as `./notes:v2.gob` names the file.
+---
+--- A loader has no way to close a document, and it caches what it has loaded
+--- and listed: `openDocument` after `loadEntry` changes nothing the loader has
+--- already read. A caller makes a new loader for each check, and opens its
+--- documents before `loadEntry`.
+fun openDocument(l : Loader, name : String, text : String) -> Bool =
+	match pathIn(l.directory, name) {
+		Some(path) -> {
+			Map.put(l.documents, path, Source { name = name, text = text })
+			True
+		}
+		None -> False
+	}
+
+--- Returns the absolute path that the document `name` names, or `None` if it
+--- names no file. A name that starts with a scheme (a letter, then letters,
+--- digits, `+`, `-` or `.`, then `:`) is a URI, and anything else is a path,
+--- taken against the working directory if it is relative. A URI names a file
+--- only if it is a well-formed `file:` URI whose host is empty or `localhost`,
+--- whose path is absolute, not `/`, and has no segment that holds a `/` once
+--- percent-decoded, and that has no query or fragment. Any other URI, and a
+--- name that starts like a URI and does not parse, such as one with a space or
+--- a malformed `%` escape, has no path. The path is the percent-decoded one.
+---
+--- A path and a `file:` URI name one document when their paths are equal as
+--- text after `.` and empty components are dropped and `..` is applied to the
+--- component before it. The equality is textual and no symbolic link is
+--- followed. Two paths that reach one file through a link are therefore two
+--- documents, and `/ws/link/../A.gob` equals `/ws/A.gob` although the kernel
+--- opens the parent of the link's target.
+fun documentPath(name : String) -> Option String = pathIn(Env.currentDirectory(), name)
+
+-- `documentPath`, with `here` as the working directory.
+fun pathIn(here : Option String, name : String) -> Option String {
+	if hasScheme(name) { return fileURIPath(name) }
+	if String.startsWith(name, "/") { return Some(cleanPath(name)) }
+	Some(cleanPath(here? + "/" + name))
+}
+
+-- Returns whether `name` starts with a URI scheme.
+fun hasScheme(name : String) -> Bool {
+	var first = True
+	for c in String.codePoints(name) {
+		let n = Char.toInt(c)
+		let letter = (n >= 65 && n <= 90) || (n >= 97 && n <= 122)
+		if n == 58 { return !first }
+		if first && !letter { return False }
+		first = False
+		if !(letter || (n >= 48 && n <= 57) || n == 43 || n == 45 || n == 46) {
+			return False
+		}
+	}
+	False
+}
+
+-- The path a `file:` URI names, if it names one. `URL.parse` refuses a name
+-- that is not written as RFC 3986 has it: a space, a control character, a
+-- backslash, a byte outside ASCII or a `%` without two hexadecimal digits.
+fun fileURIPath(name : String) -> Option String {
+	let u = match URL.parse(name) {
+		Right(u) -> u
+		Left(_)  -> return None
+	}
+	if URL.scheme(u) != "file" || Option.isSome(URL.query(u)) || Option.isSome(URL.fragment(u)) {
+		return None
+	}
+	if let Some(a) = URL.authority(u) {
+		let host = URL.host(a)
+		if host != "" && host != "localhost" { return None }
+	}
+	if !String.startsWith(URL.path(u), "/") { return None }
+	let parts = URL.segments(u)?
+	if Iter.any(parts, fun(part : String) = String.contains(part, "/")) { return None }
+	let path = cleanPath(String.join(parts, "/"))
+	if path == "/" { None } else { Some(path) }
+}
+
+-- Returns the absolute path of the plain path `file`, which the loader built
+-- from a root and a module's name.
+fun absolute(l : Loader, file : String) -> Option String =
+	if String.startsWith(file, "/") {
+		Some(cleanPath(file))
+	} else {
+		Some(cleanPath(l.directory? + "/" + file))
+	}
+
+-- Drops `.` and empty components of an absolute path and applies `..`.
+fun cleanPath(path : String) -> String {
+	let kept : Vec String = []
+	for part in String.split(path, "/") {
+		if part == "" || part == "." { continue }
+		if part == ".." {
+			if len(kept) > 0 { let _ = Vec.pop(kept) }
+			continue
+		}
+		Vec.push(kept, part)
+	}
+	"/" + String.join(kept, "/")
 }
 
 --- The program, the effective imports it declares, and the module that starts
@@ -454,6 +606,14 @@ fun newLoader(search : Array String) -> Loader = Loader {
 --- what the compiler's well-known names mean from then on (`Turkey.Prelude`).
 fun loadEntry(l : Loader, source : Source, name : String) -> Module {
 	l.entry = source.name
+	-- The entry is a document too, with the text it was given, so that a module
+	-- that imports its file finds it, saved or not, and is refused. A program
+	-- read from disk alone has nothing to find by path, and keeps its
+	-- comparison by spelling.
+	if len(l.documents) > 0 || hasScheme(source.name) {
+		l.entryPath = pathIn(l.directory, source.name)
+		l.entrySource = Some(source)
+	}
 	Deps.components(
 		[name],
 		fun(n) = read(l, n, if n == name { Some(source) } else { None }),
@@ -550,8 +710,8 @@ fun target(l : Loader, library : Bool, name : String) -> String {
 		return known
 	}
 	let parts = pathParts(name)
-	let own = Iter.any(l.own, fun(root : String) = spelledExactly(l, root, parts))
-	let known = if own && spelledExactly(l, libraryRoot(l), parts) {
+	let own = Iter.any(l.own, fun(root : String) = present(l, root, parts))
+	let known = if own && present(l, libraryRoot(l), parts) {
 		Prelude.programModule(name)
 	} else {
 		name
@@ -592,6 +752,11 @@ fun resolvePath(l : Loader, module_ : String) -> (String, Bool, Option String) {
 	for var i = 0; i < len(roots); i = i + 1 {
 		let root = roots[i]
 		let candidate = within(root, relative)
+		-- An open document is the module before any file is, whether or not a
+		-- file of that name exists.
+		if let Some(doc) = documentAt(l, candidate) {
+			return (doc.name, i < fromProgram, Some(doc.text))
+		}
 		if spelledExactly(l, root, parts) {
 			let library = i < fromProgram
 			match File.readText(candidate) {
@@ -605,29 +770,58 @@ fun resolvePath(l : Loader, module_ : String) -> (String, Bool, Option String) {
 	missing(l, name, l.search)
 }
 
+-- Returns the open document whose path is `file`, if the caller opened one.
+fun documentAt(l : Loader, file : String) -> Option Source {
+	if len(l.documents) == 0 && Option.isNone(l.entryPath) { return None }
+	let path = absolute(l, file)?
+	-- The entry wins over a document of the same path.
+	if l.entryPath == Some(path) { return l.entrySource }
+	Map.get(l.documents, path)
+}
+
 -- Ends the compile for the module `name`, which is in none of `roots`.
 fun missing(l : Loader, name : String, roots : Array String) -> a {
 	let parts = pathParts(name)
+	let differs = fun(found : String) -> Unit {
+		oops(
+			"cannot find module '"
+				+ name
+				+ "': "
+				+ quoted(found)
+				+ " differs from "
+				+ "its name only in case, and a module's path "
+				+ "must be spelled exactly as its name is",
+		)
+	}
 	for root in roots {
+		if let Some(doc) = looseDocument(l, root, parts) { differs(doc.name) }
 		if let Some(actual) = spelledLoosely(l, root, parts) {
-			oops(
-				"cannot find module '"
-					+ name
-					+ "': "
-					+ quoted(within(root, actual))
-					+ " differs from "
-					+ "its name only in case, and a module's path "
-					+ "must be spelled exactly as its name is",
-			)
+			differs(within(root, actual))
 		}
 	}
 	oops("cannot find module '" + name + "' (searched " + String.join(roots, ", ") + ")")
+}
+
+-- Returns the open document whose path differs from the module's under `root`
+-- only in the case of ASCII letters, if there is one.
+fun looseDocument(l : Loader, root : String, parts : Array String) -> Option Source {
+	let wanted = foldCase(absolute(l, within(root, String.join(parts, "/") + ".gob"))?)
+	for (path, doc) in Map.entries(l.documents) {
+		if foldCase(path) == wanted { return Some(doc) }
+	}
+	None
 }
 
 -- A module beside an entry named without a directory is `Wrong.gob`, as the
 -- entry itself is quoted, not `./Wrong.gob`.
 fun within(root : String, relative : String) -> String =
 	if root == "." { relative } else { root + "/" + relative }
+
+-- Whether the module whose path is `parts` under `root` is there to read: an
+-- open document is, with or without a file, and otherwise the file must be.
+fun present(l : Loader, root : String, parts : Array String) -> Bool =
+	Option.isSome(documentAt(l, within(root, String.join(parts, "/") + ".gob")))
+		|| spelledExactly(l, root, parts)
 
 -- Whether every component of the module's path is a name in its directory,
 -- with exactly that spelling.
@@ -693,8 +887,13 @@ fun foldCase(s : String) -> String {
 
 -- The entry is quoted as the program was given it, and a module beside it
 -- without the `./` that may have come with it.
-fun isEntryFile(l : Loader, file : String) -> Bool =
-	withoutDot(file) == withoutDot(l.entry)
+fun isEntryFile(l : Loader, file : String) -> Bool {
+	if withoutDot(file) == withoutDot(l.entry) { return True }
+	if let Some(entry) = l.entryPath {
+		return pathIn(l.directory, file) == Some(entry)
+	}
+	False
+}
 
 fun withoutDot(path : String) -> String = Option.unwrapOr(String.stripPrefix(path, "./"), path)
 
@@ -752,7 +951,7 @@ fun read(l : Loader, name : String, source : Option Source) -> Array String {
 	let edges = Vec.new(4)
 	-- An import a module writes, or has without writing it, as an edge.
 	let edge = fun(wanted : String) -> Unit {
-		if library && !spelledExactly(l, libraryRoot(l), pathParts(wanted)) {
+		if library && !present(l, libraryRoot(l), pathParts(wanted)) {
 			missing(l, wanted, [libraryRoot(l)])
 		}
 		let module_ = target(l, library, wanted)

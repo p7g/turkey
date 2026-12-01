@@ -107,6 +107,9 @@ type D = D {
 	var depth : Int
 	-- The program's `doStatements`, which this pass fills.
 	doStatements : Vec Int
+	-- The earliest refused later condition in the contexts being translated,
+	-- as its message and span, reported once translation has run up to it.
+	var guardFault : Option (String, Span)
 }
 
 fun freshId(d : D) -> Int = freshNodeId()
@@ -351,6 +354,7 @@ fun program(p : Program, scope : Scope, binders : Binders.Table) -> Bool {
 		owner        = 0
 		depth        = 0
 		doStatements = p.doStatements
+		guardFault   = None
 	}
 	-- First, so that every walk after this one, and every stage after this
 	-- pass, sees no grouping parentheses.
@@ -397,11 +401,26 @@ fun context(d : D, body : Expr) -> Option Expr {
 	-- The walk's *answer*, not `body`: a `do` is replaced rather than rewritten,
 	-- and `fun f() = do { a? }` is a body that is one.
 	if !owns(ChExpr(body)) { return walkExpr(d, body) }
-	if !needsFlow(stmtsOf(d, body)) { return block(d, body, KId, False) }
-	-- Something at or after the first `?` transfers control, so it would end up
-	-- inside a lambda where `return` means the wrong thing. The whole context
-	-- runs in flow mode, and its boundary is where `Ret` is cashed in.
-	unflow(d, block(d, body, KFall, True)?, body.span)
+	-- Refuse a transfer in any later condition here, not only one that flow
+	-- mode would carry: whether a block runs in flow mode depends on what
+	-- follows its first `?`, and the rule a user reads cannot. The scan runs
+	-- first, but its refusal waits until translation has passed it, so that
+	-- of two refusals the user sees the first in the text (`oops`).
+	let outer = d.guardFault
+	let own = guardFault(ChExpr(body))
+	d.guardFault = earlier(outer, own)
+	let translated = if !needsFlow(stmtsOf(d, body)) {
+		block(d, body, KId, False)?
+	} else {
+		-- Something at or after the first `?` transfers control, so it would
+		-- end up inside a lambda where `return` means the wrong thing. The
+		-- whole context runs in flow mode, and its boundary is where `Ret` is
+		-- cashed in.
+		unflow(d, block(d, body, KFall, True)?, body.span)?
+	}
+	if let Some(_) = own { return stopAt(d.guardFault, body.span) }
+	d.guardFault = outer
+	Some(translated)
 }
 
 fun stmtsOf(d : D, body : Expr) -> Vec Stmt = match body.kind {
@@ -550,6 +569,7 @@ fun refuseEscapes(d : D, stmts : Vec Stmt, from : Int) -> Unit {
 fun refuseEscapesIn(d : D, e : Expr, construct : String) -> Option Unit {
 	if let Some(found) = escapes(ChExpr(e), False) {
 		return oops(
+			d,
 			"this '"
 				+ keyword(found)
 				+ "' cannot leave the '"
@@ -707,11 +727,13 @@ fun expr(d : D, e : Expr, k : Cont, tail : Bool, flow : Bool) -> Option Expr {
 		EForC(_, _, _, _)     -> loopExpr(d, e, k)
 		ELoop(_)              -> loopExpr(d, e, k)
 		EReturn(_) -> oops(
+			d,
 			"this 'return' is nested in another expression, so its value "
 				+ "cannot hold a '?'; make the 'return' a statement of its own",
 			e.span,
 		)
 		EBreak(_) -> oops(
+			d,
 			"this 'break' is nested in another expression, so its value "
 				+ "cannot hold a '?'; make the 'break' a statement of its own",
 			e.span,
@@ -850,7 +872,15 @@ fun matchExpr(
 ) -> Option Expr {
 	var lifted = False
 	for a in arms {
-		for g in a.guards { refuseInGuard(guardExpr(g), flow)? }
+		-- A guard holding a `?`, or a transfer that flow mode would carry,
+		-- cannot be translated. `context` has found the first such guard in the
+		-- text (`guardFault`), which this one is or follows, so raise that.
+		for g in a.guards {
+			let condition = guardExpr(g)
+			if owns(ChExpr(condition)) || flow && Option.isSome(escapes(ChExpr(condition), False)) {
+				return stopAt(d.guardFault, condition.span)
+			}
+		}
 		if branching(a.body, flow) { lifted = True }
 	}
 
@@ -908,36 +938,62 @@ fun branchesEnd(k : Cont, tail : Bool) -> Bool = match k {
 	_      -> tail
 }
 
--- Raises an error for a `?` in a guard, or a transfer that would travel as a
--- `Flow`.
+-- Returns the refusal of the first later condition of an `if` or `while` in
+-- `c`, in source order, that holds a `?` or a transfer, leaving out the
+-- lambdas and local functions in `c` and the `do` blocks that hold a `?`,
+-- which are contexts of their own. A `do` that holds none is an ordinary
+-- block, so its conditions are this context's.
 --
--- A guard runs part way through matching, after its arm's patterns and before
--- the next arm is tried, so neither can take the rest of the match as its
--- continuation. Guards come only from the later conditions of an `if` or
--- `while` head, and the first condition is the `match`'s subject, which can
--- hold either.
-fun refuseInGuard(g : Expr, flow : Bool) -> Option Unit {
-	if owns(ChExpr(g)) {
-		return oops(
-			"a '?' can be in the first condition of an 'if' or 'while' but not a "
-				+ "later one; bind its value with 'let' before the 'if'",
-			g.span,
-		)
-	}
-	if flow {
-		if let Some(found) = escapes(ChExpr(g), False) {
-			return oops(
-				"this '"
-					+ keyword(found)
-					+ "' cannot be in a later condition of "
-					+ "an 'if' or 'while' in a block that holds a '?'; bind the "
-					+ "condition's value with 'let' before the 'if'",
-				found.span,
-			)
+-- A later condition is a guard of the `match` its head becomes. A guard runs
+-- part way through matching, after its arm's patterns and before the next arm
+-- is tried, so neither a `?` nor a transfer that `?` would carry as a `Flow`
+-- can take the rest of the match as its continuation. The first condition is
+-- the `match`'s subject, which can hold either.
+fun guardFault(c : Child) -> Option (String, Span) {
+	match c {
+		ChExpr(e) -> match e.kind {
+			EDo(body)           -> if owns(ChExpr(body)) { return None }
+			ELambda(_, _, _, _) -> return None
+			_                   -> {}
 		}
+		ChStmt(s) -> if let SFun(_) = s.kind { return None }
+		ChArm(a) -> for g in a.guards {
+			let condition = guardExpr(g)
+			if owns(ChExpr(condition)) {
+				return Some((
+					"a '?' can be in the first condition of an 'if' or 'while' but not a "
+						+ "later one; bind its value with 'let' before the 'if'",
+					condition.span,
+				))
+			}
+			if let Some(found) = escapes(ChExpr(condition), False) {
+				return Some((
+					"this '"
+						+ keyword(found)
+						+ "' cannot be in a later condition of "
+						+ "an 'if' or 'while' in a block that holds a '?'; bind the "
+						+ "condition's value with 'let' before the 'if'",
+					found.span,
+				))
+			}
+		}
+		_ -> {}
 	}
-	Some(())
+	for ch in children(c) {
+		if let Some(fault) = guardFault(ch) { return Some(fault) }
+	}
+	None
 }
+
+-- Returns whichever of `a` and `b` starts first in the text.
+fun earlier(a : Option (String, Span), b : Option (String, Span)) -> Option (String, Span) =
+	match (a, b) {
+		(Some((_, x)), Some((_, y))) -> if before(y, x) { b } else { a }
+		(None, _)                    -> b
+		_                            -> a
+	}
+
+fun before(x : Span, y : Span) -> Bool = x.line < y.line || x.line == y.line && x.col < y.col
 
 fun walkGuard(d : D, g : Guard) -> Option Guard = match g {
 	GTest(e)      -> Some(GTest(walkExpr(d, e)?))
@@ -1165,6 +1221,7 @@ fun brokeArm(d : D, span : Span, body : Expr) -> Arm {
 fun loopExpr(d : D, e : Expr, k : Cont) -> Option Expr {
 	if !isFall(k) {
 		return oops(
+			d,
 			"this "
 				+ loopName(e)
 				+ " holds a '?', so it cannot be nested "
@@ -2080,9 +2137,26 @@ fun indexOptStmt(d : D, s : Option Stmt) -> Unit = if let Some(x) = s {
 -- the translation passes on at once. The rewrite has nothing harmless to
 -- return in its place, since whatever it returned would be the translation of
 -- the rest of the block, so nothing after the refusal is translated.
-fun oops(message : String, where : Span) -> Option a {
-	Diag.stop(Diag.at("unsupported", message, where), where.file)
-	None
+--
+-- A refused later condition before `where` in the text is raised instead, so
+-- that the user sees the first of the two. At the same place, as when a
+-- `return` in a later condition is also what leaves a `do`, it is raised too:
+-- its message names the rule that the code breaks first.
+fun oops(d : D, message : String, where : Span) -> Option a {
+	if let Some((_, at)) = d.guardFault {
+		if !before(where, at) { return stopAt(d.guardFault, where) }
+	}
+	stopAt(Some((message, where)), where)
+}
+
+-- Raises `fault`'s refusal, as `oops` does. `fault` is present; `site` is
+-- where the caller expected it, for the internal error if it is not.
+fun stopAt(fault : Option (String, Span), site : Span) -> Option a = match fault {
+	Some((message, where)) -> {
+		Diag.stop(Diag.at("unsupported", message, where), where.file)
+		None
+	}
+	None -> bug("no refusal is pending here", site)
 }
 
 -- Raises a check that only a compiler bug can fail.

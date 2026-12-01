@@ -30,6 +30,7 @@ export (
 	errorCount,
 	stopOnErrors,
 	stopsOnErrors,
+	reportFindings,
 	stopCollecting,
 	resumeCollecting,
 	removeOnExit,
@@ -351,11 +352,14 @@ type Quiet a = Quiet {
 --- diagnostic it would print is kept in the answer instead, as is the status
 --- it would exit with.
 ---
---- The one exception is a compile that ends the process: an internal error,
---- or an `exit`. It writes the diagnostics kept so far to stderr, then
---- exits as a session that prints would. A note set by `failWith` is never
---- written. Nothing in a quiet session is written back to a file unless
---- `restoreOnExit` named it, and then only on such an exit.
+--- The one exception is a compile that ends the process: one that calls
+--- `exit`, `exitIfStopped` or `exitStopped`, or reaches `fail`, which an
+--- internal error does and so does every site that reports an error by
+--- `fail` rather than `stop` (`Turkey.Frontend.checkDocuments` names the
+--- stages that still do). It writes the diagnostics kept so far to stderr,
+--- then exits as a session that prints would. A note set by `failWith` is
+--- never written. Nothing in a quiet session is written back to a file
+--- unless `restoreOnExit` named it, and then only on such an exit.
 fun withQuietSession(f : fun() -> a) -> Quiet a {
 	let session = freshSession(Some([]))
 	let answer = ScopedValue.with(sessions, session, f)
@@ -568,6 +572,22 @@ fun stopsOnErrors() -> Bool {
 	if Option.isSome(session.stoppedWith) { return True }
 	printCollected(session)
 	if session.errorSeen { session.stoppedWith = Some(1) }
+	Option.isSome(session.stoppedWith)
+}
+
+--- Prints `findings` to stderr, in the order given, then `summary`, and stops
+--- the compile with status 1 if `denied`. Returns whether the compile has
+--- stopped. A quiet session keeps the findings as it keeps any diagnostic,
+--- and drops `summary`, which is not one. After an earlier `stop`, prints
+--- nothing and returns `True`.
+fun reportFindings(findings : Vec Printed, summary : String, denied : Bool) -> Bool {
+	let session = current()
+	if Option.isSome(session.stoppedWith) { return True }
+	for p in findings { emit(session, p.diag, p.file) }
+	if summary != "" && Option.isNone(session.quiet) {
+		let _ = IO.writeText(IO.stderr(), summary)
+	}
+	if denied { session.stoppedWith = Some(1) }
 	Option.isSome(session.stoppedWith)
 }
 

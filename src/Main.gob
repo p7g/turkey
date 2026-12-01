@@ -1160,7 +1160,7 @@ fun compile(
 	if let Some(format) = settings.typesFormat { write(listTypes(format, checked, groups)) }
 	let program = lowered(settings, checked)
 	at = lap(settings, "lower", at)
-	Lint.report(lint(checked))
+	if Lint.report(lint(checked)) { return }
 	at = lap(settings, "lint", at)
 	-- Nothing after the lint reads the type table or the typed statements,
 	-- which are much of the heap. Keep only what the later passes read, so
@@ -1517,15 +1517,6 @@ fun showCounts(counts : Map String Int, most : Int, b : String.Builder) -> Unit 
 	}
 }
 
--- Every finding of the checks on `checked`, the syntactic checks' among them.
--- Run after lowering, the last stage that can reject a program, since a
--- program that is rejected reports its errors and nothing else.
-fun lint(checked : Checked) -> Vec Lint.Reported {
-	let found = Lint.runTyped(Checks.registry, checked.types)
-	if Lint.checkingFixes() { Lint.checkOverlaps(found) }
-	found
-}
-
 -- `check --fix`: checks `path`, applies the mechanical fixes of what the
 -- checks found to the program's own modules, and checks again, until a pass
 -- finds nothing to fix. Then prints what is left, as `check` would.
@@ -1555,7 +1546,7 @@ fun fix(settings : Settings, path : String) -> Unit {
 						+ "\n",
 				)
 			}
-			Lint.report(found)
+			let _ = Lint.report(found)
 			return
 		}
 		let names = fixNames(fixes)
@@ -1609,27 +1600,12 @@ fun position(stage : String) -> Int = match Array.indexOf(stages, stage) {
 	None    -> error("not a stage: " + stage)
 }
 
--- Every module of the program, loaded, resolved and desugared, in dependency
--- order. What every stage from here on starts from.
-fun loadResolved(settings : Settings, path : String) -> Option (Vec Modules.Module) {
-	let Some((groups, _, _)) = loadProgram(settings, path) else { return None }
-	let modules = Vec.new(8)
-	for group in groups {
-		for m in group { Vec.push(modules, m) }
-	}
-	Some(modules)
-}
-
 -- Every module of the program, a component of modules that import each other
 -- at a time, the entry among them, and the binder table resolution filled.
 -- The entry is in the last component to finish loading, since a component
 -- finishes after everything it imports, but saying so here beats relying on it
 -- at every call site. `None` once the compile has stopped.
-fun loadProgram(settings : Settings, path : String) -> Option (
-	Vec (Vec Modules.Module),
-	Modules.Module,
-	Binders.Table,
-) {
+fun loadProgram(settings : Settings, path : String) -> Option Loaded {
 	let source = readOrDie(path)
 	let (loader, libraryOwn) = loaderFor(settings, source)
 	loadSource(settings, loader, libraryOwn, source)
@@ -1688,7 +1664,7 @@ fun registerTables(settings : Settings, path : String, withClasses : Bool) -> Op
 ) {
 	let table = Decls.newDeclTable()
 	let classes = Classes.newClassTable(table)
-	let Some((groups, _, _)) = loadProgram(settings, path) else { return None }
+	let Some(Loaded { groups = groups, .. }) = loadProgram(settings, path) else { return None }
 	for group in groups {
 		let types = Vec.new(8)
 		let classDecls = Vec.new(4)

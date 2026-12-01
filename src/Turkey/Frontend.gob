@@ -5,6 +5,9 @@ export (
 	Checked(..),
 	Request(..),
 	Checking(..),
+	Loaded(..),
+	checkLoaded,
+	lint,
 	checkDocuments,
 	loadSource,
 	checkSource,
@@ -61,32 +64,32 @@ import Turkey.Ast (
 import Turkey.Lint as Lint
 import Turkey.Checks as Checks
 
--- What the command line chose, for every file of this run. The driver hands
--- it to each stage that reads it rather than keeping it in globals, so that
--- one process can run compiles with different settings.
+--- How a compile runs: what the command line chose, for every file of a run,
+--- or what an in-process caller chose for one check. Each stage that reads it
+--- is handed it, so one process can run compiles with different settings.
 type Settings = Settings {
-	-- What `--target` chose.
+	--- What `--target` chose.
 	target : Target.Target
-	-- What the other flags did (`Turkey.Build`).
+	--- What the other flags did (`Turkey.Build`).
 	build : Build.Build
-	-- `--timings`: how long each phase took, and how the backend's time is
-	-- spread over functions, on stderr. What a decision about parallel or
-	-- incremental compilation needs to know first: which phases are worth
-	-- splitting, and whether the work in them is even enough to split.
+	--- `--timings`: how long each phase took, and how the backend's time is
+	--- spread over functions, on stderr. What a decision about parallel or
+	--- incremental compilation needs to know first: which phases are worth
+	--- splitting, and whether the work in them is even enough to split.
 	timings : Bool
-	-- How much debug information `build` writes (`Debug`). The code is the
-	-- same at every level; only the items `Turkey.Emit` and `Turkey.Dwarf`
-	-- add, none of which has a byte in the code, tell the builds apart.
+	--- How much debug information `build` writes (`Debug`). The code is the
+	--- same at every level; only the items `Turkey.Emit` and `Turkey.Dwarf`
+	--- add, none of which has a byte in the code, tell the builds apart.
 	debug : Debug
-	-- Whether this compile runs the checks: `check` and `build` do, and `doc`
-	-- does not.
+	--- Whether this compile runs the checks: `check` and `build` do, and `doc`
+	--- does not.
 	linting : Bool
-	-- The format `--types` asked for, or None when it was not given.
+	--- The format `--types` asked for, or None when it was not given.
 	typesFormat : Option TypesFormat
-	-- What `--allow`, `--warn`, `--deny` and `--deny-warnings` chose.
+	--- What `--allow`, `--warn`, `--deny` and `--deny-warnings` chose.
 	levels : Lint.Levels
-	-- Whether resolution records what each name means, which only the
-	-- `definitions` dump reads.
+	--- Whether resolution records what each name means, which only the
+	--- `definitions` dump reads.
 	recordingDefinitions : Bool
 	-- Whether this compile documents modules, as `doc` does. It loads every
 	-- file as an import of an entry it writes, so any module may have
@@ -94,15 +97,15 @@ type Settings = Settings {
 	documenting : Bool
 }
 
--- What `--debug` and `-g` ask for: nothing; the line table, each function's
--- name and range, and the calls inlined into it (`--debug=lines`), which is
--- what a profiler and a backtrace need; or that and each function's
--- variables, with their locations and types (`-g`, `--debug=full`), which is
--- what a debugger needs to show values.
+--- What `--debug` and `-g` ask for: nothing; the line table, each function's
+--- name and range, and the calls inlined into it (`--debug=lines`), which is
+--- what a profiler and a backtrace need; or that and each function's
+--- variables, with their locations and types (`-g`, `--debug=full`), which is
+--- what a debugger needs to show values.
 type Debug = NoDebug | Lines | Full
 
--- How `--types` lists the types of the program's top-level bindings
--- (`listTypes`): as text or as JSON.
+--- How `--types` lists the types of the program's top-level bindings: as
+--- text or as JSON.
 type TypesFormat = TypesText | TypesJSON
 
 --- What a check of documents asks for (`checkDocuments`).
@@ -125,15 +128,22 @@ type Request = Request {
 	documents : Vec Source
 }
 
---- What a check of documents came to (`checkDocuments`).
+--- What a check of documents came to (`checkDocuments`), stage by stage.
 type Checking = Checking {
-	--- The checked program, when the check finished: `None` once an error
-	--- stopped it.
-	program : Option Checked
-	--- Every diagnostic, in the order `turkey check` would print them.
+	--- What loading and resolving the program made of it: present when every
+	--- module was loaded, parsed, resolved and desugared without an error,
+	--- even if checking its types then stopped. Its trees are as `Loaded`
+	--- says, with the types `checked` recorded when that is present.
+	loaded : Option Loaded
+	--- What checking the program's types made of it: present when the whole
+	--- front end finished without an error. A program with any type error has
+	--- no typed results at all.
+	checked : Option Checked
+	--- Every diagnostic, the checks' findings among them, in the order
+	--- `turkey check` would print them.
 	diagnostics : Vec Diag.Printed
-	--- 0 if the check finished, and otherwise the status `turkey check`
-	--- would exit with.
+	--- 0 if the check finished with no denied finding, and otherwise the
+	--- status `turkey check` would exit with.
 	status : Int
 }
 
@@ -143,9 +153,19 @@ type Checking = Checking {
 ---
 --- Runs as a compile of its own, in a quiet session and a lint run of its
 --- own (`Diag.withQuietSession`, `Lint.withRun`): what it reports reaches no
---- other compile, and it writes nothing to stdout or stderr, unless an
---- internal error ends the process (`Diag.withQuietSession`). It writes no
---- file. The lint's findings are not reported.
+--- other compile. It writes no file, and nothing to stdout or stderr unless
+--- the compile ends the process, which these still do:
+---
+--- * a parse error found at a site of the parser that still exits
+---   (`Parser.fatal`);
+--- * a construct desugaring cannot translate (`Desugar`'s "unsupported");
+--- * a module placed where the giblets refuse it (`Giblets.checkPlacement`,
+---   from `Modules.finish`);
+--- * an internal error.
+---
+--- Then it writes what it has kept to stderr and exits, as
+--- `Diag.withQuietSession` says. It does not lower the program, so an error
+--- only lowering finds is not reported.
 ---
 --- What it reads besides the request: the files of modules no document
 --- holds, the working directory, which `Modules.newLoader` resolves relative
@@ -160,30 +180,52 @@ fun checkDocuments(request : Request) -> Checking {
 			for document in request.documents {
 				let _ = Modules.openDocument(loader, document.name, document.text)
 			}
-			match checkSource(request.settings, loader, request.libraryOwn, request.entry) {
-				Some((checked, _, _)) -> Some(checked)
-				None                  -> None
+			let loaded = loadSource(request.settings, loader, request.libraryOwn, request.entry)
+			let checked = match loaded {
+				Some(l) -> checkLoaded(l, request.entry.name)
+				None    -> None
 			}
+			if let Some(c) = checked { let _ = Lint.report(lint(c)) }
+			(loaded, checked)
 		}),
 	)
-	Checking { program = quiet.answer, diagnostics = quiet.diagnostics, status = quiet.status }
+	Checking {
+		loaded      = quiet.answer.0
+		checked     = quiet.answer.1
+		diagnostics = quiet.diagnostics
+		status      = quiet.status
+	}
 }
 
---- Returns every module of the program whose entry is `source`, a component
---- of modules that import each other at a time, then the entry, and the
---- binder table resolution filled: loaded through `loader`, resolved and
---- desugared. `libraryOwn` is whether the library's own modules are checked
---- and their findings reported.
+--- What loading a program made of it (`loadSource`).
+type Loaded = Loaded {
+	--- Every module, a component of modules that import each other at a
+	--- time, the entry's component last. Each module's tree is resolved and
+	--- desugared: sugar is rewritten in place (`Turkey.Desugar`), so a node
+	--- may stand for more than its span wrote. `checkLoaded` then records
+	--- types against the same trees.
+	groups : Vec (Vec Modules.Module)
+	--- The entry module, which is also in `groups`.
+	entry : Modules.Module
+	--- Which binder each binding occurrence and reference means, and, when
+	--- `Settings.recordingDefinitions` asked for it, what each name the
+	--- program writes means (`Turkey.Definitions`).
+	binders : Binders.Table
+}
+
+--- Returns the program whose entry is `source`, its modules loaded through
+--- `loader`, resolved and desugared. `libraryOwn` is whether the library's
+--- own modules are checked and their findings reported.
 ---
 --- Returns `None` once the compile has stopped (`Diag.stopsOnErrors`): a
 --- module could not be loaded or parsed, or an error was reported, which the
---- session has printed.
+--- session has printed, or kept if it is quiet.
 fun loadSource(
 	settings : Settings,
 	loader : Modules.Loader,
 	libraryOwn : Bool,
 	source : Source,
-) -> Option (Vec (Vec Modules.Module), Modules.Module, Binders.Table) {
+) -> Option Loaded {
 	let Some(entry) = Modules.loadEntry(loader, source, "Main") else { return None }
 	-- An import that failed leaves its names out of scope, and resolving
 	-- against that scope would report every use of them again.
@@ -225,7 +267,7 @@ fun loadSource(
 		}
 	}
 	if Diag.stopsOnErrors() { return None }
-	Some((loader.groups, entry, binders))
+	Some(Loaded { groups = loader.groups, entry = entry, binders = binders })
 }
 
 -- Whether to check that resolution and desugaring recorded a binder for every
@@ -238,43 +280,57 @@ fun checkingBinders() -> Bool = match Env.get("TURKEY_CHECK_BINDERS") {
 	None    -> False
 }
 
--- What the whole front end leaves behind.
+--- What checking a program's types leaves behind (`checkLoaded`).
 type Checked = Checked {
-	decls       : Decls.DeclTable
+	--- Every type and value constructor, with its kind or scheme.
+	decls : Decls.DeclTable
+	--- Every class, its methods and its instances.
 	var classes : Classes.ClassTable
-	env         : Constraints.Env
-	types       : Typed.TypeTable
-	-- Every module's top-level items, in evaluation order. A binding is always
-	-- initialized before anything that reads it, and the lowering keeps that
-	-- order because the running program depends on it.
+	--- The scheme of every top-level binding.
+	env : Constraints.Env
+	--- The type of every expression and pattern, once solved.
+	types : Typed.TypeTable
+	--- Every module's top-level items, in evaluation order. A binding is
+	--- always initialized before anything that reads it, and the lowering
+	--- keeps that order because the running program depends on it.
 	ordered : Vec Stmt
-	-- The modules that came from the shipped library.
+	--- The modules that came from the shipped library.
 	library : Set.Set String
-	-- Which binder each binding occurrence and reference means.
+	--- Which binder each binding occurrence and reference means.
 	binders : Binders.Table
-	-- Every module's file, in the order the modules were loaded: what a
-	-- source position's file number counts.
+	--- Every module's file, in the order the modules were loaded: what a
+	--- source position's file number counts.
 	files : Vec String
 }
 
 --- Returns what the whole front end makes of the program whose entry is
---- `source`, loaded through `loader` as `loadSource` loads it: its types
---- inferred and checked. Also returns the entry and every module, a
---- component at a time. Returns `None` once the compile has stopped, as
---- `loadSource` does.
----
---- Reads the environment variable `TURKEY_CHECK_BINDERS`, which the test
---- suite sets to check the binder table (`checkingBinders`).
+--- `source`, loaded through `loader` as `loadSource` loads it and checked as
+--- `checkLoaded` checks it, with the entry and every module, a component at a
+--- time. Returns `None` once the compile has stopped.
 fun checkSource(
 	settings : Settings,
 	loader : Modules.Loader,
 	libraryOwn : Bool,
 	source : Source,
 ) -> Option (Checked, Modules.Module, Vec (Vec Modules.Module)) {
+	let Some(loaded) = loadSource(settings, loader, libraryOwn, source) else { return None }
+	let Some(checked) = checkLoaded(loaded, source.name) else { return None }
+	Some((checked, loaded.entry, loaded.groups))
+}
+
+--- Returns `loaded` with its types inferred and checked, and `main` checked
+--- to be an entry point. `file` is the entry's file, which an internal error
+--- in the binder table names. Returns `None` once the compile has stopped
+--- (`Diag.stopsOnErrors`): an error was reported, which the session has
+--- printed, or kept if it is quiet. Infers types into the trees of
+--- `loaded.groups` in place, and ends what the session collects
+--- (`Diag.stopCollecting`).
+---
+--- Reads the environment variable `TURKEY_CHECK_BINDERS`, which the test
+--- suite sets to check the binder table (`checkingBinders`).
+fun checkLoaded(loaded : Loaded, file : String) -> Option Checked {
 	Solved.resetDictNames()
-	let Some((groups, entry, binders)) = loadSource(settings, loader, libraryOwn, source) else {
-		return None
-	}
+	let Loaded { groups = groups, entry = entry, binders = binders } = loaded
 	let checked = Checked {
 		decls = Decls.newDeclTable()
 		classes = Classes.newClassTable(
@@ -336,11 +392,20 @@ fun checkSource(
 		for item in Infer.evaluationOrder(g, items) { Vec.push(checked.ordered, item) }
 		if Diag.stopsOnErrors() { return None }
 	}
-	if checkingBinders() { Binders.checkInferred(binders, source.name) }
+	if checkingBinders() { Binders.checkInferred(binders, file) }
 	checkMain(entry, checked.env, checked.classes)
 	if Diag.stopsOnErrors() { return None }
 	Diag.stopCollecting()
-	Some((checked, entry, groups))
+	Some(checked)
+}
+
+--- Returns every finding of the checks on `checked`, the syntactic checks'
+--- among them, for `Lint.report`. Reads the environment variable the test
+--- suite sets to check each finding's fixes (`Lint.checkingFixes`).
+fun lint(checked : Checked) -> Vec Lint.Reported {
+	let found = Lint.runTyped(Checks.registry, checked.types)
+	if Lint.checkingFixes() { Lint.checkOverlaps(found) }
+	found
 }
 
 -- Where the method calls of a program find their functions
@@ -735,14 +800,14 @@ fun initialEnv(binders : Binders.Table) -> Constraints.Env {
 	env
 }
 
--- A scheme with its family applications reduced at every level.
---
--- A field access has the type `Field.n r`, and once `r` is a known record that
--- family *is* the field's type. The solver reduces at the head, which is all
--- unification compares; a signature is read whole, and a monomorphic binding
--- never passes through generalization at all, so the reduction that a reader
--- needs happens here.
+--- Returns `scheme` with its family applications reduced at every level,
+--- against the instances of `classes`.
 fun reduced(classes : Classes.ClassTable, scheme : Ty.Scheme) -> Ty.Scheme {
+	-- A field access has the type `Field.n r`, and once `r` is a known record
+	-- that family *is* the field's type. The solver reduces at the head, which
+	-- is all unification compares; a signature is read whole, and a
+	-- monomorphic binding never passes through generalization at all, so the
+	-- reduction that a reader needs happens here.
 	let instances = Inert.empty(classes)
 	let preds = Vec.new(len(scheme.preds))
 	for p in scheme.preds {
@@ -756,12 +821,13 @@ fun reduced(classes : Classes.ClassTable, scheme : Ty.Scheme) -> Ty.Scheme {
 	out
 }
 
--- The bindings and class methods `m` declares at the top level, in the order
--- it declares them, each with where it is declared and its scheme. Each is
--- under the name its author wrote rather than the qualified one resolution
--- gave it: the module a name came from is not news to the person who wrote
--- the file. A `fun` or a method is where its declaration starts, and a
--- variable a `let` or `var` pattern binds is where the pattern writes it.
+--- Returns the bindings and class methods `m` declares at the top level, in
+--- the order it declares them, each with where it is declared and its
+--- scheme. Each is under the name its author wrote rather than the qualified
+--- one resolution gave it: the module a name came from is not news to the
+--- person who wrote the file. A `fun` or a method is where its declaration
+--- starts, and a variable a `let` or `var` pattern binds is where the pattern
+--- writes it.
 fun signatures(
 	m : Modules.Module,
 	env : Constraints.Env,

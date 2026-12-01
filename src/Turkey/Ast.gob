@@ -163,6 +163,10 @@ type TypeKind
 	--- Parentheses around a single type, as written. `Turkey.Modules` removes
 	--- them, with `removeTypeAndPatternParens`, before any stage reads the tree.
 	| TEParen(Type)
+	--- A type that did not parse. Built only as the fallback of the `oops`
+	--- that stops the parse, or after it; never part of a tree the parser
+	--- returns, since the declaration it is in becomes a `DError`.
+	| TEError(Span)
 
 -- -- patterns ---------------------------------------------------------------------
 
@@ -208,6 +212,10 @@ type PatKind
 	--- removes them, with `removeTypeAndPatternParens`, before any stage reads
 	--- the tree.
 	| PParen(Pat)
+	--- A pattern that did not parse. Built only as the fallback of the `oops`
+	--- that stops the parse, or after it; never part of a tree the parser
+	--- returns, since the declaration it is in becomes a `DError`.
+	| PError(Span)
 
 -- -- expressions ------------------------------------------------------------------
 
@@ -303,6 +311,10 @@ type ExprKind
 	--- transparent to the `_` placeholder rule: `(_ + 1) * 2` is one function.
 	--- `Turkey.Desugar` removes them, and no stage after it sees one.
 	| EParen(Expr)
+	--- An expression that did not parse. Built only as the fallback of the `oops`
+	--- that stops the parse, or after it; never part of a tree the parser
+	--- returns, since the declaration it is in becomes a `DError`.
+	| EError(Span)
 
 --- An arm is taken when one of its patterns matches and then every guard holds,
 --- in order. A failing guard goes on to the next arm, with the bindings its arm
@@ -741,6 +753,7 @@ fun collectVarPatterns(p : Pat, out : Vec Pat) -> Unit = match p.kind {
 	PAnnot(inner, _)      -> collectVarPatterns(inner, out)
 	POr(alts)             -> collectVarPatterns(alts[0], out)
 	PParen(inner)         -> collectVarPatterns(inner, out)
+	PError(where)         -> unparsed("a pattern", "pattern variable collection", where)
 }
 
 --- Every `PVar` node that `varPatterns` leaves out: the variables of each
@@ -777,6 +790,7 @@ fun collectOrPatterns(p : Pat, out : Vec Pat) -> Unit = match p.kind {
 		for a in alts { collectOrPatterns(a, out) }
 	}
 	PParen(inner) -> collectOrPatterns(inner, out)
+	PError(where) -> unparsed("a pattern", "pattern variable collection", where)
 }
 
 -- -- the child enumerator -----------------------------------------------------------
@@ -847,6 +861,7 @@ fun exprChildren(e : Expr) -> Vec Child = match e.kind {
 	EUnwrap(inner, _)   -> [ChExpr(inner)]
 	EDo(body)           -> [ChExpr(body)]
 	EParen(inner)       -> [ChExpr(inner)]
+	EError(_)           -> []
 }
 
 fun stmtChildren(s : Stmt) -> Vec Child = match s.kind {
@@ -1108,6 +1123,7 @@ fun reach(e : Expr) -> Reach = match e.kind {
 	EDo(_)            -> plain
 	EParen(inner)     -> reach(inner)
 	EInterp(_, holes) -> inOrder(Vec.map(holes, reach))
+	EError(where)     -> unparsed("an expression", "completion analysis", where)
 }
 
 fun reachStmt(s : Stmt) -> Reach = match s.kind {
@@ -1447,7 +1463,8 @@ fun plainType(t : Type) -> Unit {
 			for x in params { plainType(x) }
 			plainType(ret)
 		}
-		TEParen(_) -> {}
+		TEParen(_)     -> {}
+		TEError(where) -> unparsed("a type", "parenthesis removal", where)
 	}
 }
 
@@ -1474,8 +1491,9 @@ fun plainPat(p : Pat) -> Unit {
 			plainPat(inner)
 			plainType(t)
 		}
-		POr(alts) -> for a in alts { plainPat(a) }
-		PParen(_) -> {}
+		POr(alts)     -> for a in alts { plainPat(a) }
+		PParen(_)     -> {}
+		PError(where) -> unparsed("a pattern", "parenthesis removal", where)
 	}
 }
 
@@ -1553,6 +1571,7 @@ fun plainExpr(e : Expr) -> Unit {
 		| EDo(_)
 		| EParen(_)
 		| EInterp(_, _) -> {}
+		EError(where) -> unparsed("an expression", "parenthesis removal", where)
 	}
 	for c in exprChildren(e) { plainChild(c) }
 }

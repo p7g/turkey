@@ -214,14 +214,20 @@ fun oops(p : P, message : String, where : Span, fallback : a) -> a {
 	fallback
 }
 
--- Ends the compile with a parse error.
-fun fatal(p : P, message : String, where : Span) -> a =
-	Diag.fail(Diag.at("parse error", message, where), p.file)
-
 -- Returns whether a list that `closer` ends goes on: the cursor is not at
 -- `closer`, and the parse has not stopped. A stopped parse is at end of input,
 -- which ends no such list by itself.
 fun inside(p : P, closer : String) -> Bool = !p.stopped && !at(p, closer)
+
+fun errorType(p : P, where : Span) -> Type = Type {
+	id   = freshId(p)
+	span = where
+	kind = TEError(where)
+}
+
+fun errorPat(p : P, where : Span) -> Pat = patNode(p, where, PError(where))
+
+fun errorExpr(p : P, where : Span) -> Expr = exprNode(p, where, EError(where))
 
 -- Returns how a message names a token: as the user wrote it, in quotes. A
 -- string or character literal carries its own quotes, a keyword says it is
@@ -494,7 +500,7 @@ fun parseExportDecl(p : P) -> ExportDecl {
 	while inside(p, ")") {
 		if at(p, "..") {
 			let tok = advance(p)
-			if rest { fatal(p, "'..' appears twice in this export list", tok.span) }
+			if rest { oops(p, "'..' appears twice in this export list", tok.span, ()) }
 			rest = True
 		} else {
 			Vec.push(items, parseExportItem(p, True))
@@ -534,13 +540,14 @@ fun parseExportItem(p : P, contents : Bool) -> ExportItem {
 		var rest = False
 		if at(p, "(") {
 			if !contents {
-				fatal(
+				oops(
 					p,
 					"'module "
 						+ name
 						+ "' cannot have a list here; an import "
 						+ "list can name only the qualifier",
 					cur(p).span,
+					(),
 				)
 			}
 			let (entries, dots) = parseImportList(p)
@@ -560,7 +567,7 @@ fun parseExportItem(p : P, contents : Bool) -> ExportItem {
 	}
 	let tok = advance(p)
 	if !isNameToken(tok) {
-		fatal(p, "expected a name, found " + describe(tok), tok.span)
+		oops(p, "expected a name, found " + describe(tok), tok.span, ())
 	}
 	var subs : Option (Vec String) = None
 	let subSpans = []
@@ -619,7 +626,7 @@ fun parseImport(p : P) -> ImportDecl {
 		items = Some(list)
 		rest = dots
 	} else if at(p, "IDENT") && text(cur(p)) == "hiding" {
-		fatal(
+		oops(
 			p,
 			"'hiding' cannot appear in an import; write 'import "
 				+ name
@@ -627,6 +634,7 @@ fun parseImport(p : P) -> ImportDecl {
 				+ withheld(p)
 				+ "..)' instead",
 			cur(p).span,
+			(),
 		)
 	}
 	ImportDecl {
@@ -666,7 +674,7 @@ fun parseImportList(p : P) -> (Vec ImportItem, Bool) {
 		if at(p, "..") {
 			let tok = advance(p)
 			if Option.isSome(dots) {
-				fatal(p, "'..' appears twice in this import list", tok.span)
+				oops(p, "'..' appears twice in this import list", tok.span, ())
 			}
 			dots = Some(tok.span)
 		} else {
@@ -683,7 +691,7 @@ fun parseImportList(p : P) -> (Vec ImportItem, Bool) {
 				} else {
 					entry.item.name
 				}
-				fatal(
+				oops(
 					p,
 					"'"
 						+ name
@@ -692,6 +700,7 @@ fun parseImportList(p : P) -> (Vec ImportItem, Bool) {
 						+ name
 						+ " as _' to withhold it",
 					entry.item.span,
+					(),
 				)
 			}
 		}
@@ -709,7 +718,7 @@ fun parseImportItem(p : P) -> ImportItem {
 	-- as `infix G (<+>) = M.f`, and the group is then written where it is
 	-- used.
 	if operator && text(tok) != "_" {
-		fatal(
+		oops(
 			p,
 			"operator '"
 				+ item.name
@@ -718,10 +727,16 @@ fun parseImportItem(p : P) -> ImportItem {
 				+ ") as _' to withhold it, or declare the spelling "
 				+ "you want with 'infix'",
 			tok.span,
+			(),
 		)
 	}
 	if !isNameToken(tok) {
-		fatal(p, "expected a name, or '_' for none, after 'as', found " + describe(tok), tok.span)
+		oops(
+			p,
+			"expected a name, or '_' for none, after 'as', found " + describe(tok),
+			tok.span,
+			(),
+		)
 	}
 	let to = text(tok)
 	if to != "_" && isConid(tok) != startsUpper(item.name) {
@@ -732,7 +747,7 @@ fun parseImportItem(p : P) -> ImportItem {
 		} else {
 			"a value's name must start with a lowercase letter"
 		}
-		fatal(p, "'" + item.name + "' cannot be renamed to '" + to + "'; " + rule, tok.span)
+		oops(p, "'" + item.name + "' cannot be renamed to '" + to + "'; " + rule, tok.span, ())
 	}
 	ImportItem { item = item, rename = Some(to), renameSpan = Some(tok.span) }
 }
@@ -766,11 +781,11 @@ fun parseInfixDecl(p : P) -> Option InfixDecl {
 	skipWhat(p, "(", "'(' before the operator")
 	let opTok = cur(p)
 	if !isOperatorRun(opTok) {
-		fatal(p, "expected an operator, found " + describe(opTok), opTok.span)
+		return oops(p, "expected an operator, found " + describe(opTok), opTok.span, None)
 	}
 	step(p)
 	if let Some(why) = Fixity.declarable(text(opTok), group) {
-		fatal(p, why, opTok.span)
+		return oops(p, why, opTok.span, None)
 	}
 	skipWhat(p, ")", "')' after the operator")
 	skipToken(p, "=")
@@ -783,10 +798,11 @@ fun parseInfixDecl(p : P) -> Option InfixDecl {
 		skipWhat(p, ".", "a function name")
 		target = qualifier + "." + text(expectWhat(p, "IDENT", "a function name"))
 	} else {
-		fatal(
+		return oops(
 			p,
 			"expected the name of a function after '=', found " + describe(targetTok),
 			targetTok.span,
+			None,
 		)
 	}
 	Some(InfixDecl {
@@ -1011,7 +1027,7 @@ fun parseConDecl(p : P) -> ConDecl {
 		}
 		skipToken(p, ")")
 	} else if at(p, "IDENT") || at(p, "CONID") || at(p, "fun") {
-		fatal(
+		oops(
 			p,
 			"the payload of constructor '"
 				+ text(tok)
@@ -1020,6 +1036,7 @@ fun parseConDecl(p : P) -> ConDecl {
 				+ text(tok)
 				+ "(...)'",
 			cur(p).span,
+			(),
 		)
 	}
 	ConDecl {
@@ -1046,10 +1063,11 @@ fun fieldSeparator(p : P) -> Bool {
 	if !at(p, "NEWLINE") { return False }
 	skipNewlines(p)
 	if !at(p, "IDENT") && !at(p, "var") && !at(p, "..") && !at(p, "}") {
-		fatal(
+		return oops(
 			p,
 			"expected a field or '}' at the start of this line, found " + describe(cur(p)),
 			cur(p).span,
+			False,
 		)
 	}
 	True
@@ -1070,7 +1088,7 @@ fun parseRecordPayload(p : P) -> (Vec (String, Type), Vec String, Vec Span) {
 		if assignable { Vec.push(vars, text(tok)) }
 		Vec.push(spans, tok.span)
 		if Vec.contains(seen, text(tok)) {
-			fatal(p, "field '" + text(tok) + "' is declared twice", tok.span)
+			oops(p, "field '" + text(tok) + "' is declared twice", tok.span, ())
 		}
 		Vec.push(seen, text(tok))
 		skipToken(p, ":")
@@ -1097,7 +1115,7 @@ fun parseTypeExpr(p : P) -> Type {
 				sameName(p, head.id, applied.id)
 				return applied
 			}
-			fatal(
+			oops(
 				p,
 				"'"
 					+ name
@@ -1106,16 +1124,18 @@ fun parseTypeExpr(p : P) -> Type {
 					+ name
 					+ "'",
 				head.span,
+				errorType(p, head.span),
 			)
 		}
 		-- A variable in head position: `f a`, which is what a higher-kinded
 		-- parameter looks like at the surface.
 		TEVar(_) -> mkType(p, head.span, TEApp(head, args))
-		_ -> fatal(
+		_ -> oops(
 			p,
 			"this type cannot be applied to arguments; only a type "
 				+ "name or a type variable can be",
 			head.span,
+			errorType(p, head.span),
 		)
 	}
 }
@@ -1148,7 +1168,7 @@ fun parseAtype(p : P) -> Type {
 			mkType(p, tok.span, TEFun(params, parseTypeExpr(p)))
 		}
 		"(" -> parseParenType(p, tok)
-		_   -> fatal(p, "expected a type, found " + describe(tok), tok.span)
+		_   -> oops(p, "expected a type, found " + describe(tok), tok.span, errorType(p, tok.span))
 	}
 }
 
@@ -1178,10 +1198,11 @@ fun parseParenType(p : P, tok : Token) -> Type {
 	while eat(p, ",") {
 		if at(p, ")") {
 			if len(elems) == 1 {
-				fatal(
+				oops(
 					p,
 					"a tuple cannot have just one component; remove the " + "trailing ','",
 					cur(p).span,
+					(),
 				)
 			}
 			break
@@ -1266,13 +1287,14 @@ fun parseSignature(p : P, s : Span, nameTok : Token, context : Vec Pred) -> FunD
 	}
 	skipToken(p, ")")
 	if !eat(p, "->") {
-		fatal(
+		oops(
 			p,
 			"method '"
 				+ name
 				+ "' has neither a body nor a return type; "
 				+ "add '-> T' after the parameters",
 			cur(p).span,
+			(),
 		)
 	}
 	let ret = parseTypeExpr(p)
@@ -1312,11 +1334,12 @@ fun parseForeign(p : P, decls : Vec Decl) -> Unit {
 	let tok = expectWhat(p, "STRING", "the library's name as a string")
 	let name = text(tok)
 	if name == "" {
-		fatal(
+		oops(
 			p,
 			"the library's name is empty; write it between the quotes, as in "
 				+ "'foreign \"ssl\" 3'",
 			tok.span,
+			(),
 		)
 	}
 	let kind = if after == "INT" { Shared(intOf(advance(p))) } else { WasmImports }
@@ -1327,13 +1350,14 @@ fun parseForeign(p : P, decls : Vec Decl) -> Unit {
 	-- where declarations may appear nor the check of the library's version
 	-- would ever see it.
 	if at(p, "}") {
-		fatal(
+		oops(
 			p,
 			"the block for library '"
 				+ name
 				+ "' declares nothing; declare a function "
 				+ "in it, or remove it",
 			cur(p).span,
+			(),
 		)
 	}
 	while inside(p, "}") {
@@ -1358,47 +1382,50 @@ fun parseForeign(p : P, decls : Vec Decl) -> Unit {
 fun parseForeignDecl(p : P, s : Span, library : Option ForeignLibrary) -> Decl {
 	let tok = cur(p)
 	if Token.kindName(tok.kind) != "STRING" {
-		fatal(p, "expected the C symbol as a string, found " + describe(tok), tok.span)
+		oops(p, "expected the C symbol as a string, found " + describe(tok), tok.span, ())
 	}
 	step(p)
 	let symbol = text(tok)
 	if symbol == "" {
-		fatal(p, "the C symbol is empty; write its name between the quotes", tok.span)
+		oops(p, "the C symbol is empty; write its name between the quotes", tok.span, ())
 	}
 	skipToken(p, "fun")
 	let nameTok = expectWhat(p, "IDENT", "a function name")
 	let name = text(nameTok)
 	let (params, variadic) = parseForeignParams(p)
 	if !eat(p, "->") {
-		fatal(
+		oops(
 			p,
 			"foreign '"
 				+ name
 				+ "' has no return type; add '-> T' after "
 				+ "the parameters, or '-> Unit' if it returns nothing",
 			cur(p).span,
+			(),
 		)
 	}
 	let ret = parseTypeExpr(p)
 	if at(p, "{") || at(p, "=") {
 		if Option.isSome(library) {
-			fatal(
+			oops(
 				p,
 				"foreign '"
 					+ name
 					+ "' is inside a library's block, so it cannot have "
 					+ "a body; move it out of the block",
 				cur(p).span,
+				(),
 			)
 		}
 		if let Some((_, marker)) = variadic {
-			fatal(
+			oops(
 				p,
 				"foreign '"
 					+ name
 					+ "' has a body, so it cannot be "
 					+ "variadic; remove the '...'",
 				marker,
+				(),
 			)
 		}
 		-- Every parameter of a definition is a binder, and a name is what
@@ -1412,13 +1439,14 @@ fun parseForeignDecl(p : P, s : Span, library : Option ForeignLibrary) -> Decl {
 				_ -> False
 			}
 			if !named {
-				fatal(
+				oops(
 					p,
 					"foreign '"
 						+ name
 						+ "' has a body, so each parameter "
 						+ "needs a name; write 'x : T'",
 					param.span,
+					(),
 				)
 			}
 		}
@@ -1482,15 +1510,16 @@ fun parseForeignParams(p : P) -> (Vec Pat, Option (Int, Span)) {
 		if at(p, "...") {
 			let marker = cur(p).span
 			if Option.isSome(variadic) {
-				fatal(p, "'...' appears twice in this parameter list; remove " + "one", marker)
+				oops(p, "'...' appears twice in this parameter list; remove " + "one", marker, ())
 			}
 			step(p)
 			if at(p, ")") {
-				fatal(
+				oops(
 					p,
 					"'...' has no parameters after it; declare the variadic "
 						+ "arguments after it, as in '... mode : Int'",
 					marker,
+					(),
 				)
 			}
 			variadic = Some((len(params), marker))
@@ -1630,7 +1659,7 @@ fun parseClassBody(p : P, isClass : Bool, param : String) -> (Vec FunDecl, Vec F
 		} else if at(p, "fun") {
 			Vec.push(methods, parseFunDecl(p, isClass))
 		} else {
-			fatal(p, "expected 'fun' or 'type', found " + describe(cur(p)), cur(p).span)
+			oops(p, "expected 'fun' or 'type', found " + describe(cur(p)), cur(p).span, ())
 		}
 		endOfStatement(p)
 	}
@@ -1661,7 +1690,7 @@ fun parseInstanceBody(p : P) -> (Vec FunDecl, Vec FamBind) {
 		} else if at(p, "fun") {
 			Vec.push(methods, parseFunDecl(p, False))
 		} else {
-			fatal(p, "expected 'fun' or 'type', found " + describe(cur(p)), cur(p).span)
+			oops(p, "expected 'fun' or 'type', found " + describe(cur(p)), cur(p).span, ())
 		}
 		endOfStatement(p)
 	}
@@ -1690,10 +1719,11 @@ fun parseFunBody(p : P) -> Expr {
 		return body
 	}
 	if at(p, "{") { return parseBlock(p) }
-	fatal(
+	oops(
 		p,
 		"expected '=' or a block to begin a function body, found " + describe(cur(p)),
 		cur(p).span,
+		errorExpr(p, cur(p).span),
 	)
 }
 
@@ -1717,22 +1747,28 @@ fun parseLetElse(p : P, s : Span, mutable : Bool, pat : Pat, value : Expr) -> St
 	-- `let x = if c { a } else { b } else { ... }` would read either way, so a
 	-- value ending in a block cannot take an `else`.
 	if Token.kindName(p.toks[p.i - 1].kind) == "}" {
-		fatal(
+		oops(
 			p,
 			"a 'let' value that ends in '}' cannot be followed by 'else'; "
 				+ "put the value in parentheses",
 			cur(p).span,
+			(),
 		)
 	}
 	skipToken(p, "else")
 	let otherwise = parseBlock(p)
 	let tails = Vec.new(2)
 	tailCalls(otherwise, tails)
-	Vec.push(p.letElses, LetElse {
-		block      = otherwise
-		completion = completion(otherwise)
-		tailCalls  = tails
-	})
+	-- Skip the bookkeeping once the parse has stopped: `otherwise` may hold
+	-- an error node, which `completion` raises on, and the declaration is
+	-- dropped whole in any case.
+	if !p.stopped {
+		Vec.push(p.letElses, LetElse {
+			block      = otherwise
+			completion = completion(otherwise)
+			tailCalls  = tails
+		})
+	}
 	mkStmt(p, s, SLetElse(mutable, pat, value, otherwise))
 }
 
@@ -1782,21 +1818,23 @@ fun parseStmt(p : P) -> Stmt {
 
 fun checkAssignable(p : P, e : Expr, s : Span) -> Unit = match unparen(e).kind {
 	EProject(_, index) ->
-		fatal(
+		oops(
 			p,
 			"cannot assign to the tuple component '."
 				+ Int.toString(index)
 				+ "'; build a new tuple instead",
 			s,
+			(),
 		)
 	EVar(_, _)         -> {}
 	EField(_, _)       -> {}
 	EIndex(_, _, _, _) -> {}
-	_ -> fatal(
+	_ -> oops(
 		p,
 		"this expression cannot be assigned to; the left side of '=' "
 			+ "must be a variable, a record field or an array element",
 		s,
+		(),
 	)
 }
 
@@ -1864,13 +1902,14 @@ fun parsePatternAtom(p : P) -> Pat {
 			mkPat(p, tok.span, PLit(literalOf(tok), written(p, tok.span)))
 		}
 		"STRING_START" ->
-			fatal(
+			oops(
 				p,
 				"a string literal with a hole cannot be a pattern; match a literal without one",
 				tok.span,
+				errorPat(p, tok.span),
 			)
 		"(" -> parseParenPattern(p, tok)
-		_   -> fatal(p, "expected a pattern, found " + describe(tok), tok.span)
+		_ -> oops(p, "expected a pattern, found " + describe(tok), tok.span, errorPat(p, tok.span))
 	}
 }
 
@@ -1881,10 +1920,11 @@ fun parseParenPattern(p : P, tok : Token) -> Pat {
 	while eat(p, ",") {
 		if at(p, ")") {
 			if len(elems) == 1 {
-				fatal(
+				oops(
 					p,
 					"a tuple cannot have just one component; remove the " + "trailing ','",
 					cur(p).span,
+					(),
 				)
 			}
 			break
@@ -1942,10 +1982,11 @@ fun parseConPattern(p : P) -> Pat {
 				rest = True
 				let _ = fieldSeparator(p)
 				if !at(p, "}") {
-					fatal(
+					oops(
 						p,
 						"'..' is not last in this record pattern; move it " + "to the end",
 						cur(p).span,
+						(),
 					)
 				}
 				break
@@ -1970,10 +2011,11 @@ fun parseConPattern(p : P) -> Pat {
 		}
 		skipToken(p, ")")
 	} else if atAny(p, patternStart) {
-		fatal(
+		oops(
 			p,
 			"the arguments of '" + con + "' are not in parentheses; write '" + con + "(...)'",
 			cur(p).span,
+			(),
 		)
 	}
 	withName(p, nameSpan, mkPat(p, tok.span, PCon(con, args)))
@@ -2029,7 +2071,12 @@ fun parseUnary(p : P) -> Expr {
 	if isOperatorRun(cur(p)) && !at(p, "!") && !at(p, "-") {
 		let hint = splitHint(cur(p))
 		if hint != "" {
-			fatal(p, "expected an expression, found " + describe(cur(p)) + hint, cur(p).span)
+			return oops(
+				p,
+				"expected an expression, found " + describe(cur(p)) + hint,
+				cur(p).span,
+				errorExpr(p, cur(p).span),
+			)
 		}
 	}
 	if at(p, "!") || at(p, "-") {
@@ -2184,7 +2231,12 @@ fun parseAtom(p : P) -> Expr {
 			step(p)
 			mkExpr(p, tok.span, EContinue)
 		}
-		_ -> fatal(p, "expected an expression, found " + describe(tok), tok.span)
+		_ -> oops(
+			p,
+			"expected an expression, found " + describe(tok),
+			tok.span,
+			errorExpr(p, tok.span),
+		)
 	}
 }
 
@@ -2201,10 +2253,11 @@ fun parseParenAtom(p : P, tok : Token) -> Expr {
 	while eat(p, ",") {
 		if at(p, ")") {
 			if len(elems) == 1 {
-				fatal(
+				oops(
 					p,
 					"a tuple cannot have just one component; remove the " + "trailing ','",
 					cur(p).span,
+					(),
 				)
 			}
 			break
@@ -2231,10 +2284,11 @@ fun parseInterp(p : P, tok : Token) -> Expr {
 	loop {
 		if at(p, "STRING_MID") || at(p, "STRING_END") {
 			-- `\u{24}` is `$`, which the compiler in `bootstrap/` cannot read as `\$`.
-			fatal(
+			oops(
 				p,
 				"this hole is empty; write an expression between '\u{24}{' and '}'",
 				cur(p).span,
+				(),
 			)
 		}
 		Vec.push(holes, closePart(p, parseExpr(p)))
@@ -2251,7 +2305,12 @@ fun parseInterp(p : P, tok : Token) -> Expr {
 				let e = mkExpr(p, Source.through(tok.span, next.span), EInterp(pieces, holes))
 				return closeAround(p, e, holes)
 			}
-			_ -> fatal(p, "expected '}' to close this hole, found " + describe(next), next.span)
+			_ -> return oops(
+				p,
+				"expected '}' to close this hole, found " + describe(next),
+				next.span,
+				errorExpr(p, tok.span),
+			)
 		}
 	}
 }
@@ -2361,7 +2420,7 @@ fun parseConditions(p : P, construct : String, lead : Vec Condition) -> Vec Cond
 	while more {
 		skipNewlines(p)
 		if at(p, "{") {
-			fatal(p, "expected a condition after ','", cur(p).span)
+			oops(p, "expected a condition after ','", cur(p).span, ())
 		}
 		if at(p, "let") || at(p, "var") {
 			let start = cur(p).span
@@ -2378,10 +2437,11 @@ fun parseConditions(p : P, construct : String, lead : Vec Condition) -> Vec Cond
 			let where = cur(p).span
 			let test = parseScrutinee(p, "the condition of " + construct)
 			if afterTest {
-				fatal(
+				oops(
 					p,
 					"two tests in a row cannot be separated by ','; join them " + "with '&&'",
 					where,
+					(),
 				)
 			}
 			Vec.push(conditions, CondTest(close(p, where), test))
@@ -2499,11 +2559,12 @@ fun parseMatchArm(p : P) -> Arm {
 	-- join the previous arm's body, and arms are separated by a line break or
 	-- `;` already.
 	if at(p, "|") {
-		fatal(
+		oops(
 			p,
 			"a match arm cannot begin with '|'; remove it, and separate arms "
 				+ "with a line break or ';'",
 			cur(p).span,
+			(),
 		)
 	}
 	let s = cur(p).span
@@ -2589,7 +2650,12 @@ fun closeAround(p : P, e : Expr, parts : Vec Expr) -> Expr {
 fun closeWhole(p : P, e : Expr) -> Expr {
 	if p.pending == 0 || p.explicit > 0 { return e }
 	if isPlaceholder(e) {
-		fatal(p, "'_' on its own is not a function; write 'fun(x) = x'", e.span)
+		return oops(
+			p,
+			"'_' on its own is not a function; write 'fun(x) = x'",
+			e.span,
+			errorExpr(p, e.span),
+		)
 	}
 	closeImplicit(p, e)
 }
@@ -2598,11 +2664,12 @@ fun closeImplicit(p : P, e : Expr) -> Expr {
 	let found = placeholders(e)
 	if len(found) == 0 { return e }
 	if len(found) > 1 {
-		fatal(
+		return oops(
 			p,
 			"'_' appears more than once in this function; start it with '\\' "
 				+ "to make every '_' the same parameter, or write 'fun(a, b) = ...'",
 			found[1].span,
+			errorExpr(p, e.span),
 		)
 	}
 	shorthandLambda(p, e, found, e.span, False)
@@ -2614,11 +2681,11 @@ fun refusePlaceholder(p : P, e : Expr, what : String) -> Unit {
 	-- so `if Array.contains(_, 2)` leaves no `_` pending: the function is here.
 	let bare = unparen(e)
 	if let ELambda(params, _, _, _) = bare.kind {
-		if isShorthand(bare) { fatal(p, message, params[0].span) }
+		if isShorthand(bare) { oops(p, message, params[0].span, ()) }
 	}
 	if p.pending == 0 || p.explicit > 0 { return }
 	let found = placeholders(e)
-	if len(found) > 0 { fatal(p, message, found[0].span) }
+	if len(found) > 0 { oops(p, message, found[0].span, ()) }
 }
 
 -- `\e` is `fun(x) = e` with every `_` it owns as `x`, and reaches as far right
@@ -2633,10 +2700,11 @@ fun parseExplicit(p : P, tok : Token) -> Expr {
 	p.noRecord = saved
 	let found = placeholders(body)
 	if len(found) == 0 {
-		fatal(
+		return oops(
 			p,
 			"'\\' has no '_' after it; remove the '\\', or use '_' for " + "the parameter",
 			tok.span,
+			errorExpr(p, close(p, tok.span)),
 		)
 	}
 	shorthandLambda(p, body, found, close(p, tok.span), True)

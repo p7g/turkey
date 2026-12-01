@@ -486,10 +486,8 @@ fun track(x) {
 
 let answer = track(40) + 2
 
-fun main() {
-    print(answer)
-    print(calls)
-}
+print(answer)
+print(calls)
 ```
 
 ```text
@@ -497,21 +495,178 @@ fun main() {
 1
 ```
 
-Top-level declarations are not initialized in the order they are written. The
-compiler orders them by what each one uses: a binding is initialized after
-everything its initializer refers to, including bindings that functions it
-calls refer to. So a top-level `let` can call a function declared further
-down. Only functions can depend on each other in a cycle; a cycle that
-includes a `let` or `var` is an error:
+### Top-level statements
+
+**Syntax**
+
+```ebnf
+top-level ::= ... | assignment | expression
+```
+
+The entry module can also have statements at the top level: a call, an
+assignment, an `if`, a `match`, a loop or a block, anything that can be a
+statement of a [block](statements.md#blocks). A statement at the top level
+runs once, as the program starts, in the order described below. It binds
+no name, and the value of an expression statement is discarded, as a
+block's statement's is:
+
+<!-- run -->
+```kotlin
+var total = 0
+
+for n in [1, 2, 3] {
+    total = total + n
+}
+
+if total > 5 {
+    print("big: " + Int.toString(total))
+}
+```
+
+```text
+big: 6
+```
+
+A `var` declared at the top level is still a global variable, even beside
+statements: functions read and assign it, and a later statement sees what an
+earlier one stored in it.
+
+`return`, `break` and `continue` cannot be top-level statements, since there
+is no function to return from and no loop to leave, and neither can a `?`
+outside a `do` block. Only the entry module can have top-level statements. In
+any other module they are an error, and the code belongs in a function:
+
+<!-- module: Greeting.gob -->
+```kotlin
+export (greeting)
+
+let greeting = "hello"
+print(greeting)
+```
+
+<!-- error: only the entry module can have statements at the top level; move this one into a function -->
+```kotlin
+import Greeting (greeting)
+
+print(greeting)
+```
+
+### Initialization order
+
+Before the program calls [`main`](modules.md#the-entry-point), every
+top-level `let`, `var` and statement runs, each exactly once. Within a module,
+they run in the order they are written, with one exception: before one runs,
+every top-level binding it uses that has not been initialized yet is
+initialized first. A binding is used when the initializer or statement
+mentions it, and also when a function it mentions, directly or through other
+functions or instance methods, mentions it, whether the function is called
+or passed as a value; and the bindings a used binding
+uses are needed too. The needed bindings run one at a time: each time, the
+earliest-written one whose own needs have all run goes next. So they run in
+written order, except that a later-written binding runs before an
+earlier-written one when that one needs it.
+
+So statements never change places among themselves. A binding moves earlier
+only when something earlier needs it, and it moves just far enough. Here
+`banner` is written after the statement that prints it, and so it is
+initialized right before that statement, while `print("last")` stays last:
+
+<!-- run -->
+```kotlin
+print("first")
+print(banner)
+print("last")
+
+let banner = shout("middle")
+
+fun shout(text) {
+    print("making the banner")
+    text + "!"
+}
+```
+
+```text
+first
+making the banner
+middle!
+last
+```
+
+Here the statement needs `a` and `b`, and `a` needs `c`. `b` and `c` are
+ready together, and `b` is written first, so it runs first; `c`, written
+last, runs before `a` only because `a` needs it:
+
+<!-- run -->
+```kotlin
+print(a + b)
+
+let a = say("a", c)
+let b = say("b", 2)
+let c = say("c", 3)
+
+fun say(name : String, n : Int) -> Int {
+    print(name)
+    n
+}
+```
+
+```text
+b
+c
+a
+5
+```
+
+Only functions can depend on each other in a cycle; a cycle that includes a
+`let` or `var` is an error:
 
 <!-- error: only functions can be mutually recursive -->
 ```kotlin
 let a = b + 1
 let b = a + 1
+```
 
-fun main() {
-    print(a)
-}
+Across modules, the same rule applies to the whole program, with modules in
+this order:
+
+* Outside an import cycle, a module's items run after those of the modules
+  it imports.
+* A module's imports are visited in the order they are written, and each
+  imported module runs at its first import, so two modules that do not
+  refer to each other run in the order their first imports are written.
+* In an [import cycle](modules.md#modules-and-files), the modules form one
+  order, and the one the program reaches first runs first. A binding of
+  any module of the cycle moves earlier when an earlier item needs it, as
+  within one module.
+
+<!-- module: Tea.gob -->
+```kotlin
+export (tea)
+
+let tea = "tea"
+let _ = print("Tea is ready")
+```
+
+<!-- module: Coffee.gob -->
+```kotlin
+export (coffee)
+
+let coffee = "coffee"
+let _ = print("Coffee is ready")
+```
+
+<!-- run -->
+```kotlin
+import Coffee (coffee)
+import Tea (tea)
+
+print(tea + " and " + coffee)
+```
+
+```text
+Coffee is ready
+Tea is ready
+tea and coffee
 ```
 
 Compiler-designated giblet modules initialize their untraced globals before
@@ -522,8 +677,8 @@ directly or through a helper. They can report failures through
 storage rather than heap cells. These rules apply only to designated library
 modules.
 
-Once every top-level binding is initialized, the program calls
-[`main`](modules.md#the-entry-point).
+Once every top-level binding and statement has run, the program calls
+[`main`](modules.md#the-entry-point), if the entry module has one.
 
 ## Type annotations
 

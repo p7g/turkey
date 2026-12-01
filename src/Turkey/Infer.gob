@@ -389,20 +389,19 @@ fun freshCell(g : Generator) -> VarCell {
 -- -- the program -------------------------------------------------------------------
 
 --- Build the constraint of a component of modules -- modules that import each
---- other, or one module that imports none of its importers -- and their
---- evaluation order. Each module comes with its name, which owns its classes
---- and instances for the orphan rule. Everything else is already qualified by
---- module, so the component's declarations are generated as one program: its
---- types declared together, and its bindings grouped by what they use whichever
---- module they are in.
+--- other, or one module that imports none of its importers -- and return it
+--- with their top-level items in written order, module by module, which is
+--- what `evaluationOrder` takes. Each module comes with its name, which owns
+--- its classes and instances for the orphan rule. Everything else is already
+--- qualified by module, so the component's declarations are generated as one
+--- program: its types declared together, and its bindings grouped by what they
+--- use whichever module they are in.
 ---
---- The evaluator reuses that order, so a binding is always initialized before
---- anything that reads it. The constraint has the same shape: one binder per
---- binding group, in that order. They follow one another rather than nest,
---- because a top-level binder's names outlive it: the solver also writes them
---- to its top-level environment, which every later group looks names up
---- through. So the constraint is as deep as one group, not as deep as the
---- module is long.
+--- The constraint has one binder per binding group, dependencies first. They
+--- follow one another rather than nest, because a top-level binder's names
+--- outlive it: the solver also writes them to its top-level environment, which
+--- every later group looks names up through. So the constraint is as deep as
+--- one group, not as deep as the module is long.
 fun generate(g : Generator, modules : Vec (String, Program)) -> (Vec Stmt, Constraint) {
 	-- Until `solve` is done, an instance derived now is checked.
 	g.classes.open = True
@@ -461,10 +460,12 @@ fun generate(g : Generator, modules : Vec (String, Program)) -> (Vec Stmt, Const
 	-- two components and infer -- and evaluate -- its right-hand side twice.
 	let namesFor = Map.new()
 	let byKey = Map.new()
+	let position = Map.new()
 	for var i = 0; i < len(items); i = i + 1 {
 		let key = "item" + Int.toString(i)
 		Map.put(namesFor, key, itemNames(items[i]))
 		Map.put(byKey, key, items[i])
+		Map.put(position, key, i)
 	}
 	let owner = Map.new()
 	let ownerOf = Map.new()
@@ -540,12 +541,12 @@ fun generate(g : Generator, modules : Vec (String, Program)) -> (Vec Stmt, Const
 	}
 
 	let groups = Vec.new(8)
-	let ordered = Vec.new(16)
 	bindSignatures(g, items)
 	for component in Deps.sccs(graph) {
 		let group = Vec.new(len(component))
 		let boundNames = Vec.new(4)
-		for key in component {
+		-- In written order, so that a cycle is reported at its first item.
+		for key in Vec.sortByKey(component, fun(k) = Map.getOr(position, k, 0)) {
 			if let Some(item) = Map.get(byKey, key) {
 				Vec.push(group, item)
 			}
@@ -558,7 +559,6 @@ fun generate(g : Generator, modules : Vec (String, Program)) -> (Vec Stmt, Const
 		if !checkGroupRecursion(group, Vec.sort(boundNames), component, graph, named) {
 			Vec.push(groups, (group, guessedGroupAdvice(group, component, graph, named)))
 		}
-		for item in group { Vec.push(ordered, item) }
 	}
 
 	-- Each group is a unit of diagnostics, as it is when solved: one wrong
@@ -580,7 +580,7 @@ fun generate(g : Generator, modules : Vec (String, Program)) -> (Vec Stmt, Const
 	-- otherwise free.
 	genMethodBodies(g, classDecls, instDecls)
 	let _ = genDerived(g)
-	(ordered, pop(g))
+	(items, pop(g))
 }
 
 -- Emits the ambiguity check (`C.checkAmbiguity`) of each class method's
@@ -708,9 +708,6 @@ fun evaluationOrder(g : Generator, items : Vec Stmt) -> Vec Stmt {
 		addReferences(order, ChStmt(items[i]), edges)
 		Map.put(graph, "item" + Int.toString(i), edges)
 	}
-	-- Inserted after the items, so that the walk starts from the items in
-	-- written order and reaches an instance only through an item that needs
-	-- it.
 	let nodeNames = Map.new()
 	for check in g.instanceChecks {
 		let inst = check.inst
@@ -755,8 +752,9 @@ fun evaluationOrder(g : Generator, items : Vec Stmt) -> Vec Stmt {
 		Map.put(graph, instanceKey(inst), whole)
 		Map.put(nodeNames, instanceKey(inst), (described, None))
 	}
+	let components = initializationOrder(graph, items)
 	let out = Vec.new(len(items))
-	for component in Deps.sccs(graph) {
+	for component in components {
 		let group = Vec.new(len(component))
 		let names = Vec.new(len(component))
 		for key in component {
@@ -789,6 +787,115 @@ fun evaluationOrder(g : Generator, items : Vec Stmt) -> Vec Stmt {
 		}
 		for item in group { Vec.push(out, item) }
 	}
+	out
+}
+
+-- Returns the components of `graph`, whose nodes `"item" + i` are `items[i]`,
+-- in the order they are initialized, each with its members in written order
+-- so that a cycle is reported at its first item.
+--
+-- The items that run -- `let`, `var` and statements -- run in written order.
+-- Before one runs, the components it needs, transitively, that have not run
+-- yet are collected, and run by repeatedly taking the earliest-written one
+-- whose own needs have all run. A component with no `let`, `var` or
+-- statement -- functions, instance and method nodes -- runs nothing, and is
+-- taken as soon as its needs have run, so that where a function is written
+-- never holds back a binding that calls it. So a statement, which nothing
+-- needs, never moves, and a binding runs after its own needs but otherwise in
+-- written order. A function is reached only as a need: started from, it would
+-- initialize what it reads at its own place. Whatever no running item needs
+-- runs nothing, and goes last.
+--
+-- Each pick scans the ready set, so an item whose needs fan out costs time
+-- quadratic in how many become ready at once. A heap would make each pick
+-- logarithmic at the cost of a structure the library does not have.
+fun initializationOrder(graph : Map String (Set.Set String), items : Vec Stmt) -> Vec (Vec String) {
+	let position = fun(key : String) -> Int = match String.stripPrefix(key, "item") {
+		Some(digits) -> Option.unwrapOr(Int.parse(digits), -1)
+		None         -> -1
+	}
+	let components = Vec.map(
+		Deps.sccs(graph),
+		fun(c) = Vec.sortByKey(c, fun(k) = position(k)),
+	)
+	let componentOf = Map.new()
+	for var c = 0; c < len(components); c = c + 1 {
+		for key in components[c] { Map.put(componentOf, key, c) }
+	}
+	-- The first-written item of a component that runs, or -1 for one that
+	-- runs nothing, which is taken first when it is ready.
+	let rank = Vec.map(components, fun(c) {
+		var least = -1
+		for key in c {
+			let p = position(key)
+			let runs = p >= 0
+				&& match items[p].kind {
+					SFun(_) -> False
+					_       -> True
+				}
+			if runs && (least < 0 || p < least) { least = p }
+		}
+		least
+	})
+	let needs = Vec.map(components, fun(c) {
+		let out = Set.new()
+		for key in c {
+			for next in Set.elements(Map.getOr(graph, key, Set.new())) {
+				if let Some(d) = Map.get(componentOf, next) { Set.add(out, d) }
+			}
+		}
+		let _ = Set.remove(out, Map.getOr(componentOf, c[0], -1))
+		out
+	})
+	let neededBy = Vec.map(components, fun(_) = Vec.new(2))
+	for var c = 0; c < len(components); c = c + 1 {
+		for d in Set.elements(needs[c]) { Vec.push(neededBy[d], c) }
+	}
+	let done = Set.new()
+	let out = Vec.new(len(components))
+	let run = fun(start : Int) {
+		if Set.contains(done, start) { return }
+		let wanted = Set.new()
+		let pending = [start]
+		while let Some(c) = Vec.pop(pending) {
+			if Set.contains(done, c) || Set.contains(wanted, c) { continue }
+			Set.add(wanted, c)
+			for d in Set.elements(needs[c]) { Vec.push(pending, d) }
+		}
+		-- Kahn's algorithm over what was collected: each component counts
+		-- its needs that have not run, and is ready at zero.
+		let waiting = Map.new()
+		let ready = []
+		for c in Set.elements(wanted) {
+			let count = len(Array.filter(Set.elements(needs[c]), fun(d) = !Set.contains(done, d)))
+			Map.put(waiting, c, count)
+			if count == 0 { Vec.push(ready, c) }
+		}
+		while len(ready) > 0 {
+			var at = 0
+			for var r = 1; r < len(ready); r = r + 1 {
+				let c = ready[r]
+				let b = ready[at]
+				if rank[c] < rank[b] || (rank[c] == rank[b] && c < b) { at = r }
+			}
+			let best = ready[at]
+			ready[at] = ready[len(ready) - 1]
+			let _ = Vec.pop(ready)
+			Set.add(done, best)
+			Vec.push(out, components[best])
+			for c in neededBy[best] {
+				if let Some(count) = Map.get(waiting, c) {
+					Map.put(waiting, c, count - 1)
+					if count == 1 { Vec.push(ready, c) }
+				}
+			}
+		}
+	}
+	for var i = 0; i < len(items); i = i + 1 {
+		if let SFun(_) = items[i].kind { continue }
+		run(Map.getOr(componentOf, "item" + Int.toString(i), -1))
+	}
+	for var c = 0; c < len(components); c = c + 1 { run(c) }
 	out
 }
 
@@ -2527,10 +2634,25 @@ fun buildDefinition(g : Generator, group : Vec Stmt) -> (
 	}
 	let stmt = group[0]
 	match stmt.kind {
-		SLet(pat, value) -> letDefinition(g, pat, value, False)
-		SVar(pat, value) -> letDefinition(g, pat, value, True)
-		_                -> bug("only functions may share a binding group", Some(stmt.span))
+		SLet(pat, value)         -> letDefinition(g, pat, value, False)
+		SVar(pat, value)         -> letDefinition(g, pat, value, True)
+		SExpr(_) | SAssign(_, _) -> statementDefinition(g, stmt)
+		_                        -> bug("only functions may share a binding group", Some(stmt.span))
 	}
+}
+
+-- A top-level statement: an initializer that binds nothing, as `let _ = e`
+-- is, whose value is discarded as a block's statement's is.
+fun statementDefinition(g : Generator, stmt : Stmt) -> (
+	Vec (Int, String, Ty.Type),
+	Constraint,
+	Bool,
+	Vec (Int, String, Scheme),
+) {
+	push(g)
+	let _ = genStmt(g, stmt)
+	if let SExpr(x) = stmt.kind { Typed.discard(g.types, x) }
+	([], pop(g), False, [])
 }
 
 fun letDefinition(g : Generator, pat : Pat, value : Expr, isVar : Bool) -> (

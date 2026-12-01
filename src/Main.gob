@@ -246,6 +246,10 @@ type Settings = Settings {
 	-- Whether resolution records what each name means, which only the
 	-- `definitions` dump reads.
 	recordingDefinitions : Bool
+	-- Whether this compile documents modules, as `doc` does. It loads every
+	-- file as an import of an entry it writes, so any module may have
+	-- statements at the top level.
+	documenting : Bool
 }
 
 -- The settings of a command that takes no compile flags: the host, a plain
@@ -259,6 +263,7 @@ let defaults = Settings {
 	typesFormat          = None
 	levels               = Lint.defaultLevels()
 	recordingDefinitions = False
+	documenting          = False
 }
 
 -- What `--debug` and `-g` ask for: nothing; the line table, each function's
@@ -292,6 +297,7 @@ fun withDefinitions(settings : Settings) -> Settings = Settings {
 	typesFormat          = settings.typesFormat
 	levels               = settings.levels
 	recordingDefinitions = True
+	documenting          = settings.documenting
 }
 
 fun debugNamed(level : String) -> Debug = match level {
@@ -469,6 +475,7 @@ fun run() {
 		typesFormat          = typesFormat
 		levels               = levels
 		recordingDefinitions = False
+		documenting          = False
 	}
 	let sink = if building {
 		Some(openSink(settings, output, format, paths, len(Set.elements(dumps)) > 0))
@@ -871,7 +878,17 @@ let highlightSynopsis = "usage: turkey highlight FILE\n       turkey highlight -
 -- imports each module and nothing else, so a library module, which cannot be
 -- an entry itself, is checked as it is when a program imports it.
 fun doc(p : Args.Parser) -> Unit {
-	let settings = defaults
+	let settings = Settings {
+		target               = defaults.target
+		build                = defaults.build
+		timings              = defaults.timings
+		debug                = defaults.debug
+		linting              = defaults.linting
+		typesFormat          = defaults.typesFormat
+		levels               = defaults.levels
+		recordingDefinitions = defaults.recordingDefinitions
+		documenting          = True
+	}
 	let paths = []
 	var site = None
 	loop {
@@ -1192,7 +1209,7 @@ fun compile(
 	}
 	write(String.drain(b))
 	if through("core") { return }
-	let main = Map.getOr(entry.scope.values, "main", "main")
+	let main = entryMain(entry)
 	let specialized = monomorphized(settings, front, main, program)
 	at = lap(settings, "mono", at)
 	if wants("mono") { dumpMono(b, front.classes, entry, specialized) }
@@ -1255,8 +1272,8 @@ fun compile(
 }
 
 -- Selection and the module writer for a wasm target, from the low IR
--- `module_` that `compile` lowered the program to, whose `main` is the
--- function `main`. `wants` and `through` are `compileArm64`'s.
+-- `module_` that `compile` lowered the program to. `main` is the entry
+-- module's `main`, if it has one. `wants` and `through` are `compileArm64`'s.
 fun compileWasm(
 	settings : Settings,
 	b : String.Builder,
@@ -1265,7 +1282,7 @@ fun compileWasm(
 	through : fun(String) -> Bool,
 	sink : Option Sink,
 	decls : Decls.DeclTable,
-	main : String,
+	main : Option String,
 	module_ : SsaLower.Module,
 	files : Position.Files,
 ) -> Unit {
@@ -1330,8 +1347,9 @@ fun foreignLibraries(decls : Decls.DeclTable) -> Map String String {
 
 -- Selection, register allocation, emission and the executable writer for an
 -- arm64 target, from the low IR `module_` that `compile` lowered the program
--- to, whose `main` is the function `main`. `wants` says whether a dump was
--- asked for, and `through` whether the compile stops at or before a stage.
+-- to. `main` is the entry module's `main`, if it has one. `wants` says
+-- whether a dump was asked for, and `through` whether the compile stops at or
+-- before a stage.
 fun compileArm64(
 	settings : Settings,
 	b : String.Builder,
@@ -1342,7 +1360,7 @@ fun compileArm64(
 	sink : Option Sink,
 	decls : Decls.DeclTable,
 	tags : Map String Int,
-	main : String,
+	main : Option String,
 	module_ : SsaLower.Module,
 	files : Position.Files,
 ) -> Unit {
@@ -1660,6 +1678,7 @@ fun loadSource(settings : Settings, source : Source) -> (
 ) {
 	let library = libRoot()
 	let loader = Modules.newLoader([directoryOf(source.name), library])
+	loader.statementsAnywhere = settings.documenting
 	let entry = Modules.loadEntry(loader, source, "Main")
 	-- An import that failed leaves its names out of scope, and resolving
 	-- against that scope would report every use of them again.
@@ -1940,7 +1959,7 @@ fun lowered(settings : Settings, checked : Checked) -> Core.CProgram {
 fun monomorphized(
 	settings : Settings,
 	front : Front,
-	main : String,
+	main : Option String,
 	program : Core.CProgram,
 ) -> Core.CProgram {
 	let specialized = Mono.monomorphize(
@@ -1988,7 +2007,7 @@ fun dumpMono(
 fun optimize(
 	settings : Settings,
 	front : Front,
-	main : String,
+	main : Option String,
 	specialized : Core.CProgram,
 ) -> Core.CProgram {
 	-- Each step's time, for `--timings`, under `opt.`.
@@ -2523,7 +2542,7 @@ type Out = Out {
 fun emitModule(
 	settings : Settings,
 	path : String,
-	main : String,
+	main : Option String,
 	module_ : SsaLower.Module,
 	files : Position.Files,
 	types : DebugTypes.Types,
@@ -3741,7 +3760,9 @@ fun visibleConstructors(m : Modules.Module) -> Set.Set String {
 	out
 }
 
--- `main`, if the entry module defines one, is `fun() -> Unit`.
+-- `main`, if the entry module defines one, is declared with `fun` and is
+-- `fun() -> Unit`. The program calls only a `main` declared with `fun`, so
+-- one bound with `let` would be skipped without a word.
 --
 -- Checked on the scheme once inference is done, so a `main` that generalized is
 -- refused with the type it was given. Without this a `main` returning a value
@@ -3750,8 +3771,18 @@ fun visibleConstructors(m : Modules.Module) -> Set.Set String {
 fun checkMain(entry : Modules.Module, env : Constraints.Env, classes : Classes.ClassTable) -> Unit {
 	for item in entry.program.decls {
 		if let DStmt(s) = item {
-			for (name, _) in bindingNames(s) {
+			for (name, span) in bindingNames(s) {
 				if name == Prelude.internal(entry.name, "main") {
+					if !isFun(s) {
+						Diag.report(
+							Diag.at(
+								"type error",
+								"'main' is the entry point and must be declared with 'fun'",
+								span,
+							),
+						)
+						continue
+					}
 					if let Some(binding) = Constraints.lookup_(env, name) {
 						let scheme = reduced(classes, binding.scheme)
 						if !isEntryType(scheme) {
@@ -3771,6 +3802,24 @@ fun checkMain(entry : Modules.Module, env : Constraints.Env, classes : Classes.C
 			}
 		}
 	}
+}
+
+fun isFun(s : Stmt) -> Bool = if let SFun(_) = s.kind { True } else { False }
+
+-- The entry module's `main`, by the name the backend calls it by: the `fun`
+-- the entry declares, and not a `main` it imports.
+fun entryMain(entry : Modules.Module) -> Option String {
+	let own = Prelude.internal(entry.name, "main")
+	for item in entry.program.decls {
+		if let DStmt(s) = item {
+			if let SFun(_) = s.kind {
+				for (name, _) in bindingNames(s) {
+					if name == own { return Some(own) }
+				}
+			}
+		}
+	}
+	None
 }
 
 -- Instantiable at `fun() -> Unit` is what is asked: a `main` that only panics

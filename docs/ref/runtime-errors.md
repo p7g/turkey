@@ -157,7 +157,7 @@ instead.
 
 ## Exit status
 
-A program that returns from `main` normally exits with status 0, and one that
+A program that finishes normally exits with status 0, and one that
 panics exits with status 1. To exit with another status, call
 `System.Env.exit(status)` from the library module `System.Env`
 ([Modules](modules.md#imports)); it stops the program at once, without a

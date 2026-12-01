@@ -609,7 +609,7 @@ program starts. The buffer is written out:
 * before each read of standard input through `System.IO.stdin()`, when
   standard input is a terminal, so that a prompt appears before the program
   waits for an answer;
-* when the program ends: when `main` returns, when `System.Env.exit` is called,
+* when the program ends: when it finishes, when `System.Env.exit` is called,
   and when the program panics, before the panic's message;
 * when the program calls `System.IO.flush(System.IO.stdout())`.
 

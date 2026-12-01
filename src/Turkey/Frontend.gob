@@ -66,16 +66,14 @@ import Turkey.Checks as Checks
 
 --- How a compile runs: what the command line chose, for every file of a run,
 --- or what an in-process caller chose for one check. Each stage that reads it
---- is handed it, so one process can run compiles with different settings.
+--- is handed it, so compiles in one process may differ in it.
 type Settings = Settings {
 	--- What `--target` chose.
 	target : Target.Target
 	--- What the other flags did (`Turkey.Build`).
 	build : Build.Build
-	--- `--timings`: how long each phase took, and how the backend's time is
-	--- spread over functions, on stderr. What a decision about parallel or
-	--- incremental compilation needs to know first: which phases are worth
-	--- splitting, and whether the work in them is even enough to split.
+	--- `--timings`: whether the command line prints, on stderr, how long each
+	--- phase took and how the backend's time is spread over functions.
 	timings : Bool
 	--- How much debug information `build` writes (`Debug`). The code is the
 	--- same at every level; only the items `Turkey.Emit` and `Turkey.Dwarf`
@@ -88,8 +86,8 @@ type Settings = Settings {
 	typesFormat : Option TypesFormat
 	--- What `--allow`, `--warn`, `--deny` and `--deny-warnings` chose.
 	levels : Lint.Levels
-	--- Whether resolution records what each name means, which only the
-	--- `definitions` dump reads.
+	--- Whether resolution records what each name the program writes means
+	--- (`Turkey.Definitions`), in the binder table `loadSource` returns.
 	recordingDefinitions : Bool
 	-- Whether this compile documents modules, as `doc` does. It loads every
 	-- file as an import of an entry it writes, so any module may have
@@ -98,10 +96,9 @@ type Settings = Settings {
 }
 
 --- What `--debug` and `-g` ask for: nothing; the line table, each function's
---- name and range, and the calls inlined into it (`--debug=lines`), which is
---- what a profiler and a backtrace need; or that and each function's
---- variables, with their locations and types (`-g`, `--debug=full`), which is
---- what a debugger needs to show values.
+--- name and range, and the calls inlined into it (`--debug=lines`); or that
+--- and each function's variables, with their locations and types (`-g`,
+--- `--debug=full`).
 type Debug = NoDebug | Lines | Full
 
 --- How `--types` lists the types of the program's top-level bindings: as
@@ -154,10 +151,9 @@ type Checking = Checking {
 --- Runs as a compile of its own, in a quiet session and a lint run of its
 --- own (`Diag.withQuietSession`, `Lint.withRun`): what it reports reaches no
 --- other compile. It writes no file, and nothing to stdout or stderr unless
---- the compile ends the process, which these still do:
+--- the compile ends the process. These end it:
 ---
---- * a parse error found at a site of the parser that still exits
----   (`Parser.fatal`);
+--- * a parse error found at a site of the parser that exits (`Parser.fatal`);
 --- * a construct desugaring cannot translate (`Desugar`'s "unsupported");
 --- * an internal error.
 ---
@@ -207,7 +203,10 @@ type Loaded = Loaded {
 	entry : Modules.Module
 	--- Which binder each binding occurrence and reference means, and, when
 	--- `Settings.recordingDefinitions` asked for it, what each name the
-	--- program writes means (`Turkey.Definitions`).
+	--- program writes means (`Turkey.Definitions`). Every entry resolution
+	--- and desugaring made is complete. It is the table `Checked.binders`
+	--- is, and `checkLoaded` adds to it the binders of the method calls it
+	--- resolves; after a type error those additions may be partial.
 	binders : Binders.Table
 }
 
@@ -288,13 +287,13 @@ type Checked = Checked {
 	env : Constraints.Env
 	--- The type of every expression and pattern, once solved.
 	types : Typed.TypeTable
-	--- Every module's top-level items, in evaluation order. A binding is
-	--- always initialized before anything that reads it, and the lowering
-	--- keeps that order because the running program depends on it.
+	--- Every module's top-level items, in evaluation order: a binding comes
+	--- before every item that reads it.
 	ordered : Vec Stmt
 	--- The modules that came from the shipped library.
 	library : Set.Set String
-	--- Which binder each binding occurrence and reference means.
+	--- Which binder each binding occurrence and reference means: the table
+	--- `Loaded.binders` is, with the binders of every method call added.
 	binders : Binders.Table
 	--- Every module's file, in the order the modules were loaded: what a
 	--- source position's file number counts.
@@ -822,8 +821,7 @@ fun reduced(classes : Classes.ClassTable, scheme : Ty.Scheme) -> Ty.Scheme {
 --- Returns the bindings and class methods `m` declares at the top level, in
 --- the order it declares them, each with where it is declared and its
 --- scheme. Each is under the name its author wrote rather than the qualified
---- one resolution gave it: the module a name came from is not news to the
---- person who wrote the file. A `fun` or a method is where its declaration
+--- one resolution gave it. A `fun` or a method is where its declaration
 --- starts, and a variable a `let` or `var` pattern binds is where the pattern
 --- writes it.
 fun signatures(

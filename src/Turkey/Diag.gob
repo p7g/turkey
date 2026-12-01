@@ -13,6 +13,9 @@ export (
 	writeJSON,
 	writingJSON,
 	fail,
+	stop,
+	stopped,
+	exitIfStopped,
 	short,
 	compiling,
 	report,
@@ -42,9 +45,11 @@ export (
 --- Turkey has no exceptions, so a stage cannot stop part way through a unit of
 --- work and unwind to the next one. Instead a site that finds an error
 --- `report`s it and carries on with a harmless answer, and the driver decides,
---- at the end of each stage, whether to go on (`stopOnErrors`). `fail` is the
---- older way, and stays for the sites that cannot carry on: it prints what has
---- been reported, renders its own diagnostic and exits.
+--- at the end of each stage, whether to go on (`stopOnErrors`). A site that
+--- cannot carry on `stop`s the compile and returns a harmless answer, which its
+--- callers must not use: each checks `stopped` and returns in turn. `fail` is
+--- the older way, and stays for the sites that cannot return: it stops the
+--- compile and exits.
 ---
 --- What a compile has reported, and how it prints and ends, belongs to the
 --- compile rather than the process: every function here that reads or changes
@@ -300,6 +305,9 @@ type Session = Session {
 	-- reports.
 	var failStatus : Int
 	var failNote   : String
+	-- The status the compile exits with once it has stopped (`stop`), or
+	-- `None` while it goes on.
+	var stoppedWith : Option Int
 }
 
 let sessions : ScopedValue Session = ScopedValue.new()
@@ -329,6 +337,7 @@ fun withSession(f : fun() -> a) -> a {
 		rewriteNote = ""
 		failStatus  = 1
 		failNote    = ""
+		stoppedWith = None
 	}
 	ScopedValue.with(sessions, fresh, f)
 }
@@ -414,7 +423,7 @@ fun exitFrom(session : Session, status : Int) -> a {
 --- its first error is most often that error seen again from another use.
 fun report(d : Diag) -> Unit {
 	let session = current()
-	if session.muted > 0 { return }
+	if Option.isSome(session.stoppedWith) || session.muted > 0 { return }
 	if let Some(errors) = session.held {
 		if let Error = d.severity { Vec.push(errors, d) }
 		return
@@ -495,9 +504,11 @@ fun resumeCollecting() -> Unit {
 }
 
 --- Prints what has been reported, in source order, to stderr. Exits with status
---- 1 if any of it was an error, and returns otherwise.
+--- 1 if any of it was an error, and returns otherwise. After `stop`, prints
+--- nothing and exits as `exitIfStopped` does.
 fun stopOnErrors() -> Unit {
 	let session = current()
+	exitIfStoppedIn(session)
 	printCollected(session)
 	if session.errorSeen { exitFrom(session, 1) }
 }
@@ -514,18 +525,33 @@ fun printCollected(session : Session) -> Unit {
 	Vec.clear(session.collected)
 }
 
---- Prints what has been reported, then `d`, and exits.
+--- Stops the compile with `d`, as `stop` does, and exits with the status
+--- recorded at the stop. After an earlier `stop`, prints nothing and exits
+--- with the status recorded then.
+---
+--- Diverges, so it may be used where a value is expected.
+fun fail(d : Diag, filename : String) -> a = failFrom(current(), d, filename)
+
+fun failFrom(session : Session, d : Diag, filename : String) -> a {
+	stopIn(session, d, filename)
+	exitFrom(session, Option.unwrapOr(session.stoppedWith, session.failStatus))
+}
+
+--- Prints what has been reported, then `d`, and returns. From then on this
+--- session's compile has stopped: `report` drops what it is given, and
+--- `fail`, `stopOnErrors` and `exitIfStopped` print nothing more and exit
+--- with the status `failWith` had set at the stop. A later `stop` does
+--- nothing. Another session, nested or later, is not stopped.
 ---
 --- `d` is left out when an error has already been reported in the current
 --- unit, as `report` would leave it out. So is an internal error once any
 --- error has been reported: the stage went on past that error with a harmless
 --- answer in its place, and we assume a check that fails afterwards is failing
 --- on that answer, not on a bug of its own.
----
---- Diverges, so it may be used where a value is expected.
-fun fail(d : Diag, filename : String) -> a = failFrom(current(), d, filename)
+fun stop(d : Diag, filename : String) -> Unit = stopIn(current(), d, filename)
 
-fun failFrom(session : Session, d : Diag, filename : String) -> a {
+fun stopIn(session : Session, d : Diag, filename : String) -> Unit {
+	if Option.isSome(session.stoppedWith) { return }
 	printCollected(session)
 	let cascade = session.unitFailed || (session.errorSeen && d.stage == "internal error")
 	if session.failNote != "" { let _ = IO.writeText(IO.stderr(), session.failNote) }
@@ -537,7 +563,20 @@ fun failFrom(session : Session, d : Diag, filename : String) -> a {
 		}
 		let _ = IO.writeText(IO.stderr(), shownAs(session.json, d, name))
 	}
-	exitFrom(session, session.failStatus)
+	session.errorSeen = True
+	session.stoppedWith = Some(session.failStatus)
+}
+
+--- Returns whether `stop` or `fail` has stopped this session's compile.
+fun stopped() -> Bool = Option.isSome(current().stoppedWith)
+
+--- Exits as `fail` would have, if this session's compile has stopped, and
+--- returns otherwise. For a caller that cannot return a stopped compile to its
+--- own caller.
+fun exitIfStopped() -> Unit = exitIfStoppedIn(current())
+
+fun exitIfStoppedIn(session : Session) -> Unit {
+	if let Some(status) = session.stoppedWith { exitFrom(session, status) }
 }
 
 --- Makes `fail` exit with `status` from now on in this session, after

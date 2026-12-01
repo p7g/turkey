@@ -33,14 +33,24 @@ def test_sessions_are_independent(tmp_path: Path) -> None:
         "inner session starts clean: True",
         "outer session keeps its count: True",
         "outer session still writes text: True",
+        "first session is stopped: True",
+        "next session is not stopped: True",
+        "next session fails with its own status: True",
+        "outer session is not stopped after an inner stop: True",
         "every worker sees its session: True",
         "first compile denies its warning: True",
         "second compile warns as a fresh one does: True",
         "outer compile warns after an inner one denies: True",
     ]
     # The second session prints its own warning and nothing the first
-    # reported.
-    assert result.stderr == "second.gob: warning: second session's warning\n"
+    # reported. A stopped session prints its stop and drops what follows,
+    # and the session after it prints its own warning.
+    assert result.stderr == (
+        "second.gob: warning: second session's warning\n"
+        "stopped.gob: parse error: first session's stop\n"
+        "next.gob: warning: next session's warning\n"
+        "inner.gob: parse error: inner session's stop\n"
+    )
     # The last session's exit removes the file it named, and not the one an
     # earlier session named.
     assert (tmp_path / "earlier").exists()

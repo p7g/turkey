@@ -134,3 +134,11 @@ def test_an_unknown_format_is_refused(tmp_path: Path) -> None:
     status, stderr = check(tmp_path, "fun main() {}\n", "--diagnostics=xml")
     assert status == 2
     assert stderr == "turkey: unknown diagnostics format 'xml'; the formats are 'text' and 'json'\n"
+
+
+def test_a_qualified_infix_target_is_spanned_whole(tmp_path: Path) -> None:
+    status, stderr = check(tmp_path, "infix Combine (<+>) = Int.nope\nfun main() { }\n")
+    assert status == 1
+    [found] = diagnostics(stderr)
+    assert (found["line"], found["column"], found["endLine"], found["endColumn"]) == (1, 23, 1, 31)
+    assert found["message"] == "'Int.nope' is not defined"

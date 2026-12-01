@@ -1,0 +1,174 @@
+-- An entry point in `src/`, beside `FreshCases.gob`: runs several
+-- `Diag.withSession`s and `Lint.withRun`s in one process and prints what each
+-- sees of the others, one line per fact. Every line ends in `True` when sessions are
+-- independent.
+--
+-- With the argument `outside`, it calls `Diag` outside every session
+-- instead, which panics. With a directory as its argument, it ends by
+-- exiting through a session's `exit`, after naming one file in that
+-- directory for an earlier session to remove and one for the last.
+--
+-- `tests/test_sessions.py` runs it.
+
+import System.Env as Env
+import System.File as File
+import System.Parallel as Parallel
+import Turkey.Ast (Program(..))
+import Turkey.Diag as Diag
+import Turkey.Lint as Lint
+import Turkey.Lint (Check(..), Level(..), Levels(..), Reported(..), Tier(..))
+import Turkey.Parser as Parser
+import Turkey.Source (Source(..))
+import Turkey.Typed as Typed
+
+fun main() {
+	let args = Env.args()
+	if len(args) > 0 && args[0] == "outside" {
+		print("outside: ${Diag.hasErrors()}")
+		return
+	}
+	collectors()
+	formats()
+	statuses()
+	nesting()
+	workers()
+	lintRuns()
+	if len(args) > 0 { leftovers(args[0]) }
+}
+
+fun say(fact : String, holds : Bool) -> Unit = print("${fact}: ${holds}")
+
+-- A session that reported an error leaves the next with nothing reported,
+-- and the next prints only its own diagnostics.
+fun collectors() -> Unit {
+	Diag.withSession(fun() {
+		Diag.report(Diag.whole("type error", "first session's error"))
+		Diag.report(Diag.warning("first session's warning"))
+		say("first session counts its error", Diag.hasErrors() && Diag.errorCount() == 1)
+	})
+	Diag.withSession(fun() {
+		say("second session starts clean", !Diag.hasErrors() && Diag.errorCount() == 0)
+		Diag.compiling("second.gob")
+		Diag.report(Diag.warning("second session's warning"))
+		-- Prints the second session's warning alone, to stderr, and returns,
+		-- since this session has no error.
+		Diag.stopOnErrors()
+		say("second session has no error after printing", !Diag.hasErrors())
+	})
+}
+
+-- `writeJSON` in one session does not reach the next.
+fun formats() -> Unit {
+	Diag.withSession(fun() {
+		Diag.writeJSON()
+		say("first session writes JSON", Diag.writingJSON())
+	})
+	Diag.withSession(fun() = say("second session writes text", !Diag.writingJSON()))
+}
+
+-- `failWith` in one session leaves the next failing with status 1.
+fun statuses() -> Unit {
+	Diag.withSession(fun() {
+		let _ = Diag.failWith(3, "first session's note\n")
+	})
+	Diag.withSession(fun() {
+		let (status, note) = Diag.failWith(1, "")
+		say("second session fails with 1 and no note", status == 1 && note == "")
+	})
+}
+
+-- A nested session starts clean, and the outer one is as it was after it.
+fun nesting() -> Unit {
+	Diag.withSession(fun() {
+		Diag.report(Diag.whole("type error", "outer session's error"))
+		Diag.withSession(fun() {
+			say("inner session starts clean", !Diag.hasErrors())
+			Diag.writeJSON()
+			Diag.report(Diag.whole("type error", "inner session's error"))
+			Diag.report(Diag.whole("type error", "inner session's second error"))
+		})
+		say("outer session keeps its count", Diag.errorCount() == 1)
+		say("outer session still writes text", !Diag.writingJSON())
+	})
+}
+
+-- Tasks started inside a session see it.
+fun workers() -> Unit {
+	Diag.withSession(fun() {
+		Diag.writeJSON()
+		let seen = Parallel.map(Array.filled(64, ()), fun(_) = Diag.writingJSON())
+		say("every worker sees its session", Iter.all(seen, fun(json) = json))
+	})
+}
+
+-- Names `earlier` for the first session to remove and `last` for the second,
+-- and exits through the second. Only `last` is removed.
+fun leftovers(directory : String) -> Unit {
+	let earlier = directory + "/earlier"
+	let last = directory + "/last"
+	for path in [earlier, last] {
+		if let Left(e) = File.writeText(path, "") { error(Error.describe(e)) }
+	}
+	Diag.withSession(fun() = Diag.removeOnExit(earlier))
+	Diag.withSession(fun() {
+		Diag.removeOnExit(last)
+		Diag.exit(0)
+	})
+}
+
+-- A check that finds the whole of every module it is run on.
+let everywhere = Check {
+	name  = "everywhere"
+	level = Warn
+	tier  = BeforeDesugar(fun(f) = [Lint.finding(Lint.programOf(f).span, "found everywhere")])
+}
+
+-- Lints a module as one compile, in a session and a lint run of its own,
+-- with `levels`, and prints the level its one finding is reported at: at
+-- `Deny`, `Lint.report` would end the compile with status 1. Before that, it
+-- claims a module and holds a finding in a run it never finishes, which must
+-- not reach this one.
+fun lintRuns() -> Unit {
+	let denying = Levels { overrides = Map.new(), warningsDenied = True }
+	Diag.withSession(
+		fun() = Lint.withRun(fun() {
+			Lint.begin(denying)
+			let f = emptyModule("abandoned.gob")
+			Lint.claim(f, [])
+			Lint.runSyntactic([everywhere], f)
+		}),
+	)
+	say("first compile denies its warning", lintOnce(denying) == [Deny])
+	say("second compile warns as a fresh one does", lintOnce(Lint.defaultLevels()) == [Warn])
+	-- A compile run inside another, with its own levels, leaves the outer
+	-- one's levels and claims as they were.
+	let outer = Diag.withSession(
+		fun() = Lint.withRun(fun() {
+			Lint.begin(Lint.defaultLevels())
+			let f = emptyModule("outer.gob")
+			Lint.claim(f, [])
+			let _ = lintOnce(denying)
+			Lint.runSyntactic([everywhere], f)
+			Vec.map(Lint.runTyped([everywhere], Typed.newTypeTable()), _.level)
+		}),
+	)
+	say("outer compile warns after an inner one denies", outer == [Warn])
+}
+
+-- Returns the level of each finding of `everywhere` in one module, linted as
+-- one compile with `levels`.
+fun lintOnce(levels : Levels) -> Vec Level =
+	Diag.withSession(
+		fun() = Lint.withRun(fun() {
+			Lint.begin(levels)
+			let f = emptyModule("linted.gob")
+			Lint.claim(f, [])
+			Lint.runSyntactic([everywhere], f)
+			Vec.map(Lint.runTyped([everywhere], Typed.newTypeTable()), _.level)
+		}),
+	)
+
+fun emptyModule(path : String) -> Lint.File {
+	let text = "fun main() {}\n"
+	Lint.file(path, text, Parser.parse(Source { name = path, text = text }, []))
+}

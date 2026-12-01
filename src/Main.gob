@@ -240,6 +240,8 @@ type Settings = Settings {
 	linting : Bool
 	-- The format `--types` asked for, or None when it was not given.
 	typesFormat : Option TypesFormat
+	-- What `--allow`, `--warn`, `--deny` and `--deny-warnings` chose.
+	levels : Lint.Levels
 	-- Whether resolution records what each name means, which only the
 	-- `definitions` dump reads.
 	recordingDefinitions : Bool
@@ -254,6 +256,7 @@ let defaults = Settings {
 	debug                = NoDebug
 	linting              = False
 	typesFormat          = None
+	levels               = Lint.defaultLevels()
 	recordingDefinitions = False
 }
 
@@ -274,6 +277,18 @@ fun debugInfo(settings : Settings) -> Bool = match settings.debug {
 fun debugVariables(settings : Settings) -> Bool = match settings.debug {
 	Full -> True
 	_    -> False
+}
+
+-- Returns `settings` with resolution recording what each name means.
+fun recordingDefinitions(settings : Settings) -> Settings = Settings {
+	target               = settings.target
+	build                = settings.build
+	timings              = settings.timings
+	debug                = settings.debug
+	linting              = settings.linting
+	typesFormat          = settings.typesFormat
+	levels               = settings.levels
+	recordingDefinitions = True
 }
 
 fun debugNamed(level : String) -> Debug = match level {
@@ -360,6 +375,10 @@ fun run() {
 	var timings = False
 	var debug = NoDebug
 	var typesFormat = None
+	-- What the level flags chose, by check name; the last flag for a name
+	-- wins.
+	let overrides = Map.new()
+	var warningsDenied = False
 	var output = None
 	var format = Executable
 	var fixing = False
@@ -401,14 +420,11 @@ fun run() {
 					"json" -> { typesFormat = Some(TypesJSON) }
 					other -> die("unknown types format '${other}'; the formats are 'text' and 'json'")
 				}
-				Long("timings") -> {
-					timings = True
-					Opt.measure(True)
-				}
-				Long("allow")         -> setLevels(valueOf(p), Allow)
-				Long("warn")          -> setLevels(valueOf(p), Warn)
-				Long("deny")          -> setLevels(valueOf(p), Deny)
-				Long("deny-warnings") -> Lint.denyWarnings()
+				Long("timings")       -> { timings = True }
+				Long("allow")         -> setLevels(overrides, valueOf(p), Allow)
+				Long("warn")          -> setLevels(overrides, valueOf(p), Warn)
+				Long("deny")          -> setLevels(overrides, valueOf(p), Deny)
+				Long("deny-warnings") -> { warningsDenied = True }
 				Long("fix")           -> { fixing = True }
 				Long("dump") -> for stage in String.split(valueOf(p), ",") {
 					if !Array.contains(stages, stage) {
@@ -447,7 +463,8 @@ fun run() {
 		debug                = debug
 		linting              = True
 		typesFormat          = typesFormat
-		recordingDefinitions = Set.contains(dumps, "definitions")
+		levels = Lint.Levels { overrides = overrides, warningsDenied = warningsDenied }
+		recordingDefinitions = False
 	}
 	let sink = if building {
 		Some(openSink(settings, output, format, paths, len(Set.elements(dumps)) > 0))
@@ -477,14 +494,15 @@ fun valueOf(p : Args.Parser) -> String = match Args.value(p) {
 	Right(v)      -> v
 }
 
--- Sets the level of every check named in `names`, a comma-separated list.
-fun setLevels(names : String, level : Level) -> Unit {
+-- Sets the level in `overrides` of every check named in `names`, a
+-- comma-separated list.
+fun setLevels(overrides : Map String Level, names : String, level : Level) -> Unit {
 	for name in String.split(names, ",") {
 		if Option.isNone(Lint.named(Checks.registry, name)) {
 			let known = Array.map(Checks.registry, _.name)
 			die("unknown check '" + name + "'; the checks are " + String.join(known, ", "))
 		}
-		Lint.setLevel(name, level)
+		Map.put(overrides, name, level)
 	}
 }
 
@@ -1147,7 +1165,9 @@ fun compile(
 	if wants("classes") { dumpClasses(settings, b, path) }
 	write(String.drain(b))
 	var at = Stopwatch.start()
-	let (checked, entry, groups) = checkSource(settings, readOrDie(path))
+	-- Only this load records definitions: the dumps above discard theirs.
+	let checking = if wants("definitions") { recordingDefinitions(settings) } else { settings }
+	let (checked, entry, groups) = checkSource(checking, readOrDie(path))
 	at = lap(settings, "check", at)
 	if wants("types") { dumpTypes(b, checked, entry) }
 	if wants("definitions") { dumpDefinitions(b, checked, groups) }
@@ -1640,7 +1660,7 @@ fun loadSource(settings : Settings, source : Source) -> (
 	-- An import that failed leaves its names out of scope, and resolving
 	-- against that scope would report every use of them again.
 	Diag.stopOnErrors()
-	Lint.begin()
+	Lint.begin(settings.levels)
 	let libraryOwn = settings.linting && buildsLibrary(source.name, library)
 	let operators = Resolve.operators(loader.order, Resolve.arities(loader.order))
 	let binders = Binders.newTable()
@@ -1968,11 +1988,11 @@ fun optimize(
 ) -> Core.CProgram {
 	-- Each step's time, for `--timings`, under `opt.`.
 	var at = Stopwatch.start()
-	let first = Opt.reduceProgram(specialized, front.decls, front.binders)
+	let first = Opt.reduceProgram(specialized, front.decls, front.binders, settings.timings)
 	at = lap(settings, "opt.reduce", at)
 	let discovered = Joins.discover(first)
 	at = lap(settings, "opt.joins", at)
-	let second = Opt.reduceProgram(discovered, front.decls, front.binders)
+	let second = Opt.reduceProgram(discovered, front.decls, front.binders, settings.timings)
 	at = lap(settings, "opt.reduce", at)
 	-- Reachability again, now that the reductions have inlined calls away and
 	-- folded the branches a constant decides: what only they reached is dead.

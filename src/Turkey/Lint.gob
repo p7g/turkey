@@ -16,8 +16,8 @@ export (
 	importsOf,
 	finding,
 	named,
-	setLevel,
-	denyWarnings,
+	Levels(..),
+	defaultLevels,
 	levelOf,
 	begin,
 	claim,
@@ -205,31 +205,30 @@ fun named(registry : Array Check, name : String) -> Option Check {
 
 -- -- levels -------------------------------------------------------------------------
 
--- What the level flags set, by check name. The last flag for a name wins.
-var overrides : Map String Level = Map.new()
+--- What the level flags chose for a compile. `overrides` holds a level by
+--- check name, and `warningsDenied` makes every check whose level is `Warn`
+--- report at `Deny`.
+type Levels = Levels { overrides : Map String Level, warningsDenied : Bool }
 
--- Whether `--deny-warnings` was given.
-var warningsDenied = False
+--- Returns the levels of a compile given no level flags.
+fun defaultLevels() -> Levels = Levels { overrides = Map.new(), warningsDenied = False }
 
---- Makes `level` the level of the check named `name` from now on.
-fun setLevel(name : String, level : Level) -> Unit = Map.put(overrides, name, level)
-
---- Makes every check whose level is `Warn` report at `Deny` from now on.
-fun denyWarnings() -> Unit {
-	warningsDenied = True
-}
-
---- Returns the level `c`'s findings in own code are reported at.
-fun levelOf(c : Check) -> Level = match Map.getOr(overrides, c.name, c.level) {
-	Warn  -> if warningsDenied { Deny } else { Warn }
-	other -> other
-}
+--- Returns the level `c`'s findings in own code are reported at under
+--- `levels`.
+fun levelOf(levels : Levels, c : Check) -> Level =
+	match Map.getOr(levels.overrides, c.name, c.level) {
+		Warn  -> if levels.warningsDenied { Deny } else { Warn }
+		other -> other
+	}
 
 -- -- running ------------------------------------------------------------------------
 --
--- One run for the process, as `Turkey.Diag`'s collector is: a compile loads
+-- One run for the process at a time, which `begin` resets: a compile loads
 -- its modules a long way below the driver, and the front end runs on one
--- thread.
+-- thread. Two compiles running at once would share it.
+
+-- The levels `begin` was given.
+var levels : Levels = defaultLevels()
 
 -- The modules claimed as own code since `begin`, in the order claimed.
 var own : Vec File = []
@@ -248,8 +247,10 @@ var expectations : Vec Expectation = []
 -- theirs it removes, and the names that have removed one.
 type Expectation = Expectation { names : Vec Arg, scope : Span, met : Set.Set String }
 
---- Starts a run: forgets every module claimed and every finding held.
-fun begin() -> Unit {
+--- Starts a run whose checks report at `given`: forgets every module claimed
+--- and every finding held.
+fun begin(given : Levels) -> Unit {
+	levels = given
 	own = []
 	ownPaths = Set.new()
 	held = []
@@ -470,7 +471,7 @@ fun inside(a : Span, b : Span) -> Bool =
 -- Adds a finding of `c`, the `Expectations` check, to `out` for each name
 -- of each `expect` that removed nothing.
 fun unmet(c : Check, out : Vec Reported) -> Unit {
-	let level = levelOf(c)
+	let level = levelOf(levels, c)
 	if let Allow = level { return }
 	for e in expectations {
 		for name in e.names {
@@ -494,14 +495,14 @@ fun unmet(c : Check, out : Vec Reported) -> Unit {
 -- suite checks fixes, so that its fixes are checked too, or when an `expect`
 -- names it, so that the `expect` is met. Its findings are then kept at
 -- `Allow`, which reports and fixes nothing.
-fun runs(c : Check) -> Bool = match levelOf(c) {
+fun runs(c : Check) -> Bool = match levelOf(levels, c) {
 	Allow -> checkingFixes() || Iter.any(expectations, fun(e) = Iter.any(e.names, _.text == c.name))
 	_     -> True
 }
 
 -- Keeps the findings of `c` that are in own code.
 fun collect(c : Check, found : Vec Finding, into : Vec Reported) -> Unit {
-	let level = levelOf(c)
+	let level = levelOf(levels, c)
 	for f in found {
 		if isOwn(f.span.file) {
 			Vec.push(into, Reported { check = c.name, level = level, finding = f })

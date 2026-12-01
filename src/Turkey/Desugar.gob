@@ -349,6 +349,7 @@ fun program(p : Program, scope : Scope, binders : Binders.Table) -> Unit {
 	-- pass, sees no grouping parentheses.
 	for decl in p.decls { bareDecl(decl) }
 	for decl in p.decls {
+		if Diag.stopped() { return }
 		match decl {
 			DClass(c) -> for m in c.methods {
 				enter(d, m.id, m.span)
@@ -563,6 +564,7 @@ fun refuseEscapesIn(d : D, e : Expr, construct : String) -> Unit =
 				+ construct
 				+ "' with 'let' first",
 			found.span,
+			(),
 		)
 	}
 
@@ -712,11 +714,13 @@ fun expr(d : D, e : Expr, k : Cont, tail : Bool, flow : Bool) -> Expr {
 			"this 'return' is nested in another expression, so its value "
 				+ "cannot hold a '?'; make the 'return' a statement of its own",
 			e.span,
+			e,
 		)
 		EBreak(_) -> oops(
 			"this 'break' is nested in another expression, so its value "
 				+ "cannot hold a '?'; make the 'break' a statement of its own",
 			e.span,
+			e,
 		)
 		_ -> bug("'?' is not supported in this expression yet", e.span)
 	}
@@ -919,6 +923,7 @@ fun refuseInGuard(g : Expr, flow : Bool) -> Unit {
 			"a '?' can be in the first condition of an 'if' or 'while' but not a "
 				+ "later one; bind its value with 'let' before the 'if'",
 			g.span,
+			(),
 		)
 	}
 	if flow {
@@ -930,6 +935,7 @@ fun refuseInGuard(g : Expr, flow : Bool) -> Unit {
 					+ "an 'if' or 'while' in a block that holds a '?'; bind the "
 					+ "condition's value with 'let' before the 'if'",
 				found.span,
+				(),
 			)
 		}
 	}
@@ -1148,6 +1154,7 @@ fun loopExpr(d : D, e : Expr, k : Cont) -> Expr {
 				+ " holds a '?', so it cannot be nested "
 				+ "in another expression; bind its value with 'let' first",
 			e.span,
+			(),
 		)
 	}
 	let span = e.span
@@ -2043,11 +2050,17 @@ fun indexOptStmt(d : D, s : Option Stmt) -> Unit = if let Some(x) = s {
 
 -- -- diagnostics --------------------------------------------------------------------
 
--- Raises a construct the language allows and this pass cannot translate, and
--- ends the compile. The rewrite has no harmless answer to put in its place:
--- whatever it returned would be the translation of the rest of the block.
-fun oops(message : String, where : Span) -> a =
-	Diag.fail(Diag.at("unsupported", message, where), where.file)
+-- Raises a construct the language allows and this pass cannot translate: stops
+-- the compile (`Diag.stop`) and returns `fallback`. The rewrite has no
+-- harmless answer to put in its place, since whatever it returned would be
+-- the translation of the rest of the block. So the declaration being
+-- translated is the last one: `program` translates no more, and the driver
+-- discards what it made at its next check. A fallback need only be of the
+-- right type.
+fun oops(message : String, where : Span, fallback : a) -> a {
+	Diag.stop(Diag.at("unsupported", message, where), where.file)
+	fallback
+}
 
 -- Raises a check that only a compiler bug can fail.
 fun bug(message : String, where : Span) -> a =

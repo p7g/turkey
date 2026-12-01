@@ -36,6 +36,7 @@ def test_sessions_are_independent(tmp_path: Path) -> None:
         "every worker sees its session: True",
         "first compile denies its warning: True",
         "second compile warns as a fresh one does: True",
+        "outer compile warns after an inner one denies: True",
     ]
     # The second session prints its own warning and nothing the first
     # reported.

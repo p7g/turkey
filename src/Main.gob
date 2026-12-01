@@ -962,7 +962,7 @@ fun doc(p : Args.Parser) -> Unit {
 	}
 	Diag.compiling(entry)
 	let source = Source { name = entry, text = String.build(imports) }
-	let (checked, _, groups) = checkSource(settings, source)
+	let (checked, _, groups) = checkFile(settings, source)
 	let modules = []
 	let loaded = Map.new()
 	for group in groups {
@@ -1188,7 +1188,7 @@ fun compile(
 	var at = Stopwatch.start()
 	-- Only this load records definitions: the dumps above discard theirs.
 	let checking = if wants("definitions") { withDefinitions(settings) } else { settings }
-	let (checked, entry, groups) = checkSource(checking, readOrDie(path))
+	let (checked, entry, groups) = checkFile(checking, readOrDie(path))
 	at = lap(settings, "check", at)
 	if wants("types") { dumpTypes(b, checked, entry) }
 	if wants("definitions") { dumpDefinitions(b, checked, groups) }
@@ -1666,25 +1666,36 @@ fun loadProgram(settings : Settings, path : String) -> (
 	Vec (Vec Modules.Module),
 	Modules.Module,
 	Binders.Table,
-) =
-	loadSource(settings, readOrDie(path))
-
--- `loadProgram`, for an entry whose text is `source`, and whose modules are
--- looked for beside `source.name` and in the library.
-fun loadSource(settings : Settings, source : Source) -> (
-	Vec (Vec Modules.Module),
-	Modules.Module,
-	Binders.Table,
 ) {
+	let source = readOrDie(path)
+	let (loader, libraryOwn) = loaderFor(settings, source)
+	loadSource(settings, loader, libraryOwn, source)
+}
+
+-- A loader that looks for the modules of the program whose entry is `source`
+-- beside `source.name` and in the library, and whether the library is own
+-- code for this compile (`buildsLibrary`), as `loadSource` takes them.
+fun loaderFor(settings : Settings, source : Source) -> (Modules.Loader, Bool) {
 	let library = libRoot()
 	let loader = Modules.newLoader([directoryOf(source.name), library])
 	loader.statementsAnywhere = settings.documenting
+	(loader, settings.linting && buildsLibrary(source.name, library))
+}
+
+-- `loadProgram`, for an entry whose text is `source`, whose modules `loader`
+-- finds. `libraryOwn` is whether the library's own modules are checked and
+-- their findings reported.
+fun loadSource(
+	settings : Settings,
+	loader : Modules.Loader,
+	libraryOwn : Bool,
+	source : Source,
+) -> (Vec (Vec Modules.Module), Modules.Module, Binders.Table) {
 	let entry = Modules.loadEntry(loader, source, "Main")
 	-- An import that failed leaves its names out of scope, and resolving
 	-- against that scope would report every use of them again.
 	Diag.stopOnErrors()
 	Lint.begin(settings.levels)
-	let libraryOwn = settings.linting && buildsLibrary(source.name, library)
 	let operators = Resolve.operators(loader.order, Resolve.arities(loader.order))
 	let binders = Binders.newTable()
 	if settings.recordingDefinitions { Definitions.record(binders.definitions) }
@@ -3385,19 +3396,31 @@ fun frontOf(checked : Checked) -> Front = Front {
 }
 
 fun checkProgram(settings : Settings, path : String) -> (Checked, Modules.Module) {
-	let (checked, entry, _) = checkSource(settings, readOrDie(path))
+	let (checked, entry, _) = checkFile(settings, readOrDie(path))
 	(checked, entry)
 }
 
--- `checkProgram`, for an entry whose text is `source`, and every module of
--- the program, a component at a time.
-fun checkSource(settings : Settings, source : Source) -> (
+-- `checkSource`, with the loader and the library's ownership `loaderFor`
+-- gives.
+fun checkFile(settings : Settings, source : Source) -> (
 	Checked,
 	Modules.Module,
 	Vec (Vec Modules.Module),
 ) {
+	let (loader, libraryOwn) = loaderFor(settings, source)
+	checkSource(settings, loader, libraryOwn, source)
+}
+
+-- `checkProgram`, for an entry whose text is `source`, whose modules `loader`
+-- finds, and every module of the program, a component at a time.
+fun checkSource(
+	settings : Settings,
+	loader : Modules.Loader,
+	libraryOwn : Bool,
+	source : Source,
+) -> (Checked, Modules.Module, Vec (Vec Modules.Module)) {
 	Solved.resetDictNames()
-	let (groups, entry, binders) = loadSource(settings, source)
+	let (groups, entry, binders) = loadSource(settings, loader, libraryOwn, source)
 	Diag.stopOnErrors()
 	let checked = Checked {
 		decls = Decls.newDeclTable()
@@ -3846,7 +3869,10 @@ fun initialEnv(binders : Binders.Table) -> Constraints.Env {
 		let name = Prims.spelling(b)
 		let id = match Binders.named(binders, name) {
 			Some(id) -> id
-			None     -> die("internal error: the primitive '" + name + "' has no binder")
+			None -> Diag.fail(
+				Diag.whole("internal error", "the primitive '" + name + "' has no binder"),
+				"",
+			)
 		}
 		Constraints.define(env, id, name, Constraints.Binding {
 			scheme  = PrimTypes.spellingScheme(b)

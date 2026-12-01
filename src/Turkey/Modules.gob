@@ -411,6 +411,10 @@ type Loader = Loader {
 	--- Directory -> the names in it, for spelling a module's path exactly.
 	--- A directory that cannot be listed has no names.
 	listings : Map String (Array String)
+	--- Whether a module other than the entry may have statements at the top
+	--- level. Documenting loads every file as an import of an entry it
+	--- writes, and documents a program's entry file as well.
+	var statementsAnywhere : Bool
 }
 
 -- A module the walk has read, whose component is not finished.
@@ -425,18 +429,19 @@ type Opened = Opened {
 }
 
 fun newLoader(search : Array String) -> Loader = Loader {
-	search       = search
-	own          = programRoots(search)
-	modules      = Map.new()
-	targets      = Map.new()
-	order        = Vec.new(8)
-	groups       = Vec.new(8)
-	open         = Map.new()
-	tycons       = Vec.new(16)
-	variants     = Map.new()
-	classMembers = Map.new()
-	entry        = ""
-	listings     = Map.new()
+	search             = search
+	own                = programRoots(search)
+	modules            = Map.new()
+	targets            = Map.new()
+	order              = Vec.new(8)
+	groups             = Vec.new(8)
+	open               = Map.new()
+	tycons             = Vec.new(16)
+	variants           = Map.new()
+	classMembers       = Map.new()
+	entry              = ""
+	listings           = Map.new()
+	statementsAnywhere = False
 }
 
 --- The program, the effective imports it declares, and the module that starts
@@ -482,6 +487,23 @@ fun learnWellKnown(l : Loader) -> Unit {
 }
 
 let startupModule = "Turkey.Entry"
+
+-- Reports each top-level statement of a module other than the entry. Every
+-- module parses them, and nothing past this check treats the entry's
+-- differently.
+fun refuseStatements(program : Program) -> Unit {
+	for d in program.decls {
+		if let DStmt(s) = d {
+			if let SExpr(_) | SAssign(_, _) = s.kind {
+				report(
+					"only the entry module can have statements at the top level; "
+						+ "move this one into a function",
+					Some(s.span),
+				)
+			}
+		}
+	}
+}
 
 -- A module's name is its path: `Data.String` is `Data/String.gob` under one of
 -- the search roots. The last root is the library, and a module found there is
@@ -716,6 +738,7 @@ fun read(l : Loader, name : String, source : Option Source) -> Array String {
 		}
 	}
 	let program = parse(found, l.tycons)
+	if !entry && !l.statementsAnywhere { refuseStatements(program) }
 	let imported = Map.new()
 	Map.put(l.open, name, Opened {
 		name       = name

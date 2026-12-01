@@ -56,6 +56,7 @@ export      ::= IDENT
               | ".."
 top-level   ::= import | type-decl | class-decl | instance-decl
               | fun-decl | let-decl | var-decl | foreign-decl | infix-decl
+              | assignment | expression
 import      ::= "import" modname ("as" CONID)? import-list?
 import-list ::= "(" (entry ("," entry)*)? ")"
 entry       ::= item ("as" (IDENT | CONID | "_"))? | ".."
@@ -64,7 +65,9 @@ item        ::= IDENT | CONID | CONID "(" ".." ")" | CONID "(" CONID ("," CONID)
               | "module" modname
 ```
 
-Top-level items are separated by `separator`s.
+Top-level items are separated by `separator`s. An `assignment` or
+`expression` is allowed at the top level of the entry module only
+([Top-level statements](declarations.md#top-level-statements)).
 
 ## Types
 

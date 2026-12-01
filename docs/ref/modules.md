@@ -69,8 +69,8 @@ fun main() {
 `Int.toString` is the standard library's: the qualifier `Int` comes with
 [the Prelude](#the-prelude), which is a standard library module.
 
-The file the compiler is given is the **entry module**, and
-it must define [`main`](#the-entry-point). The entry module is called `Main`,
+The file the compiler is given is the **entry module**, and the program
+starts there ([The entry point](#the-entry-point)). The entry module is called `Main`,
 whatever its file is called, and no module may import it: neither as `Main`
 nor by the name its file would have as an ordinary module: beside an entry
 `Tool.gob`, `import Tool` is an error. So each file of a program is exactly
@@ -1196,11 +1196,43 @@ fun main() {
 
 ## The entry point
 
-A program starts by initializing the entry module's top-level bindings, and
-those of every module it imports (see [Top-level bindings](declarations.md#top-level-bindings)),
-and then calls `main`, which must be a function of type `fun() -> Unit`
-declared in the entry module. Any other type is an error at `main`'s
-definition:
+A program starts by running the top-level bindings of the entry module and of
+every module it imports, and the entry module's
+[top-level statements](declarations.md#top-level-statements), in the
+[initialization order](declarations.md#initialization-order). A program can be
+nothing but statements:
+
+<!-- run -->
+```kotlin
+let name = "world"
+print("hello, " + name)
+```
+
+```text
+hello, world
+```
+
+Then, if the entry module declares a function `main`, the program calls it.
+Statements and `main` can share a file, and the statements run first:
+
+<!-- run -->
+```kotlin
+let greeting = "hello"
+print("starting")
+
+fun main() {
+    print(greeting)
+}
+```
+
+```text
+starting
+hello
+```
+
+A `main` that an import brings in is not called. `main` must be declared with
+`fun`, and must have type `fun() -> Unit`. Any other type is an error at
+`main`'s definition:
 
 <!-- error: 'main' has type 'fun() -> String', and the entry point must have type 'fun() -> Unit' -->
 ```kotlin

@@ -10,8 +10,9 @@ export (Lexed(..), tokenize, tokenizeRaw, tokenizeLenient, applyNewlineRule, isO
 --- tables beside the tokens, so that the parser never has to skip them and a
 --- tool that reprints the source can still put them back.
 ---
---- A lex error ends the compile. `tokenizeLenient` stops at the first one
---- instead, for a tool that shows text that need not lex.
+--- A lex error stops the compile (`Diag.stop`), and the caller checks
+--- `Diag.stopped` before it reads the tokens. `tokenizeLenient` returns the
+--- error instead, for a tool that shows text that need not lex.
 ---
 --- Identifiers and numerals are ASCII: `[a-z_]` starts a name and `[0-9]` a
 --- numeral, so a Greek letter or a Devanagari digit starts neither. The rules
@@ -32,9 +33,7 @@ type Lexer = Lexer {
 	-- The last line on which a token or a comment ended, or 0 before the
 	-- first. A line break on any later line ends a blank line.
 	var lastContent : Int
-	-- Whether a lex error ends the compile. When it does not, the first error
-	-- is kept in `failure` and the lexer stops at the token it was in.
-	fatal       : Bool
+	-- The first lex error. The lexer stops at the token it was in.
 	var failure : Option Diag.Diag
 	-- The holes of string literals the lexer is inside, innermost last. A hole
 	-- holds ordinary tokens, and it ends at the first `}` that closes no `{`
@@ -126,19 +125,17 @@ fun bumpBy(lx : Lexer, count : Int) -> Unit {
 
 fun here(lx : Lexer) -> Span = span(lx.file, lx.line, lx.col)
 
--- Ends the compile, or, in a lenient lexer, keeps the first error and returns
--- `fallback`. The lexer cannot step over a malformed token and go on: where
--- the next token starts depends on where this one ends, and the parser cannot
--- recover from a token it was not given either.
+-- Keeps the first error and returns `fallback`. The lexer cannot step over a
+-- malformed token and go on: where the next token starts depends on where
+-- this one ends, and the parser cannot recover from a token it was not given
+-- either.
 --
--- So a lenient lexer goes no further than the token or comment it was in.
--- Every site returns as soon as `oops` returns, and every loop that called it
+-- So the lexer goes no further than the token or comment it was in. Every
+-- site returns as soon as `oops` returns, and every loop that called it
 -- breaks. The loop in `lex` checks `failure` after each token, so the
 -- fallback is never kept. A fallback must not lead its caller to `internal`.
 fun oops(lx : Lexer, message : String, where : Span, fallback : a) -> a {
-	let d = Diag.at("lex error", message, where)
-	if lx.fatal { return Diag.fail(d, lx.file) }
-	if let None = lx.failure { lx.failure = Some(d) }
+	if let None = lx.failure { lx.failure = Some(Diag.at("lex error", message, where)) }
 	fallback
 }
 
@@ -147,7 +144,7 @@ fun failed(lx : Lexer) -> Bool = match lx.failure {
 	None    -> False
 }
 
--- What a token site returns after a lenient `oops`. Never kept.
+-- What a token site returns after `oops`. Never kept.
 fun broken(where : Span) -> Token = plain(KEof, VNone, where)
 
 -- A check that only a bug in this module can fail.
@@ -182,7 +179,15 @@ fun charIsSign(c : Option Char) -> Bool = match c {
 
 -- -- pass one ----------------------------------------------------------------------
 
-fun tokenizeRaw(source : Source) -> Lexed = lex(source, True).0
+--- Returns the tokens of `source`, with a NEWLINE for every line break, and
+--- its comments and blank lines. A lex error stops the compile
+--- (`Diag.stop`), and the tokens and comments are then those
+--- `tokenizeLenient` returns, which end without an EOF.
+fun tokenizeRaw(source : Source) -> Lexed {
+	let (lexed, failure) = lex(source)
+	if let Some(d) = failure { Diag.stop(d, source.name) }
+	lexed
+}
 
 --- Returns the tokens and comments of `source` up to its first lex error, and
 --- that error; or all of them and `None`, as `tokenizeRaw` would. Never ends
@@ -190,9 +195,9 @@ fun tokenizeRaw(source : Source) -> Lexed = lex(source, True).0
 ---
 --- After an error, the tokens and comments are those that ended before the
 --- token or comment the error is in, and the tokens end without an EOF.
-fun tokenizeLenient(source : Source) -> (Lexed, Option Diag.Diag) = lex(source, False)
+fun tokenizeLenient(source : Source) -> (Lexed, Option Diag.Diag) = lex(source)
 
-fun lex(source : Source, fatal : Bool) -> (Lexed, Option Diag.Diag) {
+fun lex(source : Source) -> (Lexed, Option Diag.Diag) {
 	let lx = Lexer {
 		src         = source.text
 		file        = source.name
@@ -202,7 +207,6 @@ fun lex(source : Source, fatal : Bool) -> (Lexed, Option Diag.Diag) {
 		comments    = []
 		blankLines  = []
 		lastContent = 0
-		fatal       = fatal
 		failure     = None
 		holes       = []
 	}
@@ -1196,8 +1200,12 @@ fun canStart(k : Kind) -> Bool {
 	}
 }
 
+--- Returns `tokenizeRaw`'s tokens with the NEWLINEs that end no production
+--- removed (`applyNewlineRule`). Once the compile has stopped, returns
+--- `tokenizeRaw`'s answer as it is.
 fun tokenize(source : Source) -> Lexed {
 	let raw = tokenizeRaw(source)
+	if Diag.stopped() { return raw }
 	Lexed {
 		tokens     = applyNewlineRule(raw.tokens)
 		comments   = raw.comments

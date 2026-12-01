@@ -40,7 +40,10 @@ type P = P {
 	-- parameter. Zero is the common case, and it lets a boundary skip the walk.
 	var pending : Int
 	-- See `Program.letElses`.
-	letElses   : Vec LetElse
+	letElses : Vec LetElse
+	-- See `Program.labels` and `Program.names`.
+	labels     : Map Int Span
+	names      : Map Int Span
 	comments   : Vec Comment
 	blankLines : Vec Int
 	-- The source's lines, which a literal's text is read from, and the code
@@ -63,6 +66,8 @@ fun parse(source : Source, known : Vec String) -> Program {
 		explicit   = 0
 		pending    = 0
 		letElses   = []
+		labels     = Map.new()
+		names      = Map.new()
 		comments   = lexed.comments
 		blankLines = lexed.blankLines
 		lines      = String.lines(source.text)
@@ -350,6 +355,8 @@ fun parseProgram(p : P) -> Program {
 		imports      = imports
 		decls        = decls
 		letElses     = p.letElses
+		labels       = p.labels
+		names        = p.names
 		doStatements = []
 		comments     = p.comments
 		blankLines   = p.blankLines
@@ -469,7 +476,9 @@ fun parseModname(p : P) -> String =
 
 fun parseImport(p : P) -> ImportDecl {
 	let s = expect(p, "import").span
+	let nameStart = cur(p).span
 	let name = parseModname(p)
+	let nameSpan = close(p, nameStart)
 	var alias : Option String = None
 	var items : Option (Vec ImportItem) = None
 	var rest = False
@@ -491,7 +500,14 @@ fun parseImport(p : P) -> ImportDecl {
 			cur(p).span,
 		)
 	}
-	ImportDecl { span = close(p, s), name = name, alias = alias, items = items, rest = rest }
+	ImportDecl {
+		span     = close(p, s)
+		name     = name
+		nameSpan = nameSpan
+		alias    = alias
+		items    = items
+		rest     = rest
+	}
 }
 
 -- The names in the list after a `hiding` at the cursor, each as `x as _, `,
@@ -645,7 +661,7 @@ fun parseInfixDecl(p : P) -> InfixDecl {
 		group      = group
 		op         = text(opTok)
 		target     = target
-		targetSpan = targetTok.span
+		targetSpan = close(p, targetTok.span)
 	}
 }
 
@@ -653,9 +669,21 @@ fun parseInfixDecl(p : P) -> InfixDecl {
 
 fun parseTypeDecl(p : P) -> TypeDecl {
 	let s = expect(p, "type").span
-	let name = text(expectWhat(p, "CONID", "a type name"))
+	let nameTok = expectWhat(p, "CONID", "a type name")
+	let name = text(nameTok)
 	let params = Vec.new(2)
-	while at(p, "IDENT") { Vec.push(params, text(advance(p))) }
+	let paramSpans = Vec.new(2)
+	while at(p, "IDENT") {
+		let tok = advance(p)
+		Vec.push(params, text(tok))
+		Vec.push(paramSpans, tok.span)
+	}
+	let named = Named {
+		name       = name
+		nameSpan   = nameTok.span
+		params     = params
+		paramSpans = paramSpans
+	}
 	let derives = if eat(p, ":") { parseDerives(p) } else { [] }
 	skipToken(p, "=")
 
@@ -676,20 +704,22 @@ fun parseTypeDecl(p : P) -> TypeDecl {
 	if at(p, "CONID") && Token.kindName(peek(p, 1).kind) != "." {
 		let headName = text(cur(p))
 		if Token.kindName(peek(p, 1).kind) == "{" || rhsHasAlternatives(p) {
-			return parseDataRhs(p, s, name, params, derives)
+			return parseDataRhs(p, s, named, derives)
 		}
 		if headName == name || (!Vec.contains(p.tycons, headName) && constructorShaped(p)) {
-			return parseDataRhs(p, s, name, params, derives)
+			return parseDataRhs(p, s, named, derives)
 		}
 	}
 	let alias = parseTypeExpr(p)
 	TypeDecl {
-		span     = close(p, s)
-		name     = name
-		params   = params
-		derives  = derives
-		variants = None
-		alias    = Some(alias)
+		span       = close(p, s)
+		name       = name
+		nameSpan   = named.nameSpan
+		params     = params
+		paramSpans = paramSpans
+		derives    = derives
+		variants   = None
+		alias      = Some(alias)
 	}
 }
 
@@ -754,13 +784,15 @@ fun rhsHasAlternatives(p : P) -> Bool {
 	False
 }
 
-fun parseDataRhs(
-	p : P,
-	s : Span,
-	name : String,
-	params : Vec String,
-	derives : Vec Derive,
-) -> TypeDecl {
+-- The name and parameters of a type declaration, where they are written.
+type Named = Named {
+	name       : String
+	nameSpan   : Span
+	params     : Vec String
+	paramSpans : Vec Span
+}
+
+fun parseDataRhs(p : P, s : Span, named : Named, derives : Vec Derive) -> TypeDecl {
 	let variants = Vec.new(4)
 	Vec.push(variants, parseConDecl(p))
 	while eat(p, "|") {
@@ -768,12 +800,14 @@ fun parseDataRhs(
 		Vec.push(variants, parseConDecl(p))
 	}
 	TypeDecl {
-		span     = close(p, s)
-		name     = name
-		params   = params
-		derives  = derives
-		variants = Some(variants)
-		alias    = None
+		span       = close(p, s)
+		name       = named.name
+		nameSpan   = named.nameSpan
+		params     = named.params
+		paramSpans = named.paramSpans
+		derives    = derives
+		variants   = Some(variants)
+		alias      = None
 	}
 }
 
@@ -923,7 +957,9 @@ fun parseTypeExpr(p : P) -> Type {
 	match bareType(head).kind {
 		TECon(name, existing) -> {
 			if len(existing) == 0 {
-				return mkType(p, head.span, TECon(name, args))
+				let applied = mkType(p, head.span, TECon(name, args))
+				sameName(p, head.id, applied.id)
+				return applied
 			}
 			oops(
 				p,
@@ -959,7 +995,9 @@ fun parseAtype(p : P) -> Type {
 		-- resolved as one.
 		"CONID" -> {
 			step(p)
-			mkType(p, tok.span, TECon(dottedFrom(p, tok), []))
+			let named = mkType(p, tok.span, TECon(dottedFrom(p, tok), []))
+			Map.put(p.names, named.id, named.span)
+			named
 		}
 		"fun" -> {
 			step(p)
@@ -1015,7 +1053,11 @@ fun parseParenType(p : P, tok : Token) -> Type {
 		Vec.push(elems, parseTypeExpr(p))
 	}
 	skipToken(p, ")")
-	if len(elems) == 1 { return mkType(p, tok.span, TEParen(elems[0])) }
+	if len(elems) == 1 {
+		let parens = mkType(p, tok.span, TEParen(elems[0]))
+		sameName(p, elems[0].id, parens.id)
+		return parens
+	}
 	mkType(p, tok.span, TETuple(elems))
 }
 
@@ -1023,10 +1065,11 @@ fun parseParenType(p : P, tok : Token) -> Type {
 
 fun parseFunDecl(p : P, allowSignature : Bool) -> FunDecl {
 	let s = expect(p, "fun").span
-	let name = text(expectWhat(p, "IDENT", "a function name"))
+	let nameTok = expectWhat(p, "IDENT", "a function name")
+	let name = text(nameTok)
 	let context = parseContext(p)
 	if allowSignature && looksLikeSignature(p) {
-		return parseSignature(p, s, name, context)
+		return parseSignature(p, s, nameTok, context)
 	}
 	let params = parseParamList(p)
 	var ret : Option Type = None
@@ -1036,6 +1079,7 @@ fun parseFunDecl(p : P, allowSignature : Bool) -> FunDecl {
 		id          = freshId(p)
 		span        = close(p, s)
 		name        = name
+		nameSpan    = nameTok.span
 		params      = params
 		ret         = ret
 		body        = Some(body)
@@ -1076,7 +1120,8 @@ fun looksLikeSignature(p : P) -> Bool {
 	True
 }
 
-fun parseSignature(p : P, s : Span, name : String, context : Vec Pred) -> FunDecl {
+fun parseSignature(p : P, s : Span, nameTok : Token, context : Vec Pred) -> FunDecl {
+	let name = text(nameTok)
 	skipToken(p, "(")
 	let types = Vec.new(2)
 	while !at(p, ")") {
@@ -1104,6 +1149,7 @@ fun parseSignature(p : P, s : Span, name : String, context : Vec Pred) -> FunDec
 		id          = freshId(p)
 		span        = close(p, s)
 		name        = name
+		nameSpan    = nameTok.span
 		params      = params
 		ret         = Some(ret)
 		body        = None
@@ -1184,7 +1230,8 @@ fun parseForeignDecl(p : P, s : Span, library : Option ForeignLibrary) -> Decl {
 		oops(p, "the C symbol is empty; write its name between the quotes", tok.span)
 	}
 	skipToken(p, "fun")
-	let name = text(expectWhat(p, "IDENT", "a function name"))
+	let nameTok = expectWhat(p, "IDENT", "a function name")
+	let name = text(nameTok)
 	let (params, variadic) = parseForeignParams(p)
 	if !eat(p, "->") {
 		oops(
@@ -1248,6 +1295,7 @@ fun parseForeignDecl(p : P, s : Span, library : Option ForeignLibrary) -> Decl {
 					id          = freshId(p)
 					span        = close(p, s)
 					name        = name
+					nameSpan    = nameTok.span
 					params      = params
 					ret         = Some(ret)
 					body        = Some(body)
@@ -1263,14 +1311,15 @@ fun parseForeignDecl(p : P, s : Span, library : Option ForeignLibrary) -> Decl {
 		None          -> len(params)
 	}
 	DForeign(ForeignDecl {
-		id      = freshId(p)
-		span    = close(p, s)
-		name    = name
-		symbol  = symbol
-		params  = params
-		fixed   = fixed
-		ret     = ret
-		library = library
+		id       = freshId(p)
+		span     = close(p, s)
+		name     = name
+		nameSpan = nameTok.span
+		symbol   = symbol
+		params   = params
+		fixed    = fixed
+		ret      = ret
+		library  = library
 	})
 }
 
@@ -1370,25 +1419,31 @@ let contextShape = "this entry is neither a constraint nor an equality; a contex
 
 fun parseClassDecl(p : P) -> ClassDecl {
 	let s = expect(p, "class").span
-	let name = text(expectWhat(p, "CONID", "a class name"))
-	let param = text(expectWhat(p, "IDENT", "the class parameter"))
+	let nameTok = expectWhat(p, "CONID", "a class name")
+	let paramTok = expectWhat(p, "IDENT", "the class parameter")
+	let name = text(nameTok)
+	let param = text(paramTok)
 	-- The same entries as an instance context: a superclass may be an equality.
 	let supers = parseInstanceContext(p)
 	skipNewlines(p)
 	let body = parseClassBody(p, True, param)
 	ClassDecl {
-		span     = close(p, s)
-		name     = name
-		param    = param
-		supers   = supers
-		methods  = body.0
-		families = body.1
+		span      = close(p, s)
+		name      = name
+		nameSpan  = nameTok.span
+		param     = param
+		paramSpan = paramTok.span
+		supers    = supers
+		methods   = body.0
+		families  = body.1
 	}
 }
 
 fun parseInstanceDecl(p : P) -> InstanceDecl {
 	let s = expect(p, "instance").span
+	let clsStart = cur(p).span
 	let name = parseModname(p)
+	let clsSpan = close(p, clsStart)
 	-- An `atype`, so a partially applied head parenthesizes.
 	let head = parseAtype(p)
 	let context = parseInstanceContext(p)
@@ -1397,6 +1452,7 @@ fun parseInstanceDecl(p : P) -> InstanceDecl {
 	InstanceDecl {
 		span     = close(p, s)
 		cls      = name
+		clsSpan  = clsSpan
 		head     = head
 		context  = context
 		methods  = body.0
@@ -1425,9 +1481,14 @@ fun parseClassBody(p : P, isClass : Bool, param : String) -> (Vec FunDecl, Vec F
 	while !at(p, "}") {
 		if at(p, "type") {
 			let s = expect(p, "type").span
-			let name = text(expectWhat(p, "CONID", "an associated type name"))
+			let nameTok = expectWhat(p, "CONID", "an associated type name")
 			let written = text(expectWhat(p, "IDENT", "'" + param + "', the class parameter"))
-			Vec.push(families, FamDecl { span = close(p, s), name = name, param = written })
+			Vec.push(families, FamDecl {
+				span     = close(p, s)
+				name     = text(nameTok)
+				nameSpan = nameTok.span
+				param    = written
+			})
 		} else if at(p, "fun") {
 			Vec.push(methods, parseFunDecl(p, isClass))
 		} else {
@@ -1450,10 +1511,15 @@ fun parseInstanceBody(p : P) -> (Vec FunDecl, Vec FamBind) {
 	while !at(p, "}") {
 		if at(p, "type") {
 			let s = expect(p, "type").span
-			let name = text(expectWhat(p, "CONID", "an associated type name"))
+			let nameTok = expectWhat(p, "CONID", "an associated type name")
 			skipToken(p, "=")
 			let body = parseTypeExpr(p)
-			Vec.push(families, FamBind { span = close(p, s), name = name, body = body })
+			Vec.push(families, FamBind {
+				span     = close(p, s)
+				name     = text(nameTok)
+				nameSpan = nameTok.span
+				body     = body
+			})
 		} else if at(p, "fun") {
 			Vec.push(methods, parseFunDecl(p, False))
 		} else {
@@ -1683,7 +1749,11 @@ fun parseParenPattern(p : P, tok : Token) -> Pat {
 		Vec.push(elems, parsePattern(p))
 	}
 	skipToken(p, ")")
-	if len(elems) == 1 { return mkPat(p, tok.span, PParen(elems[0])) }
+	if len(elems) == 1 {
+		let parens = mkPat(p, tok.span, PParen(elems[0]))
+		sameName(p, elems[0].id, parens.id)
+		return parens
+	}
 	mkPat(p, tok.span, PTuple(elems))
 }
 
@@ -1717,6 +1787,7 @@ fun parseConPattern(p : P) -> Pat {
 	-- by module: a constructor imported only under a qualifier could not
 	-- otherwise be matched at all.
 	let con = dottedFrom(p, tok)
+	let nameSpan = close(p, tok.span)
 	if at(p, "{") {
 		step(p)
 		skipNewlines(p)
@@ -1740,11 +1811,12 @@ fun parseConPattern(p : P) -> Pat {
 			-- Punning: `C { x }` binds `x` from field `x`.
 			var sub = mkPat(p, name.span, PVar(text(name)))
 			if eat(p, "=") { sub = parsePattern(p) }
+			Map.put(p.labels, sub.id, name.span)
 			Vec.push(fields, (text(name), sub))
 			if !fieldSeparator(p) { break }
 		}
 		skipToken(p, "}")
-		return mkPat(p, tok.span, PRecord(con, fields, rest))
+		return withName(p, nameSpan, mkPat(p, tok.span, PRecord(con, fields, rest)))
 	}
 	let args = Vec.new(2)
 	if at(p, "(") {
@@ -1761,7 +1833,18 @@ fun parseConPattern(p : P) -> Pat {
 			cur(p).span,
 		)
 	}
-	mkPat(p, tok.span, PCon(con, args))
+	withName(p, nameSpan, mkPat(p, tok.span, PCon(con, args)))
+}
+
+-- Returns `pat`, after recording that its name is written at `where`.
+fun withName(p : P, where : Span, pat : Pat) -> Pat {
+	Map.put(p.names, pat.id, where)
+	pat
+}
+
+-- Records that the node `to` has the name the node `from` has, if it has one.
+fun sameName(p : P, from : Int, to : Int) -> Unit = if let Some(at) = Map.get(p.names, from) {
+	Map.put(p.names, to, at)
 }
 
 -- -- expressions ---------------------------------------------------------------------
@@ -2066,6 +2149,7 @@ fun parseConidAtom(p : P) -> Expr {
 			-- Punning: `C { x }` is `C { x = x }`, as in patterns.
 			var value = mkExpr(p, fname.span, EVar(text(fname), False))
 			if eat(p, "=") { value = closePart(p, parseExpr(p)) }
+			Map.put(p.labels, value.id, fname.span)
 			Vec.push(fields, (text(fname), value))
 			if !fieldSeparator(p) { break }
 		}

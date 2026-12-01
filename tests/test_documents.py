@@ -35,7 +35,7 @@ fun main() {
     let l = Modules.newLoader([root, library])
     match mode {
         "untitled" -> {
-            Modules.openDocument(
+            let _ = Modules.openDocument(
                 l,
                 "file://" + root + "/Helper.gob",
                 "export (f)\\nimport Data.String (noSuchHelperName)\\nfun f() = 1\\n",
@@ -44,8 +44,38 @@ fun main() {
             let _ = Modules.loadEntry(l, Source { name = "untitled:Untitled-1", text = entry }, "Main")
             Diag.stopOnErrors()
         }
+        "paths" -> {
+            for var i = 2; i < len(args); i = i + 1 {
+                let name = args[i]
+                print(show(Modules.documentPath(name)) + " " + show(Modules.openDocument(l, name, "")))
+            }
+        }
+        "twice" -> {
+            let _ = Modules.openDocument(l, "file://" + root + "/Helper.gob", "export (f)\\nfun f() = 1\\n")
+            let _ = Modules.openDocument(l, root + "/x/../Helper.gob", "export (g)\\nfun g() = 2\\n")
+            let _ = Modules.loadEntry(l, Source { name = root + "/Main.gob", text = "import Helper (g)\\nfun main() = print(g())\\n" }, "Main")
+            Diag.stopOnErrors()
+            for m in l.order { if String.startsWith(m.file, root) { print(m.file) } }
+        }
+        "itself" -> {
+            let text = "import Tool\\nfun main() = print(1)\\n"
+            let _ = Modules.openDocument(l, "file://" + root + "/Tool.gob", text)
+            let _ = Modules.loadEntry(l, Source { name = root + "/Tool.gob", text = text }, "Main")
+            Diag.stopOnErrors()
+        }
+        "shadows" -> {
+            -- `args[2]` is the entry's text, then come documents as name, text.
+            for var i = 3; i + 1 < len(args); i = i + 2 {
+                let _ = Modules.openDocument(l, args[i], args[i + 1])
+            }
+            let _ = Modules.loadEntry(l, Source { name = root + "/Main.gob", text = args[2] }, "Main")
+            Diag.stopOnErrors()
+            for m in l.order {
+                if String.startsWith(m.file, "file:") { print(m.file + " library=" + show(m.library)) }
+            }
+        }
         _ -> {
-            Modules.openDocument(l, args[2], "export (g)\\nfun g() = 2\\n")
+            let _ = Modules.openDocument(l, args[2], "export (g)\\nfun g() = 2\\n")
             let entry = "import Helper (g)\\nfun main() = print(g())\\n"
             let _ = Modules.loadEntry(l, Source { name = root + "/Main.gob", text = entry }, "Main")
             Diag.stopOnErrors()
@@ -109,3 +139,101 @@ def test_without_the_document_the_file_on_disk_is_read(
     result = _run(driver, "shadow", str(tmp_path), "untitled:Elsewhere")
     assert result.returncode == 0, result.stderr
     assert result.stdout == f"{tmp_path}/Helper.gob|export (g)\nfun g() = 3\n\n"
+
+
+def _paths(driver: Path, root: Path, *names: str) -> list[str]:
+    result = subprocess.run(
+        [str(driver), "paths", str(root), *names], capture_output=True, text=True,
+        timeout=60, cwd=root, env=dict(os.environ, TURKEY_LIB=str(bootc.REPO_ROOT / "lib")))
+    assert result.returncode == 0, result.stderr
+    return result.stdout.splitlines()
+
+
+@pytest.mark.parametrize("name, path", [
+    ("file:///ws/A.gob", "/ws/A.gob"),
+    ("file://localhost/ws/A.gob", "/ws/A.gob"),
+    ("FILE:///ws/A.gob", "/ws/A.gob"),
+    ("file:///ws/My%20Mod.gob", "/ws/My Mod.gob"),
+    ("file:///ws/caf%C3%A9.gob", "/ws/café.gob"),
+    ("file:///ws/./sub/../A.gob", "/ws/A.gob"),
+    ("/ws//sub/../A.gob", "/ws/A.gob"),
+])
+def test_a_name_has_the_absolute_path_it_names(driver: Path, tmp_path: Path,
+                                               name: str, path: str) -> None:
+    assert _paths(driver, tmp_path, name) == [f'Some("{path}") True']
+
+
+def test_a_relative_path_is_taken_against_the_working_directory(
+        driver: Path, tmp_path: Path) -> None:
+    here = os.path.realpath(tmp_path)
+    assert _paths(driver, tmp_path, "sub/A.gob") == [f'Some("{here}/sub/A.gob") True']
+
+
+@pytest.mark.parametrize("name", [
+    "untitled:Untitled-1",
+    "file://example.com/ws/A.gob",
+    "file:///ws/a%zz.gob",
+    "file:///ws/My Mod.gob",
+    "file:///ws/café.gob",
+    "file:///a%2Fb",
+    "file:///ws/A.gob?x=1",
+    "file:///ws/A.gob#top",
+    "file:rel/x",
+    "file:///",
+    "file://",
+    "file:",
+    "https://example.com/A.gob",
+])
+def test_a_name_with_no_path_is_not_opened(driver: Path, tmp_path: Path, name: str) -> None:
+    assert _paths(driver, tmp_path, name) == ["None False"]
+
+
+def test_the_later_name_for_one_path_wins(driver: Path, tmp_path: Path) -> None:
+    result = _run(driver, "twice", str(tmp_path))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"{tmp_path}/x/../Helper.gob\n{tmp_path}/Main.gob\n"
+
+
+def test_an_import_of_the_entry_by_another_name_is_refused(
+        driver: Path, tmp_path: Path) -> None:
+    """The entry is named by a path and the open document at the same path by
+    a `file:` URI; importing `Tool` would load the entry as a second module."""
+    result = _run(driver, "itself", str(tmp_path))
+    assert result.returncode == 1
+    assert "the entry cannot be imported" in result.stderr, result.stderr
+
+
+MINE = "export (mine)\nfun mine() = 1\n"
+USES_MINE = "import Base64 (mine)\nfun main() = print(mine())\n"
+
+
+def _shadows(driver: Path, root: Path, entry: str, *documents: str) -> subprocess.CompletedProcess:
+    return _run(driver, "shadows", str(root), entry, *documents)
+
+
+def test_an_unsaved_module_of_the_program_beats_the_library_one(
+        driver: Path, tmp_path: Path) -> None:
+    """The library has `Base64`. With no file under `tmp_path`, a document
+    there is still the program's module of that name, as it is once saved."""
+    document = f"file://{tmp_path}/Base64.gob"
+    result = _shadows(driver, tmp_path, USES_MINE, document, MINE)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == f"{document} library=False\n"
+    (tmp_path / "Base64.gob").write_text(MINE, encoding="utf-8")
+    saved = _shadows(driver, tmp_path, USES_MINE, document, MINE)
+    assert saved.stdout == result.stdout
+
+
+def test_a_document_under_the_library_root_is_a_library_module(
+        driver: Path, tmp_path: Path) -> None:
+    """`Zzz` is no file of the library, and the library module `Yyy`, which is
+    only a document too, imports it."""
+    library = bootc.REPO_ROOT / "lib"
+    yyy, zzz = f"file://{library}/Yyy.gob", f"file://{library}/Zzz.gob"
+    entry = "import Yyy (y)\nfun main() = print(y())\n"
+    result = _shadows(driver, tmp_path, entry,
+                      yyy, "export (y)\nimport Zzz (z)\nfun y() = z()\n",
+                      zzz, "export (z)\nfun z() = 1\n")
+    assert result.returncode == 0, result.stderr
+    assert sorted(result.stdout.splitlines()) == sorted(
+        [f"{yyy} library=True", f"{zzz} library=True"])

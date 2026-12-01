@@ -204,8 +204,11 @@ fun writingJSON() -> Bool = current().json
 --- code points, and the range ends before `endLine:endColumn`. A diagnostic
 --- or note with no span has `filename` as its file and `null` for each
 --- position.
-fun shown(d : Diag, filename : String) -> String {
-	if !current().json { return render(d, filename) + "\n" }
+fun shown(d : Diag, filename : String) -> String = shownAs(current().json, d, filename)
+
+-- `shown`, as JSON if `json` and as text otherwise.
+fun shownAs(json : Bool, d : Diag, filename : String) -> String {
+	if !json { return render(d, filename) + "\n" }
 	let severity = match d.severity {
 		Error   -> "error"
 		Warning -> "warning"
@@ -303,7 +306,12 @@ let sessions : ScopedValue Session = ScopedValue.new()
 
 --- Returns `f()`, run as one compile: with nothing reported, diagnostics
 --- written as text, and `fail` exiting with status 1, whatever an enclosing
---- or an earlier session did. Tasks started inside `f` share its session.
+--- or an earlier session did.
+---
+--- Tasks share the session only when the `runScope` that starts them runs
+--- inside `f`. An `exit`, `fail` or `stopOnErrors` inside `f` exits the
+--- process having cleaned up only this session's files: what an enclosing
+--- session named to remove or write back is left as it is.
 fun withSession(f : fun() -> a) -> a {
 	let fresh = Session {
 		entryFile   = ""
@@ -325,9 +333,9 @@ fun withSession(f : fun() -> a) -> a {
 	ScopedValue.with(sessions, fresh, f)
 }
 
--- The running compile's session. A function that reads it more than once
--- takes it once into a local, since `ScopedValue.get` walks the bindings
--- each time.
+-- The running compile's session. An exported function takes it once and
+-- hands it to the helpers it calls, since `ScopedValue.get` walks the
+-- bindings each time.
 fun current() -> Session = match ScopedValue.get(sessions) {
 	Some(session) -> session
 	-- A diagnostic reported outside every compile has nowhere to go, and
@@ -374,8 +382,9 @@ fun keepRewrites() -> Unit {
 --- and exits with `status`. A file that already holds the text it is to be
 --- written back to is left alone, and `exit` prints the note only when some
 --- file needs the write-back.
-fun exit(status : Int) -> a {
-	let session = current()
+fun exit(status : Int) -> a = exitFrom(current(), status)
+
+fun exitFrom(session : Session, status : Int) -> a {
 	for path in session.leftovers { let _ = File.removeFile(path) }
 	-- A file whose open failed was never truncated, so it is as it was, and a
 	-- write-back would only report the same failure a second time.
@@ -411,7 +420,7 @@ fun report(d : Diag) -> Unit {
 		return
 	}
 	if let Error = d.severity {
-		if !session.collecting { fail(d, "") }
+		if !session.collecting { failFrom(session, d, "") }
 		if session.unitFailed { return }
 		if session.unitDepth > 0 { session.unitFailed = True }
 		session.errorSeen = True
@@ -488,18 +497,20 @@ fun resumeCollecting() -> Unit {
 --- Prints what has been reported, in source order, to stderr. Exits with status
 --- 1 if any of it was an error, and returns otherwise.
 fun stopOnErrors() -> Unit {
-	printCollected()
-	if current().errorSeen { exit(1) }
+	let session = current()
+	printCollected(session)
+	if session.errorSeen { exitFrom(session, 1) }
 }
 
-fun printCollected() -> Unit {
-	let session = current()
+fun printCollected(session : Session) -> Unit {
 	-- Sorted by place, and stably, so two reports at one place keep their order.
 	let ordered = Vec.sortByKey(session.collected, fun(d) = match d.span {
 		Some(s) -> (s.file, (s.line, s.col))
 		None    -> ("", (0, 0))
 	})
-	for d in ordered { let _ = IO.writeText(IO.stderr(), shown(d, session.entryFile)) }
+	for d in ordered {
+		let _ = IO.writeText(IO.stderr(), shownAs(session.json, d, session.entryFile))
+	}
 	Vec.clear(session.collected)
 }
 
@@ -512,9 +523,10 @@ fun printCollected() -> Unit {
 --- on that answer, not on a bug of its own.
 ---
 --- Diverges, so it may be used where a value is expected.
-fun fail(d : Diag, filename : String) -> a {
-	let session = current()
-	printCollected()
+fun fail(d : Diag, filename : String) -> a = failFrom(current(), d, filename)
+
+fun failFrom(session : Session, d : Diag, filename : String) -> a {
+	printCollected(session)
 	let cascade = session.unitFailed || (session.errorSeen && d.stage == "internal error")
 	if session.failNote != "" { let _ = IO.writeText(IO.stderr(), session.failNote) }
 	if !cascade {
@@ -523,15 +535,15 @@ fun fail(d : Diag, filename : String) -> a {
 		} else {
 			filename
 		}
-		let _ = IO.writeText(IO.stderr(), shown(d, name))
+		let _ = IO.writeText(IO.stderr(), shownAs(session.json, d, name))
 	}
-	exit(session.failStatus)
+	exitFrom(session, session.failStatus)
 }
 
---- Makes `fail` exit with `status` from now on in this session, after writing `note` to
---- standard error before what it reports, until another call says otherwise.
---- Returns the status and the note it replaces, for the caller to put back.
---- The status starts as 1 and the note as empty.
+--- Makes `fail` exit with `status` from now on in this session, after
+--- writing `note` to standard error before what it reports, until another
+--- call says otherwise. Returns the status and the note it replaces, for the
+--- caller to put back. The status starts as 1 and the note as empty.
 fun failWith(status : Int, note : String) -> (Int, String) {
 	let session = current()
 	let replaced = (session.failStatus, session.failNote)

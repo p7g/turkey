@@ -31,6 +31,7 @@ import Turkey.Lint as Lint
 import Turkey.Fixity as Fixity
 import Turkey.Fixity (Group(..))
 import Turkey.Lexer as Lexer
+import Turkey.ParseCheck as ParseCheck
 import Turkey.Parser as Parser
 import Turkey.Pretty as P
 import Turkey.Pretty (Doc, Row(..), RowKind(..))
@@ -55,14 +56,18 @@ let width = 100
 --- `source` and says it is refused.
 fun format(source : Source, refused : Int) -> Outcome {
 	let original = Parser.parse(source, [])
+	if ParseCheck.asked() { ParseCheck.checkStopped(original) }
+	-- `Outcome` has no case for a file that does not parse, so a parse error
+	-- ends the process here.
+	Diag.exitIfStopped()
 	let once = match printed(source, original) {
 		Right(text) -> testing(text)
 		Left(why)   -> return Refused(why)
 	}
 	if Env.get("TURKEY_TEST_FORMAT") == Some("refuse") { return Refused("refused for a test") }
 	let again = Source { name = source.name + " (as formatted)", text = once }
-	-- The parser ends the process on an error, so a formatted text that does
-	-- not parse cannot come back as `Refused`: the note and the status say it
+	-- A parse error ends the process below, so a formatted text that does not
+	-- parse cannot come back as `Refused`: the note and the status say it
 	-- instead, on the way out.
 	let (status, note) = Diag.failWith(
 		refused,
@@ -71,6 +76,8 @@ fun format(source : Source, refused : Int) -> Outcome {
 			+ "not parse: ",
 	)
 	let reparsed = Parser.parse(again, [])
+	if ParseCheck.asked() { ParseCheck.checkStopped(reparsed) }
+	Diag.exitIfStopped()
 	let _ = Diag.failWith(status, note)
 	if let Some(at) = Compare.firstDifference(original, reparsed) {
 		return Refused(
@@ -470,8 +477,8 @@ fun movedDirective(
 		let c = beforeComments[i]
 		if !Directives.isDirective(c) || Token.standsAlone(c, beforeLines) { continue }
 		if Option.isNone(beforeTokens) {
-			beforeTokens = Some(significant(Lexer.tokenize(before).tokens))
-			afterTokens = Some(significant(Lexer.tokenize(after).tokens))
+			beforeTokens = Some(tokensOf(before))
+			afterTokens = Some(tokensOf(after))
 		}
 		let was = lineTokens(Option.unwrapOr(beforeTokens, []), beforeLines, c)
 		let now = lineTokens(Option.unwrapOr(afterTokens, []), afterLines, afterComments[i])
@@ -535,7 +542,7 @@ fun state(source : Source, program : Program) -> F {
 	}
 	F {
 		lines        = String.lines(source.text)
-		tokens       = significant(Lexer.tokenize(source).tokens)
+		tokens       = tokensOf(source)
 		comments     = program.comments
 		next         = 0
 		blank        = blank
@@ -1150,28 +1157,31 @@ fun sameLibrary(d : Decl, lib : ForeignLibrary) -> Bool = match d {
 		Some(other) -> sameSpan(other.span, lib.span)
 		None        -> False
 	}
-	_ -> False
+	DError(where) -> unparsed("a declaration", "the formatter", where)
+	_             -> False
 }
 
 fun sameSpan(a : Span, b : Span) -> Bool =
 	a.line == b.line && a.col == b.col && a.endLine == b.endLine && a.endCol == b.endCol
 
 fun declSpan(d : Decl) -> Span = match d {
-	DStmt(s)     -> s.span
-	DType(t)     -> t.span
-	DClass(c)    -> c.span
-	DInstance(i) -> i.span
-	DForeign(fd) -> fd.span
-	DInfix(i)    -> i.span
+	DStmt(s)      -> s.span
+	DType(t)      -> t.span
+	DClass(c)     -> c.span
+	DInstance(i)  -> i.span
+	DForeign(fd)  -> fd.span
+	DInfix(i)     -> i.span
+	DError(where) -> where
 }
 
 fun declDoc(f : F, d : Decl) -> Doc = match d {
-	DStmt(s)     -> stmtDoc(f, s)
-	DType(t)     -> typeDeclDoc(f, t)
-	DClass(c)    -> classDoc(f, c)
-	DInstance(i) -> instanceDoc(f, i)
-	DForeign(fd) -> P.cat([P.text("foreign "), foreignDoc(f, fd)])
-	DInfix(i)    -> P.text("infix " + Fixity.groupName(i.group) + " (" + i.op + ") = " + i.target)
+	DStmt(s)      -> stmtDoc(f, s)
+	DType(t)      -> typeDeclDoc(f, t)
+	DClass(c)     -> classDoc(f, c)
+	DInstance(i)  -> instanceDoc(f, i)
+	DForeign(fd)  -> P.cat([P.text("foreign "), foreignDoc(f, fd)])
+	DInfix(i)     -> P.text("infix " + Fixity.groupName(i.group) + " (" + i.op + ") = " + i.target)
+	DError(where) -> unparsed("a declaration", "the formatter", where)
 }
 
 -- -- imports and exports ------------------------------------------------------------
@@ -2383,3 +2393,10 @@ fun groupRank(g : Group) -> Int = match g {
 }
 
 fun rightAssociative(op : String) -> Bool = op == "<>"
+
+-- Returns the significant tokens of `source`, a text that has parsed, so
+-- lexes.
+fun tokensOf(source : Source) -> Vec Token = match Lexer.tokenize(source) {
+	Some(lexed) -> significant(lexed.tokens)
+	None        -> error("internal error: the formatter's text does not lex: " + source.name)
+}

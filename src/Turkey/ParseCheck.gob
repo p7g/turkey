@@ -1,4 +1,4 @@
-export (check)
+export (check, checkStopped, asked)
 
 --- Checks a parse against the text it was parsed from, for the test suite.
 ---
@@ -17,6 +17,7 @@ export (check)
 --- The checks do not ask the order of children, only that they are disjoint.
 
 import Turkey.Ast (..)
+import System.Env as Env
 import Turkey.Diag as Diag
 import Turkey.Lexer as Lexer
 import Turkey.Source as Source
@@ -32,6 +33,63 @@ fun check(program : Program, source : Source) -> Unit {
 
 fun internal(message : String, where : Span) -> a =
 	Diag.fail(Diag.at("internal error", message, where), where.file)
+
+-- -- a stopped parse ----------------------------------------------------------------
+
+--- Returns whether these checks are asked for: whether `TURKEY_CHECK_SPANS` is
+--- set, as the test suite sets it for everything it compiles.
+fun asked() -> Bool = Option.isSome(Env.get("TURKEY_CHECK_SPANS"))
+
+--- Panics unless `program` kept nothing of the declaration its parse stopped
+--- in, when it stopped: a `DError` is then the last declaration, and every
+--- other item, and every `let ... else` block, ends where the `DError`
+--- starts or before. A completed item holds only nodes built before the stop,
+--- so this also checks that no node built at or after the stop is kept.
+---
+--- Panics rather than reporting, because a stopped compile prints nothing
+--- more (`Diag.stop`). Does nothing for a program with no `DError`.
+fun checkStopped(program : Program) -> Unit {
+	var stoppedAt : Option Span = None
+	for var i = 0; i < len(program.decls); i = i + 1 {
+		if let DError(where) = program.decls[i] {
+			if i != len(program.decls) - 1 {
+				error(
+					"internal error: a declaration follows the one the parse stopped in, at "
+						+ Source.showSpan(where),
+				)
+			}
+			stoppedAt = Some(where)
+		}
+	}
+	let Some(stop) = stoppedAt else { return }
+	let kept : Vec Span = []
+	if let Some(e) = program.exportDecl { Vec.push(kept, e.span) }
+	for imp in program.imports { Vec.push(kept, imp.span) }
+	for var i = 0; i + 1 < len(program.decls); i = i + 1 {
+		Vec.push(kept, declSpan(program.decls[i]))
+	}
+	for le in program.letElses { Vec.push(kept, le.block.span) }
+	for s in kept {
+		if (s.endLine, s.endCol) > (stop.line, stop.col) {
+			error(
+				"internal error: the parse stopped at "
+					+ Source.showSpan(stop)
+					+ " and kept a node from there, at "
+					+ Source.showSpan(s),
+			)
+		}
+	}
+}
+
+fun declSpan(d : Decl) -> Span = match d {
+	DStmt(s)      -> s.span
+	DType(t)      -> t.span
+	DClass(c)     -> c.span
+	DInstance(i)  -> i.span
+	DForeign(f)   -> f.span
+	DInfix(i)     -> i.span
+	DError(where) -> where
+}
 
 -- -- the tree ------------------------------------------------------------------------
 
@@ -148,6 +206,7 @@ fun decl(d : Decl, out : Vec Span) -> Unit = match d {
 		let InfixDecl { span, group = _, op = _, target = _, written = _, targetSpan } = i
 		node(span, out, leaf(targetSpan, _))
 	}
+	DError(where) -> unparsed("a declaration", "the span check", where)
 }
 
 fun typeDecl(t : TypeDecl, out : Vec Span) -> Unit {

@@ -53,17 +53,22 @@
 #       TURKEY_WORKERS=1, PARALLEL of runs with the default workers, and GCS
 #       `gc` rows. Instructions, output size and time come from SERIAL, peak
 #       memory and wall time from PARALLEL. Print to stderr one line per
-#       metric whose change is a flag, at least $BENCH_THRESHOLD percent
-#       (default 1): instructions, output size and bytes allocated. Time, peak
-#       memory and collections are shown but never flagged. Exits 0 whatever
-#       it flags.
+#       metric whose change is a flag: at least $BENCH_INSTRUCTIONS_THRESHOLD
+#       percent (default 3) in instructions, or $BENCH_THRESHOLD percent
+#       (default 1) in output size or bytes allocated. Time, peak memory and
+#       collections are shown but never flagged. Exits 0 whatever it flags.
 #
 # Count instructions with TURKEY_WORKERS=1. With several workers, a thread
 # that waits for a lock or for the world to stop loops on sched_yield, as
-# many times as scheduling makes it, and every loop retires instructions: on
-# a four-core CI runner, five runs of the self-compile varied 1.0% in
-# instructions with the default workers and 0.03% with one. A change that serializes a parallel phase shows only in wall
-# time with several workers, so PARALLEL is kept for that.
+# many times as scheduling makes it, and every loop retires instructions. A
+# change that serializes a parallel phase shows only in wall time with
+# several workers, so PARALLEL is kept for that.
+#
+# Even with one worker, instructions vary by up to 2% between runs of one
+# compiler, because the collector sets its budget from the mutator's and the
+# marker's measured times, so where collections fall moves from run to run.
+# Bytes allocated with one worker and output size do not move at all. So
+# instructions are flagged at 3% and those two at 1%.
 #
 # On a shared machine, run it under `heavy`: these numbers mean nothing while
 # another heavy command runs.
@@ -267,7 +272,7 @@ summary)
 compare)
     serial=$1 parallel=$2 gcs=$3 before=$4 after=$5 title=$6
     awk -F'\t' -v b="$before" -v a="$after" -v title="$title" \
-        -v limit="${BENCH_THRESHOLD:-1}" '
+        -v exact="${BENCH_THRESHOLD:-1}" -v counted="${BENCH_INSTRUCTIONS_THRESHOLD:-3}" '
         # Collect each run of BEFORE and AFTER: `time` rows of one-worker
         # runs from the first file and of many-worker runs from the second,
         # and `gc` rows from the third. A metric is keyed by its file, "1."
@@ -306,9 +311,9 @@ compare)
             return sprintf(fmt " (" fmt "–" fmt ")", x / scale, lo / scale, hi / scale)
         }
         # Print one row: metric M of both names, or of the gc totals where G
-        # is set, and its change, flagged where FLAG is set and the change is
-        # at least the threshold.
-        function row(label, m, scale, fmt, flag, g,   x, y, bx, ax, d, mark) {
+        # is set, and its change, flagged where LIMIT is set and the change is
+        # at least LIMIT percent.
+        function row(label, m, scale, fmt, limit, g,   x, y, bx, ax, d, mark) {
             if (g) {
                 x = ((b, m) in gc) ? gc[b, m] : "-"; y = ((a, m) in gc) ? gc[a, m] : "-"
                 bx = x == "-" ? "-" : sprintf(fmt, x / scale)
@@ -320,7 +325,7 @@ compare)
             d = ""; mark = ""
             if (x != "-" && y != "-" && x + 0 > 0) {
                 d = (y - x) / x * 100
-                if (flag && (d >= limit || d <= -limit)) {
+                if (limit && (d >= limit || d <= -limit)) {
                     mark = d > 0 ? "⚠️ up" : "down"
                     printf "%s: %s %+.2f%% (%s → %s)\n", title, label, d, bx, ax \
                         > "/dev/stderr"
@@ -337,12 +342,12 @@ compare)
                     a in bad ? "exited " bad[a] : (runs[a, "1."] ? "ran" : "did not run")
                 exit
             }
-            printf "Medians, range in parentheses. Flagged: a change of %s%% or more ", limit
-            printf "in instructions, output size or bytes allocated.\n\n"
+            printf "Medians, range in parentheses. Flagged: a change of %s%% or more ", counted
+            printf "in instructions, or of %s%% or more in output size or bytes allocated.\n\n", exact
             printf "| metric | %s | %s | change | |\n|---|---:|---:|---:|---|\n", b, a
-            row("instructions, one worker (G)", "1.ins", 1e9, "%.2f", 1, 0)
-            row("output size (MB)", "1.size", 1e6, "%.3f", 1, 0)
-            row("bytes allocated (GB)", "bytes", 1e9, "%.3f", 1, 1)
+            row("instructions, one worker (G)", "1.ins", 1e9, "%.2f", counted, 0)
+            row("output size (MB)", "1.size", 1e6, "%.3f", exact, 0)
+            row("bytes allocated (GB)", "bytes", 1e9, "%.3f", exact, 1)
             row("minor collections", "minor", 1, "%d", 0, 1)
             row("full collections", "full", 1, "%d", 0, 1)
             row("time, one worker (s)", "1.user", 1, "%.1f", 0, 0)
@@ -355,7 +360,7 @@ compare)
         }' "$serial" "$parallel" "$gcs"
     ;;
 *)
-    sed -n '2,69p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,74p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

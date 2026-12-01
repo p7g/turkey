@@ -175,6 +175,22 @@ writes the same bytes. `scripts/bump-bootstrap.sh` replaces the committed
 compiler, which is rare and deliberate. Each script explains itself at the
 top.
 
+`scripts/bench-selfcompile.sh` measures what compiling the compiler costs,
+for compilers built from two commits: instructions retired, peak memory,
+bytes allocated, collections, output size and time. CI runs it on every pull
+request that touches the compiler or the library, and writes the comparison
+to the run's summary. By hand, on macOS or Linux:
+
+```sh
+sh scripts/bench-selfcompile.sh build main /tmp/bench/base
+sh scripts/bench-selfcompile.sh build HEAD /tmp/bench/head
+sh scripts/bench-selfcompile.sh input HEAD /tmp/bench/src
+TURKEY_WORKERS=1 sh scripts/bench-selfcompile.sh time 3 \
+    base=/tmp/bench/base/stage3@/tmp/bench/src \
+    head=/tmp/bench/head/stage3@/tmp/bench/src >/tmp/bench/times.tsv
+sh scripts/bench-selfcompile.sh summary /tmp/bench/times.tsv
+```
+
 ### Debugging and profiling
 
 `build -g` adds a line table and the DWARF a debugger needs to find it: a

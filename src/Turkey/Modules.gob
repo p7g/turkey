@@ -604,7 +604,10 @@ fun cleanPath(path : String) -> String {
 ---
 --- `Turkey.WellKnown` is loaded with every program too, and what it exports is
 --- what the compiler's well-known names mean from then on (`Turkey.Prelude`).
-fun loadEntry(l : Loader, source : Source, name : String) -> Module {
+---
+--- Returns `None` when a module cannot be loaded or parsed: that stops the
+--- compile (`Diag.stop`), and the loader reads no module after it.
+fun loadEntry(l : Loader, source : Source, name : String) -> Option Module {
 	l.entry = source.name
 	-- The entry is a document too, with the text it was given, so that a module
 	-- that imports its file finds it, saved or not, and is refused. A program
@@ -619,8 +622,11 @@ fun loadEntry(l : Loader, source : Source, name : String) -> Module {
 		fun(n) = read(l, n, if n == name { Some(source) } else { None }),
 		finish(l, _),
 	)
+	-- A module that could not be loaded stopped the compile, and the walk read
+	-- and finished nothing after it.
+	if Diag.stopped() { return None }
 	learnWellKnown(l)
-	moduleNamed(l, name)
+	Some(moduleNamed(l, name))
 }
 
 fun learnWellKnown(l : Loader) -> Unit {
@@ -741,7 +747,7 @@ fun target(l : Loader, library : Bool, name : String) -> String {
 -- between finding the file and compiling it. A file that reads but is not
 -- UTF-8 is still the module, with no text, so "not there" and "not UTF-8"
 -- stay two different failures.
-fun resolvePath(l : Loader, module_ : String) -> (String, Bool, Option String) {
+fun resolvePath(l : Loader, module_ : String) -> Option (String, Bool, Option String) {
 	let name = Prelude.writtenName(module_)
 	let parts = pathParts(name)
 	let relative = String.join(parts, "/") + ".gob"
@@ -755,19 +761,20 @@ fun resolvePath(l : Loader, module_ : String) -> (String, Bool, Option String) {
 		-- An open document is the module before any file is, whether or not a
 		-- file of that name exists.
 		if let Some(doc) = documentAt(l, candidate) {
-			return (doc.name, i < fromProgram, Some(doc.text))
+			return Some((doc.name, i < fromProgram, Some(doc.text)))
 		}
 		if spelledExactly(l, root, parts) {
 			let library = i < fromProgram
 			match File.readText(candidate) {
-				Right(text) -> return (candidate, library, Some(text))
+				Right(text) -> return Some((candidate, library, Some(text)))
 				Left(e) -> if let Some(IO.InvalidUTF8) = Error.cast(e) {
-					return (candidate, library, None)
+					return Some((candidate, library, None))
 				}
 			}
 		}
 	}
 	missing(l, name, l.search)
+	None
 }
 
 -- Returns the open document whose path is `file`, if the caller opened one.
@@ -779,8 +786,8 @@ fun documentAt(l : Loader, file : String) -> Option Source {
 	Map.get(l.documents, path)
 }
 
--- Ends the compile for the module `name`, which is in none of `roots`.
-fun missing(l : Loader, name : String, roots : Array String) -> a {
+-- Stops the compile for the module `name`, which is in none of `roots`.
+fun missing(l : Loader, name : String, roots : Array String) -> Unit {
 	let parts = pathParts(name)
 	let differs = fun(found : String) -> Unit {
 		oops(
@@ -791,15 +798,16 @@ fun missing(l : Loader, name : String, roots : Array String) -> a {
 				+ " differs from "
 				+ "its name only in case, and a module's path "
 				+ "must be spelled exactly as its name is",
+			(),
 		)
 	}
 	for root in roots {
-		if let Some(doc) = looseDocument(l, root, parts) { differs(doc.name) }
+		if let Some(doc) = looseDocument(l, root, parts) { return differs(doc.name) }
 		if let Some(actual) = spelledLoosely(l, root, parts) {
-			differs(within(root, actual))
+			return differs(within(root, actual))
 		}
 	}
-	oops("cannot find module '" + name + "' (searched " + String.join(roots, ", ") + ")")
+	oops("cannot find module '" + name + "' (searched " + String.join(roots, ", ") + ")", ())
 }
 
 -- Returns the open document whose path differs from the module's under `root`
@@ -912,16 +920,19 @@ fun withoutDot(path : String) -> String = Option.unwrapOr(String.stripPrefix(pat
 -- A file is parsed here knowing the type names of every module finished so
 -- far, and again when its component is finished if more are known by then.
 fun read(l : Loader, name : String, source : Option Source) -> Array String {
+	-- Nothing is read once the compile has stopped: a module this one
+	-- imports could only report the same gap again.
+	if Diag.stopped() { return [] }
 	let entry = Option.isSome(source)
 	let written = Prelude.writtenName(name)
 	let (found, library) = match source {
 		Some(given) -> (given, False)
 		None -> {
-			let (file, library, text) = resolvePath(l, name)
+			let Some((file, library, text)) = resolvePath(l, name) else { return [] }
 			match text {
 				Some(text) -> {
 					if isEntryFile(l, file) {
-						oops(
+						return oops(
 							"cannot import '"
 								+ written
 								+ "': "
@@ -929,15 +940,19 @@ fun read(l : Loader, name : String, source : Option Source) -> Array String {
 								+ " is the entry module, '"
 								+ Prelude.entryName
 								+ "', and the entry cannot be imported",
+							[],
 						)
 					}
 					(Source { name = file, text = text }, library)
 				}
-				None -> oops("module '" + written + "' at " + quoted(file) + " is not valid UTF-8")
+				None -> return oops(
+					"module '" + written + "' at " + quoted(file) + " is not valid UTF-8",
+					[],
+				)
 			}
 		}
 	}
-	let program = parse(found, l.tycons)
+	let Some(program) = parse(found, l.tycons) else { return [] }
 	if !entry && !l.statementsAnywhere { refuseStatements(program) }
 	let imported = Map.new()
 	Map.put(l.open, name, Opened {
@@ -952,7 +967,7 @@ fun read(l : Loader, name : String, source : Option Source) -> Array String {
 	-- An import a module writes, or has without writing it, as an edge.
 	let edge = fun(wanted : String) -> Unit {
 		if library && !present(l, libraryRoot(l), pathParts(wanted)) {
-			missing(l, wanted, [libraryRoot(l)])
+			return missing(l, wanted, [libraryRoot(l)])
 		}
 		let module_ = target(l, library, wanted)
 		Map.put(imported, wanted, module_)
@@ -986,6 +1001,9 @@ fun read(l : Loader, name : String, source : Option Source) -> Array String {
 	-- Last, so that it changes nothing about the order the program's own
 	-- modules load in: what it re-exports is usually loaded by then.
 	if entry { Vec.push(edges, Prelude.wellKnownName) }
+	-- A missing library module stopped the compile, and nothing after it is
+	-- read.
+	if Diag.stopped() { return [] }
 	Vec.toArray(edges)
 }
 
@@ -999,6 +1017,8 @@ fun optsOut(imp : ImportDecl) -> Bool =
 
 -- Register a finished component's declarations and make its modules' tables.
 fun finish(l : Loader, names : Vec String) -> Unit {
+	-- A stopped compile read some of these modules and not others.
+	if Diag.stopped() { return }
 	let members = Vec.new(len(names))
 	for name in names {
 		if let Some(o) = Map.get(l.open, name) {
@@ -1027,7 +1047,8 @@ fun finish(l : Loader, names : Vec String) -> Unit {
 		if len(l.tycons) != o.parsedWith {
 			-- An imported type name changes how section 7 reads this file, and
 			-- the pre-pass that decides it already ran. Read it again, knowing.
-			o.program = parse(o.source, l.tycons)
+			let Some(program) = parse(o.source, l.tycons) else { return }
+			o.program = program
 		}
 	}
 	for o in members { register(l, o, !together) }
@@ -1947,16 +1968,15 @@ let internalTestHook = "TURKEY_TEST_INTERNAL_IMPORTS"
 -- the file again and walks the whole tree. The parentheses around types and
 -- patterns are removed after the check, so no stage after the parser sees
 -- them.
-fun parse(source : Source, tycons : Vec String) -> Program {
+fun parse(source : Source, tycons : Vec String) -> Option Program {
 	let program = Parser.parse(source, tycons)
 	let checking = ParseCheck.asked()
 	if checking { ParseCheck.checkStopped(program) }
-	-- The loader cannot hand a stopped compile back to the driver, so a parse
-	-- error ends the process here, as it would have in the parser.
-	Diag.exitIfStopped()
+	-- A parse error stopped the compile, and nothing may read the program.
+	if Diag.stopped() { return None }
 	if checking { ParseCheck.check(program, source) }
 	removeTypeAndPatternParens(program)
-	program
+	Some(program)
 }
 
 fun checkInternalImport(l : Loader, importer : Opened, imp : ImportDecl) -> Unit {
@@ -2367,13 +2387,16 @@ fun fieldsOf(l : Loader, target : String) -> Vec String {
 
 -- -- diagnostics --------------------------------------------------------------------
 
--- Ends the compile, for a module that cannot be loaded: one that cannot be
--- found or read, or the entry's file reached through another module's name.
--- The import graph is built
--- by following what each module imports, so without the module's source
--- there is nothing further to follow, and every module that imports it would
--- only report the same gap.
-fun oops(message : String) -> a = Diag.fail(Diag.whole("type error", message), "")
+-- Stops the compile (`Diag.stop`), for a module that cannot be loaded: one
+-- that cannot be found or read, or the entry's file reached through another
+-- module's name, and returns `fallback`. The import graph is built by
+-- following what each module imports, so without the module's source there
+-- is nothing further to follow, and every module that imports it would only
+-- report the same gap: the loader reads nothing more.
+fun oops(message : String, fallback : a) -> a {
+	Diag.stop(Diag.whole("type error", message), "")
+	fallback
+}
 
 -- Reports a type error and returns, for a check that can skip what it was
 -- checking and carry on. The driver stops once loading is done.

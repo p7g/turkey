@@ -16,6 +16,7 @@ export (
 	stop,
 	stopped,
 	exitIfStopped,
+	exitStopped,
 	short,
 	compiling,
 	report,
@@ -28,6 +29,7 @@ export (
 	hasErrors,
 	errorCount,
 	stopOnErrors,
+	stopsOnErrors,
 	stopCollecting,
 	resumeCollecting,
 	removeOnExit,
@@ -38,6 +40,9 @@ export (
 	failWith,
 	exit,
 	withSession,
+	withQuietSession,
+	Quiet(..),
+	Printed(..),
 )
 
 --- A diagnostic is a value.
@@ -308,7 +313,14 @@ type Session = Session {
 	-- The status the compile exits with once it has stopped (`stop`), or
 	-- `None` while it goes on.
 	var stoppedWith : Option Int
+	-- Where the diagnostics the compile prints go: `None` for stderr, or the
+	-- list a quiet session keeps them in (`withQuietSession`).
+	quiet : Option (Vec Printed)
 }
+
+--- A diagnostic as a compile printed it: the diagnostic, and the file it is
+--- placed in when it has no span.
+type Printed = Printed { diag : Diag, file : String }
 
 let sessions : ScopedValue Session = ScopedValue.new()
 
@@ -320,8 +332,42 @@ let sessions : ScopedValue Session = ScopedValue.new()
 --- inside `f`. An `exit`, `fail` or `stopOnErrors` inside `f` exits the
 --- process having cleaned up only this session's files: what an enclosing
 --- session named to remove or write back is left as it is.
-fun withSession(f : fun() -> a) -> a {
-	let fresh = Session {
+fun withSession(f : fun() -> a) -> a = ScopedValue.with(sessions, freshSession(None), f)
+
+--- What a compile run in `withQuietSession` came to.
+type Quiet a = Quiet {
+	--- What the compile returned.
+	answer : a
+	--- Every diagnostic the compile would have printed, in the order a
+	--- session that prints would have printed them.
+	diagnostics : Vec Printed
+	--- 0 if the compile did not stop, and otherwise the status it would have
+	--- exited with.
+	status : Int
+}
+
+--- Returns what `f()` came to, run as one compile as `withSession` runs it,
+--- except that the compile writes nothing to stdout or stderr: every
+--- diagnostic it would print is kept in the answer instead, as is the status
+--- it would exit with.
+---
+--- The one exception is a compile that ends the process: an internal error,
+--- or an `exit`. It writes the diagnostics kept so far to stderr, then
+--- exits as a session that prints would. A note set by `failWith` is never
+--- written. Nothing in a quiet session is written back to a file unless
+--- `restoreOnExit` named it, and then only on such an exit.
+fun withQuietSession(f : fun() -> a) -> Quiet a {
+	let session = freshSession(Some([]))
+	let answer = ScopedValue.with(sessions, session, f)
+	Quiet {
+		answer      = answer
+		diagnostics = Option.unwrapOr(session.quiet, [])
+		status      = Option.unwrapOr(session.stoppedWith, 0)
+	}
+}
+
+fun freshSession(quiet : Option (Vec Printed)) -> Session {
+	Session {
 		entryFile   = ""
 		json        = False
 		collected   = []
@@ -338,8 +384,8 @@ fun withSession(f : fun() -> a) -> a {
 		failStatus  = 1
 		failNote    = ""
 		stoppedWith = None
+		quiet       = quiet
 	}
-	ScopedValue.with(sessions, fresh, f)
 }
 
 -- The running compile's session. An exported function takes it once and
@@ -394,6 +440,9 @@ fun keepRewrites() -> Unit {
 fun exit(status : Int) -> a = exitFrom(current(), status)
 
 fun exitFrom(session : Session, status : Int) -> a {
+	if let Some(kept) = session.quiet {
+		for p in kept { let _ = IO.writeText(IO.stderr(), shownAs(session.json, p.diag, p.file)) }
+	}
 	for path in session.leftovers { let _ = File.removeFile(path) }
 	-- A file whose open failed was never truncated, so it is as it was, and a
 	-- write-back would only report the same failure a second time.
@@ -507,10 +556,19 @@ fun resumeCollecting() -> Unit {
 --- 1 if any of it was an error, and returns otherwise. After `stop`, prints
 --- nothing and exits as `exitIfStopped` does.
 fun stopOnErrors() -> Unit {
+	if stopsOnErrors() { exitIfStopped() }
+}
+
+--- Prints what has been reported, in source order, to stderr, and returns
+--- whether the compile has stopped. If any of it was an error, stops the
+--- compile with status 1 first. After an earlier `stop`, prints nothing and
+--- returns `True`.
+fun stopsOnErrors() -> Bool {
 	let session = current()
-	exitIfStoppedIn(session)
+	if Option.isSome(session.stoppedWith) { return True }
 	printCollected(session)
-	if session.errorSeen { exitFrom(session, 1) }
+	if session.errorSeen { session.stoppedWith = Some(1) }
+	Option.isSome(session.stoppedWith)
 }
 
 fun printCollected(session : Session) -> Unit {
@@ -519,10 +577,15 @@ fun printCollected(session : Session) -> Unit {
 		Some(s) -> (s.file, (s.line, s.col))
 		None    -> ("", (0, 0))
 	})
-	for d in ordered {
-		let _ = IO.writeText(IO.stderr(), shownAs(session.json, d, session.entryFile))
-	}
+	for d in ordered { emit(session, d, session.entryFile) }
 	Vec.clear(session.collected)
+}
+
+-- Writes `d`, placed in `file` if it has no span, to stderr, or keeps it in a
+-- quiet session.
+fun emit(session : Session, d : Diag, file : String) -> Unit = match session.quiet {
+	Some(kept) -> Vec.push(kept, Printed { diag = d, file = file })
+	None       -> { let _ = IO.writeText(IO.stderr(), shownAs(session.json, d, file)) }
 }
 
 --- Stops the compile with `d`, as `stop` does, and exits with the status
@@ -554,14 +617,16 @@ fun stopIn(session : Session, d : Diag, filename : String) -> Unit {
 	if Option.isSome(session.stoppedWith) { return }
 	printCollected(session)
 	let cascade = session.unitFailed || (session.errorSeen && d.stage == "internal error")
-	if session.failNote != "" { let _ = IO.writeText(IO.stderr(), session.failNote) }
+	if session.failNote != "" && Option.isNone(session.quiet) {
+		let _ = IO.writeText(IO.stderr(), session.failNote)
+	}
 	if !cascade {
 		let name = if filename == "" || filename == generated().file {
 			session.entryFile
 		} else {
 			filename
 		}
-		let _ = IO.writeText(IO.stderr(), shownAs(session.json, d, name))
+		emit(session, d, name)
 	}
 	session.errorSeen = True
 	session.stoppedWith = Some(session.failStatus)
@@ -574,6 +639,17 @@ fun stopped() -> Bool = Option.isSome(current().stoppedWith)
 --- returns otherwise. For a caller that cannot return a stopped compile to its
 --- own caller.
 fun exitIfStopped() -> Unit = exitIfStoppedIn(current())
+
+--- Exits as `exitIfStopped` does, for a caller that knows the compile has
+--- stopped and needs a value of any type. Raises an internal error if it has
+--- not.
+fun exitStopped() -> a {
+	let session = current()
+	match session.stoppedWith {
+		Some(status) -> exitFrom(session, status)
+		None -> failFrom(session, whole("internal error", "the compile has not stopped"), "")
+	}
+}
 
 fun exitIfStoppedIn(session : Session) -> Unit {
 	if let Some(status) = session.stoppedWith { exitFrom(session, status) }

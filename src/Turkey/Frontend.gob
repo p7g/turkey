@@ -102,19 +102,25 @@ type Debug = NoDebug | Lines | Full
 -- (`listTypes`): as text or as JSON.
 type TypesFormat = TypesText | TypesJSON
 
--- `loadProgram`, for an entry whose text is `source`, whose modules `loader`
--- finds. `libraryOwn` is whether the library's own modules are checked and
--- their findings reported.
+--- Returns every module of the program whose entry is `source`, a component
+--- of modules that import each other at a time, then the entry, and the
+--- binder table resolution filled: loaded through `loader`, resolved and
+--- desugared. `libraryOwn` is whether the library's own modules are checked
+--- and their findings reported.
+---
+--- Returns `None` once the compile has stopped (`Diag.stopsOnErrors`): a
+--- module could not be loaded or parsed, or an error was reported, which the
+--- session has printed.
 fun loadSource(
 	settings : Settings,
 	loader : Modules.Loader,
 	libraryOwn : Bool,
 	source : Source,
-) -> (Vec (Vec Modules.Module), Modules.Module, Binders.Table) {
-	let entry = Modules.loadEntry(loader, source, "Main")
+) -> Option (Vec (Vec Modules.Module), Modules.Module, Binders.Table) {
+	let Some(entry) = Modules.loadEntry(loader, source, "Main") else { return None }
 	-- An import that failed leaves its names out of scope, and resolving
 	-- against that scope would report every use of them again.
-	Diag.stopOnErrors()
+	if Diag.stopsOnErrors() { return None }
 	Lint.begin(settings.levels)
 	let operators = Resolve.operators(loader.order, Resolve.arities(loader.order))
 	let binders = Binders.newTable()
@@ -151,8 +157,8 @@ fun loadSource(
 			if checking { Binders.checkReferences(binders, m.program, m.file) }
 		}
 	}
-	Diag.stopOnErrors()
-	(loader.groups, entry, binders)
+	if Diag.stopsOnErrors() { return None }
+	Some((loader.groups, entry, binders))
 }
 
 -- Whether to check that resolution and desugaring recorded a binder for every
@@ -184,17 +190,24 @@ type Checked = Checked {
 	files : Vec String
 }
 
--- `checkProgram`, for an entry whose text is `source`, whose modules `loader`
--- finds, and every module of the program, a component at a time.
+--- Returns what the whole front end makes of the program whose entry is
+--- `source`, loaded through `loader` as `loadSource` loads it: its types
+--- inferred and checked. Also returns the entry and every module, a
+--- component at a time. Returns `None` once the compile has stopped, as
+--- `loadSource` does.
+---
+--- Reads the environment variable `TURKEY_CHECK_BINDERS`, which the test
+--- suite sets to check the binder table (`checkingBinders`).
 fun checkSource(
 	settings : Settings,
 	loader : Modules.Loader,
 	libraryOwn : Bool,
 	source : Source,
-) -> (Checked, Modules.Module, Vec (Vec Modules.Module)) {
+) -> Option (Checked, Modules.Module, Vec (Vec Modules.Module)) {
 	Solved.resetDictNames()
-	let (groups, entry, binders) = loadSource(settings, loader, libraryOwn, source)
-	Diag.stopOnErrors()
+	let Some((groups, entry, binders)) = loadSource(settings, loader, libraryOwn, source) else {
+		return None
+	}
 	let checked = Checked {
 		decls = Decls.newDeclTable()
 		classes = Classes.newClassTable(
@@ -245,22 +258,22 @@ fun checkSource(
 		let (items, constraint) = Infer.generate(g, programs)
 		-- The generator goes on past an error with a placeholder in its place,
 		-- which a constraint built around it would only report against again.
-		Diag.stopOnErrors()
+		if Diag.stopsOnErrors() { return None }
 		Infer.solve(g, solver, constraint)
 		-- Exhaustiveness and evidence read the solved types, which an error
 		-- has left with a harmless answer in place of the real one.
-		Diag.stopOnErrors()
+		if Diag.stopsOnErrors() { return None }
 		Infer.checkExhaustiveness(g)
-		Diag.stopOnErrors()
+		if Diag.stopsOnErrors() { return None }
 		Evidence.run(checked.classes, solver.uses, g.instanceChecks)
 		for item in Infer.evaluationOrder(g, items) { Vec.push(checked.ordered, item) }
-		Diag.stopOnErrors()
+		if Diag.stopsOnErrors() { return None }
 	}
 	if checkingBinders() { Binders.checkInferred(binders, source.name) }
 	checkMain(entry, checked.env, checked.classes)
-	Diag.stopOnErrors()
+	if Diag.stopsOnErrors() { return None }
 	Diag.stopCollecting()
-	(checked, entry, groups)
+	Some((checked, entry, groups))
 }
 
 -- Where the method calls of a program find their functions

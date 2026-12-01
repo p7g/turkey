@@ -309,7 +309,15 @@ type Pending = Pending { path : String, var partial : Option (String, File.File 
 -- entry file's name without its extension, whatever the output's.
 type Sink = Sink { to : Destination, format : Format, name : String }
 
-fun main() = Diag.withSession(fun() = Lint.withRun(run))
+fun main() = Diag.withSession(fun() = Lint.withRun(drive))
+
+-- Runs the command, and exits as the compile would have if it stopped: every
+-- stage returns once the compile has stopped, and this is where the process
+-- ends with the status the stop recorded.
+fun drive() -> Unit {
+	run()
+	Diag.exitIfStopped()
+}
 
 fun run() {
 	let p = Args.parser(Env.args())
@@ -443,6 +451,9 @@ fun run() {
 	for path in paths {
 		Diag.compiling(path)
 		if fixing { fix(settings, path) } else { compile(settings, b, path, dumps, listing, sink) }
+		-- A stopped compile has printed all it will, and the next file is not
+		-- compiled.
+		if Diag.stopped() { return }
 	}
 	write(String.build(b))
 	if let Some(Sink { to = ToAssembly(pending), .. }) = sink { finishAssembly(pending) }
@@ -714,6 +725,9 @@ fun formatFile(path : String, checking : Bool, unparsed : Int) -> Int {
 	Diag.compiling(path)
 	let source = readOrDie(path)
 	match Format.format(source, unparsed) {
+		-- Each file is a process of its own but on WASI, where the first file
+		-- that does not parse ends the program.
+		Unparsed -> Diag.exitStopped()
 		Refused(why) -> {
 			toStderr(path + ": internal error: the formatter refuses this file: " + why + "\n")
 			11
@@ -755,6 +769,7 @@ fun formatInput(name : String, checking : Bool) -> Unit {
 	}
 	let _ = Diag.failWith(3, "")
 	match Format.format(Source { name = name, text = text }, 2) {
+		Unparsed -> Diag.exitIfStopped()
 		Refused(why) -> {
 			toStderr(name + ": internal error: the formatter refuses this file: " + why + "\n")
 			Diag.exit(2)
@@ -910,7 +925,7 @@ fun doc(p : Args.Parser) -> Unit {
 	}
 	Diag.compiling(entry)
 	let source = Source { name = entry, text = String.build(imports) }
-	let (checked, _, groups) = checkFile(settings, source)
+	let Some((checked, _, groups)) = checkFile(settings, source) else { return }
 	let modules = []
 	let loaded = Map.new()
 	for group in groups {
@@ -1130,13 +1145,13 @@ fun compile(
 	}
 	if let Some(_) = sink { reach = len(stages) }
 	let through = fun(stage) = reach <= position(stage)
-	if wants("decls") { dumpDecls(settings, b, path) }
-	if wants("classes") { dumpClasses(settings, b, path) }
+	if wants("decls") && !dumpDecls(settings, b, path) { return }
+	if wants("classes") && !dumpClasses(settings, b, path) { return }
 	write(String.drain(b))
 	var at = Stopwatch.start()
 	-- Only this load records definitions: the dumps above discard theirs.
 	let checking = if wants("definitions") { withDefinitions(settings) } else { settings }
-	let (checked, entry, groups) = checkFile(checking, readOrDie(path))
+	let Some((checked, entry, groups)) = checkFile(checking, readOrDie(path)) else { return }
 	at = lap(settings, "check", at)
 	if wants("types") { dumpTypes(b, checked, entry) }
 	if wants("definitions") { dumpDefinitions(b, checked, groups) }
@@ -1524,7 +1539,7 @@ fun fix(settings : Settings, path : String) -> Unit {
 	var pass = 0
 	loop {
 		Diag.resumeCollecting()
-		let (checked, _) = checkProgram(settings, path)
+		let Some((checked, _)) = checkProgram(settings, path) else { return }
 		let _ = lowered(settings, checked)
 		let found = lint(checked)
 		-- The pass that just checked clean keeps what the one before it wrote.
@@ -1596,21 +1611,21 @@ fun position(stage : String) -> Int = match Array.indexOf(stages, stage) {
 
 -- Every module of the program, loaded, resolved and desugared, in dependency
 -- order. What every stage from here on starts from.
-fun loadResolved(settings : Settings, path : String) -> Vec Modules.Module {
-	let (groups, _, _) = loadProgram(settings, path)
+fun loadResolved(settings : Settings, path : String) -> Option (Vec Modules.Module) {
+	let Some((groups, _, _)) = loadProgram(settings, path) else { return None }
 	let modules = Vec.new(8)
 	for group in groups {
 		for m in group { Vec.push(modules, m) }
 	}
-	modules
+	Some(modules)
 }
 
 -- Every module of the program, a component of modules that import each other
 -- at a time, the entry among them, and the binder table resolution filled.
 -- The entry is in the last component to finish loading, since a component
 -- finishes after everything it imports, but saying so here beats relying on it
--- at every call site.
-fun loadProgram(settings : Settings, path : String) -> (
+-- at every call site. `None` once the compile has stopped.
+fun loadProgram(settings : Settings, path : String) -> Option (
 	Vec (Vec Modules.Module),
 	Modules.Module,
 	Binders.Table,
@@ -1649,27 +1664,31 @@ fun buildsLibrary(entry : String, library : String) -> Bool {
 -- The program's declaration table, and nothing after it: every type constructor
 -- with the kind inferred for it, every value constructor with the scheme it was
 -- generalized to. One table for the whole program, which is what makes the
--- two-modules-claim-one-short-name rule visible at all.
-fun dumpDecls(settings : Settings, b : String.Builder, path : String) -> Unit {
-	let (table, _) = registerTables(settings, path, False)
+-- two-modules-claim-one-short-name rule visible at all. `False` once the
+-- compile has stopped, with nothing written.
+fun dumpDecls(settings : Settings, b : String.Builder, path : String) -> Bool {
+	let Some((table, _)) = registerTables(settings, path, False) else { return False }
 	String.push(b, Decls.showDeclarations(table))
+	True
 }
 
 -- Everything before the first constraint is generated: types, constructors,
 -- classes, their methods' schemes, their families, and the instance table. One
--- pair of tables for the whole program.
-fun dumpClasses(settings : Settings, b : String.Builder, path : String) -> Unit {
-	let (_, classes) = registerTables(settings, path, True)
+-- pair of tables for the whole program. `False` once the compile has
+-- stopped, with nothing written.
+fun dumpClasses(settings : Settings, b : String.Builder, path : String) -> Bool {
+	let Some((_, classes)) = registerTables(settings, path, True) else { return False }
 	String.push(b, Classes.showClasses(classes))
+	True
 }
 
-fun registerTables(settings : Settings, path : String, withClasses : Bool) -> (
+fun registerTables(settings : Settings, path : String, withClasses : Bool) -> Option (
 	Decls.DeclTable,
 	Classes.ClassTable,
 ) {
 	let table = Decls.newDeclTable()
 	let classes = Classes.newClassTable(table)
-	let (groups, _, _) = loadProgram(settings, path)
+	let Some((groups, _, _)) = loadProgram(settings, path) else { return None }
 	for group in groups {
 		let types = Vec.new(8)
 		let classDecls = Vec.new(4)
@@ -1687,9 +1706,9 @@ fun registerTables(settings : Settings, path : String, withClasses : Bool) -> (
 		}
 		Decls.registerAll(table, types)
 		if withClasses { Classes.registerAll(classes, classDecls, instDecls) }
-		Diag.stopOnErrors()
+		if Diag.stopsOnErrors() { return None }
 	}
-	(table, classes)
+	Some((table, classes))
 }
 
 -- The inferred type of each of the entry module's top-level bindings.
@@ -3261,14 +3280,14 @@ fun frontOf(checked : Checked) -> Front = Front {
 	binders = checked.binders
 }
 
-fun checkProgram(settings : Settings, path : String) -> (Checked, Modules.Module) {
-	let (checked, entry, _) = checkFile(settings, readOrDie(path))
-	(checked, entry)
+fun checkProgram(settings : Settings, path : String) -> Option (Checked, Modules.Module) {
+	let Some((checked, entry, _)) = checkFile(settings, readOrDie(path)) else { return None }
+	Some((checked, entry))
 }
 
 -- `checkSource`, with the loader and the library's ownership `loaderFor`
 -- gives.
-fun checkFile(settings : Settings, source : Source) -> (
+fun checkFile(settings : Settings, source : Source) -> Option (
 	Checked,
 	Modules.Module,
 	Vec (Vec Modules.Module),

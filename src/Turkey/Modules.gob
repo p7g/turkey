@@ -420,6 +420,8 @@ type Loader = Loader {
 	--- The working directory when the loader was made, which a relative
 	--- document name and a relative search root are taken against.
 	directory : Option String
+	--- The entry's absolute path, as `documentPath` gives it, if it has one.
+	var entryPath : Option String
 }
 
 -- A module the walk has read, whose component is not finished.
@@ -448,6 +450,7 @@ fun newLoader(search : Array String) -> Loader = Loader {
 	listings     = Map.new()
 	documents    = Map.new()
 	directory    = Env.currentDirectory()
+	entryPath    = None
 }
 
 --- Registers `text` as the text of the document `name`, which the loader reads
@@ -464,6 +467,19 @@ fun newLoader(search : Array String) -> Loader = Loader {
 --- the result is `False`. Such a document, `untitled:` say, reaches the loader
 --- only as the entry given to `loadEntry`, and is never imported.
 --- Registering a path again replaces the text, whatever name it had before.
+---
+--- A name that is a relative path, and a relative search root, are taken
+--- against the working directory that was current when the loader was made,
+--- as the operating system resolves it, with symbolic links followed. A
+--- document's path keeps the spelling it was given, and no link is followed in
+--- it. So a caller that names documents by URI passes absolute search roots
+--- spelled as its documents are: with a workspace reached through a link
+--- (`/tmp` for `/private/tmp`), a relative root would otherwise name the
+--- other spelling and never match a document.
+---
+--- A relative path with a colon before its first `/`, such as `notes:v2.gob`,
+--- starts like a URI, so it is read as one and has no path; the result is
+--- `False`. Writing it as `./notes:v2.gob` names the file.
 ---
 --- A loader has no way to close a document, and it caches what it has loaded
 --- and listed: `openDocument` after `loadEntry` changes nothing the loader has
@@ -572,6 +588,10 @@ fun cleanPath(path : String) -> String {
 --- what the compiler's well-known names mean from then on (`Turkey.Prelude`).
 fun loadEntry(l : Loader, source : Source, name : String) -> Module {
 	l.entry = source.name
+	-- The entry is a document too, with the text it was given, so that a module
+	-- that imports its file finds it, saved or not, and is refused.
+	l.entryPath = pathIn(l.directory, source.name)
+	if let Some(path) = l.entryPath { Map.put(l.documents, path, source) }
 	Deps.components(
 		[name],
 		fun(n) = read(l, n, if n == name { Some(source) } else { None }),
@@ -732,20 +752,34 @@ fun documentAt(l : Loader, file : String) -> Option Source {
 -- Ends the compile for the module `name`, which is in none of `roots`.
 fun missing(l : Loader, name : String, roots : Array String) -> a {
 	let parts = pathParts(name)
+	let differs = fun(found : String) -> Unit {
+		oops(
+			"cannot find module '"
+				+ name
+				+ "': "
+				+ quoted(found)
+				+ " differs from "
+				+ "its name only in case, and a module's path "
+				+ "must be spelled exactly as its name is",
+		)
+	}
 	for root in roots {
+		if let Some(doc) = looseDocument(l, root, parts) { differs(doc.name) }
 		if let Some(actual) = spelledLoosely(l, root, parts) {
-			oops(
-				"cannot find module '"
-					+ name
-					+ "': "
-					+ quoted(within(root, actual))
-					+ " differs from "
-					+ "its name only in case, and a module's path "
-					+ "must be spelled exactly as its name is",
-			)
+			differs(within(root, actual))
 		}
 	}
 	oops("cannot find module '" + name + "' (searched " + String.join(roots, ", ") + ")")
+}
+
+-- Returns the open document whose path differs from the module's under `root`
+-- only in the case of ASCII letters, if there is one.
+fun looseDocument(l : Loader, root : String, parts : Array String) -> Option Source {
+	let wanted = foldCase(absolute(l, within(root, String.join(parts, "/") + ".gob"))?)
+	for (path, doc) in Map.entries(l.documents) {
+		if foldCase(path) == wanted { return Some(doc) }
+	}
+	None
 }
 
 -- A module beside an entry named without a directory is `Wrong.gob`, as the
@@ -825,8 +859,7 @@ fun foldCase(s : String) -> String {
 -- without the `./` that may have come with it.
 fun isEntryFile(l : Loader, file : String) -> Bool {
 	if withoutDot(file) == withoutDot(l.entry) { return True }
-	if len(l.documents) == 0 { return False }
-	match (pathIn(l.directory, file), pathIn(l.directory, l.entry)) {
+	match (pathIn(l.directory, file), l.entryPath) {
 		(Some(a), Some(b)) -> a == b
 		_                  -> False
 	}

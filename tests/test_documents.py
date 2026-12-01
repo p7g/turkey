@@ -63,6 +63,16 @@ fun main() {
             let _ = Modules.loadEntry(l, Source { name = root + "/Tool.gob", text = text }, "Main")
             Diag.stopOnErrors()
         }
+        "entryuri" -> {
+            -- The entry is named by a URI, and `Helper`, which imports it, is
+            -- a document if `args[2]` says so and a file otherwise.
+            if args[2] == "open" {
+                let _ = Modules.openDocument(l, root + "/Helper.gob", "export (h)\\nimport Tool\\nfun h() = 1\\n")
+            }
+            let text = "import Helper (h)\\nfun main() = print(h())\\n"
+            let _ = Modules.loadEntry(l, Source { name = "file://" + root + "/Tool.gob", text = text }, "Main")
+            Diag.stopOnErrors()
+        }
         "shadows" -> {
             -- `args[2]` is the entry's text, then come documents as name, text.
             for var i = 3; i + 1 < len(args); i = i + 2 {
@@ -237,3 +247,28 @@ def test_a_document_under_the_library_root_is_a_library_module(
     assert result.returncode == 0, result.stderr
     assert sorted(result.stdout.splitlines()) == sorted(
         [f"{yyy} library=True", f"{zzz} library=True"])
+
+
+@pytest.mark.parametrize("saved", [False, True], ids=["unsaved", "saved"])
+@pytest.mark.parametrize("helper", ["open", "disk"])
+def test_an_entry_named_by_a_uri_is_refused_as_an_import(
+        driver: Path, tmp_path: Path, saved: bool, helper: str) -> None:
+    """The answer is the same whether the entry's file is saved and whether
+    another document is open."""
+    if saved:
+        (tmp_path / "Tool.gob").write_text("fun other() = 1\n", encoding="utf-8")
+    if helper == "disk":
+        (tmp_path / "Helper.gob").write_text(
+            "export (h)\nimport Tool\nfun h() = 1\n", encoding="utf-8")
+    result = _run(driver, "entryuri", str(tmp_path), helper)
+    assert result.returncode == 1
+    assert "the entry cannot be imported" in result.stderr, result.stderr
+
+
+def test_an_unsaved_module_spelled_in_another_case_says_so(
+        driver: Path, tmp_path: Path) -> None:
+    document = f"file://{tmp_path}/data/Foo.gob"
+    result = _shadows(driver, tmp_path, "import Data.Foo\nfun main() = 0\n",
+                      document, "export (x)\nfun x() = 1\n")
+    assert result.returncode == 1
+    assert f"'{document}' differs from its name only in case" in result.stderr, result.stderr

@@ -66,6 +66,18 @@ def test_hello(stress):
     assert (result.returncode, result.stdout) == (0, "hello\n"), result.stderr
 
 
+# With no `main`, the entry initializes the program and returns.
+@both
+def test_statements_without_main(stress):
+    result = _run('print("hi")\n', stress=stress)
+    assert (result.returncode, result.stdout) == (0, "hi\n"), result.stderr
+
+
+def test_neither_statements_nor_main():
+    result = _run("let unused = 1\n")
+    assert (result.returncode, result.stdout) == (0, ""), result.stderr
+
+
 # -- arithmetic -----------------------------------------------------------------------
 
 ARITHMETIC = """\

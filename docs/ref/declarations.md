@@ -558,8 +558,9 @@ top-level `let`, `var` and statement runs, each exactly once. Within a module,
 they run in the order they are written, with one exception: before one runs,
 every top-level binding it uses that has not been initialized yet is
 initialized first. A binding is used when the initializer or statement
-mentions it, and also when a function it calls, directly or through other
-functions or instance methods, mentions it; and the bindings a used binding
+mentions it, and also when a function it mentions, directly or through other
+functions or instance methods, mentions it, whether the function is called
+or passed as a value; and the bindings a used binding
 uses are needed too. The needed bindings run one at a time: each time, the
 earliest-written one whose own needs have all run goes next. So they run in
 written order, except that a later-written binding runs before an

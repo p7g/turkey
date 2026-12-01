@@ -591,9 +591,9 @@ middle!
 last
 ```
 
-Here the statement needs `a` and `b`, and `a` needs `c`. `b` is ready first
-and is written first, so it runs first; `c`, written last, runs before `a`
-only because `a` needs it:
+Here the statement needs `a` and `b`, and `a` needs `c`. `b` and `c` are
+ready together, and `b` is written first, so it runs first; `c`, written
+last, runs before `a` only because `a` needs it:
 
 <!-- run -->
 ```kotlin

@@ -105,6 +105,11 @@ type D = D {
 	-- becomes a `Brk` inside one; outside, it is left alone so that the checker
 	-- still reports it as a `break` with no loop, which is what it is.
 	var depth : Int
+	-- How many loops this pass leaves in place enclose the code being walked.
+	-- A `do` among them cannot carry a `break` or `continue` out to one
+	-- (`refuseLeavingDo`). Like `depth`, it counts only within the function
+	-- being translated: a lambda or local `fun` body starts both at 0.
+	var loops : Int
 	-- The program's `doStatements`, which this pass fills.
 	doStatements : Vec Int
 	-- The earliest refused later condition in the contexts being translated,
@@ -244,11 +249,14 @@ fun owns(c : Child) -> Bool {
 -- Stops at a lambda, whose `return` is its own. A `break` inside a loop that is
 -- itself part of `c` belongs to that loop and does not escape, which is what
 -- `inLoop` tracks.
-fun escapes(c : Child, inLoop : Bool) -> Option Expr {
+fun escapes(c : Child, inLoop : Bool) -> Option Expr = escapesWith(c, inLoop, True)
+
+-- `escapes`, counting a `return` only when `returns` says so.
+fun escapesWith(c : Child, inLoop : Bool, returns : Bool) -> Option Expr {
 	var inner = inLoop
 	match c {
 		ChExpr(e) -> match e.kind {
-			EReturn(_)            -> return Some(e)
+			EReturn(_)            -> if returns { return Some(e) }
 			EBreak(_)             -> if !inLoop { return Some(e) }
 			EContinue             -> if !inLoop { return Some(e) }
 			ELambda(_, _, _, _)   -> return None
@@ -264,12 +272,20 @@ fun escapes(c : Child, inLoop : Bool) -> Option Expr {
 		_ -> {}
 	}
 	for ch in children(c) {
-		if let Some(found) = escapes(ch, inner) {
+		if let Some(found) = escapesWith(ch, inner, returns) {
 			return Some(found)
 		}
 	}
 	None
 }
+
+-- Returns the first transfer in `c` that the translation has to carry: a
+-- `return`, or a `break` or `continue` that leaves `c` for a lifted loop
+-- around it. With no lifted loop around (`depth` 0), a `break` or `continue`
+-- outside every loop in `c` either has no loop to leave, so it stays where it
+-- is and the checker reports it as it would without a `?`, or leaves a `do`
+-- for a loop this pass leaves in place, which `refuseLeavingDo` has refused.
+fun carried(d : D, c : Child) -> Option Expr = escapes(c, d.depth == 0)
 
 -- A loop holding a `?`, which therefore answers with a `Flow`.
 fun hasLiftedLoop(c : Child) -> Bool {
@@ -301,14 +317,14 @@ fun hasLiftedLoop(c : Child) -> Bool {
 -- stays in the prefix, at the nesting the author wrote it at, where a `return`
 -- still means what it says. Or the context holds a lifted loop, which answers
 -- with a `Flow` whether or not its body transfers.
-fun needsFlow(stmts : Vec Stmt) -> Bool {
+fun needsFlow(d : D, stmts : Vec Stmt) -> Bool {
 	for s in stmts {
 		if hasLiftedLoop(ChStmt(s)) { return True }
 	}
 	for var i = 0; i < len(stmts); i = i + 1 {
 		if owns(ChStmt(stmts[i])) {
 			for var j = i; j < len(stmts); j = j + 1 {
-				if Option.isSome(escapes(ChStmt(stmts[j]), False)) { return True }
+				if Option.isSome(carried(d, ChStmt(stmts[j]))) { return True }
 			}
 			return False
 		}
@@ -317,16 +333,16 @@ fun needsFlow(stmts : Vec Stmt) -> Bool {
 }
 
 -- Does this statement answer with a `Flow` when translated in flow mode?
-fun flowing(s : Stmt) -> Bool =
-	Option.isSome(escapes(ChStmt(s), False)) || hasLiftedLoop(ChStmt(s))
+fun flowing(d : D, s : Stmt) -> Bool =
+	Option.isSome(carried(d, ChStmt(s))) || hasLiftedLoop(ChStmt(s))
 
 -- Does this branch force its `if`/`match` to be lifted into the monad?
 --
 -- A `?` always does. In flow mode a control transfer does too, even with no `?`
 -- anywhere near it: the transfer has to leave as a value, and only a lifted
 -- branch can answer with one.
-fun branching(e : Expr, flow : Bool) -> Bool =
-	owns(ChExpr(e)) || (flow && Option.isSome(escapes(ChExpr(e), False)))
+fun branching(d : D, e : Expr, flow : Bool) -> Bool =
+	owns(ChExpr(e)) || (flow && Option.isSome(carried(d, ChExpr(e))))
 
 -- `return e`, `break e` or `continue` written as a whole statement.
 fun transferOf(s : Stmt) -> Option Expr = match s.kind {
@@ -353,6 +369,7 @@ fun program(p : Program, scope : Scope, binders : Binders.Table) -> Bool {
 		binders      = binders
 		owner        = 0
 		depth        = 0
+		loops        = 0
 		doStatements = p.doStatements
 		guardFault   = None
 	}
@@ -391,9 +408,21 @@ fun program(p : Program, scope : Scope, binders : Binders.Table) -> Bool {
 -- A `fun` body is a do-context exactly when it contains a `?`.
 fun funBody(d : D, decl : FunDecl) -> Option Unit {
 	if let Some(b) = decl.body {
-		if sugared(ChExpr(b)) { decl.body = Some(context(d, b)?) }
+		if sugared(ChExpr(b)) { decl.body = Some(callback(d, b)?) }
 	}
 	Some(())
+}
+
+-- The body of a function or lambda, a context of its own. No loop around it
+-- is one its `break` or `continue` can leave, so it starts with none counted.
+fun callback(d : D, body : Expr) -> Option Expr {
+	let (depth, loops) = (d.depth, d.loops)
+	d.depth = 0
+	d.loops = 0
+	let translated = context(d, body)?
+	d.depth = depth
+	d.loops = loops
+	Some(translated)
 }
 
 -- A do-context: a `do` block, or the body of a `fun` holding a `?`.
@@ -407,9 +436,9 @@ fun context(d : D, body : Expr) -> Option Expr {
 	-- first, but its refusal waits until translation has passed it, so that
 	-- of two refusals the user sees the first in the text (`oops`).
 	let outer = d.guardFault
-	let own = guardFault(ChExpr(body))
+	let own = guardFault(d, ChExpr(body), False)
 	d.guardFault = earlier(outer, own)
-	let translated = if !needsFlow(stmtsOf(d, body)) {
+	let translated = if !needsFlow(d, stmtsOf(d, body)) {
 		block(d, body, KId, False)?
 	} else {
 		-- Something at or after the first `?` transfers control, so it would
@@ -455,7 +484,7 @@ fun seq(d : D, stmts : Vec Stmt, from : Int, k : Cont, span : Span, flow : Bool)
 			}
 		}
 
-		if !owns(ChStmt(s)) && !(flow && Option.isSome(escapes(ChStmt(s), False))) {
+		if !owns(ChStmt(s)) && !(flow && Option.isSome(carried(d, ChStmt(s)))) {
 			discard(walkStmt(d, s)?)
 			if let SExpr(e) = s.kind {
 				if last { return Some(wrap(d, prefix, apply(d, k, e)?, span)) }
@@ -465,9 +494,10 @@ fun seq(d : D, stmts : Vec Stmt, from : Int, k : Cont, span : Span, flow : Bool)
 		} else {
 			if !flow {
 				-- Everything after this is about to become a lambda body, so a
-				-- transfer in it would change meaning. `context` decides whether
-				-- to run in flow mode; reaching here with one is a bug.
-				refuseEscapes(d, stmts, i)
+				-- transfer in it would change meaning. `context` runs a block
+				-- that needs one in flow mode, but a block nested in an
+				-- expression is translated outside it.
+				refuseEscapes(d, stmts, i)?
 			}
 			return Some(wrap(d, prefix, split(d, stmts, i, k, span, flow, last)?, span))
 		}
@@ -515,7 +545,7 @@ fun split(
 		}
 		SExpr(e) -> if last {
 			expr(d, e, k, True, flow)
-		} else if flow && flowing(s) {
+		} else if flow && flowing(d, s) {
 			-- A lifted construct holding a transfer, or a lifted loop: it
 			-- answers with a `Flow`, so the rest of the block runs only under
 			-- `Fall` and the other three travel outward.
@@ -523,7 +553,8 @@ fun split(
 		} else {
 			expr(d, e, discarded, False, flow)
 		}
-		SFun(_)              -> bug("'?' is not supported in this kind of statement yet", s.span)
+		-- `owns` and `escapes` both stop at a local function.
+		SFun(_) -> bug("a local function holds no '?' or transfer of this block", s.span)
 		SLetElse(_, _, _, _) -> rewritten(s.span)
 	}
 }
@@ -542,7 +573,7 @@ fun binding(
 		let rest = apply(d, after, mkExpr(d, s.span, EUnit))?
 		Some(mkExpr(d, s.span, EBlock([statement, mkStmt(d, s.span, SExpr(rest))])))
 	})
-	if flow && flowing(s) {
+	if flow && flowing(d, s) {
 		-- `let found = loop { ... break v }`: the value comes out of the loop's
 		-- `Fall`, and the other three keep travelling.
 		sequence(d, expr(d, value, KFall, True, True)?, bound, s.span)
@@ -551,23 +582,58 @@ fun binding(
 	}
 }
 
-fun refuseEscapes(d : D, stmts : Vec Stmt, from : Int) -> Unit {
+-- Refuses a transfer in `stmts` from `from` on, the rest of a block nested
+-- in an expression.
+fun refuseEscapes(d : D, stmts : Vec Stmt, from : Int) -> Option Unit {
 	for var j = from; j < len(stmts); j = j + 1 {
-		if let Some(found) = escapes(ChStmt(stmts[j]), False) {
-			bug(
-				"a 'return', 'break' or 'continue' cannot cross a '?' yet: it "
-					+ "would have to be carried through the monad's 'bind' as a "
-					+ "value, which is not implemented",
+		if let Some(found) = carried(d, ChStmt(stmts[j])) {
+			return oops(
+				d,
+				"this '"
+					+ keyword(found)
+					+ "' cannot leave the block around it, which holds a '?' and "
+					+ "is nested in another expression; move that block's "
+					+ "statements out of the expression",
 				found.span,
 			)
 		}
 	}
+	Some(())
 }
+
+-- Refuses a `break` or `continue` at or after the first `?` of the `do`
+-- whose body is `body`, when a loop is around the `do` for it to leave. The
+-- statements from that `?` on become the body of the function the `?` hands
+-- to `bind`, which no loop outside it encloses. With no loop around, the
+-- `break` or `continue` is left for the checker to report.
+fun refuseLeavingDo(d : D, body : Expr) -> Option Unit {
+	if d.depth == 0 && d.loops == 0 { return Some(()) }
+	let stmts = stmtsOf(d, body)
+	var asked = False
+	for s in stmts {
+		if owns(ChStmt(s)) { asked = True }
+		if asked {
+			if let Some(found) = escapesWith(ChStmt(s), False, False) { return leavingDo(d, found) }
+		}
+	}
+	Some(())
+}
+
+fun leavingDo(d : D, found : Expr) -> Option a =
+	oops(
+		d,
+		"this '"
+			+ keyword(found)
+			+ "' cannot leave the 'do' block around it after a '?'; move the '"
+			+ keyword(found)
+			+ "' out of the 'do' block",
+		found.span,
+	)
 
 -- Refuses a transfer inside `e`, a branch of the `if` or `match` that
 -- `construct` names.
 fun refuseEscapesIn(d : D, e : Expr, construct : String) -> Option Unit {
-	if let Some(found) = escapes(ChExpr(e), False) {
+	if let Some(found) = carried(d, ChExpr(e)) {
 		return oops(
 			d,
 			"this '"
@@ -606,7 +672,7 @@ fun expr(d : D, e : Expr, k : Cont, tail : Bool, flow : Bool) -> Option Expr {
 	-- In flow mode a construct with no `?` in it still needs lowering if it
 	-- transfers control: the transfer has to become a value even though nothing
 	-- here binds.
-	if !owns(ChExpr(e)) && !(flow && Option.isSome(escapes(ChExpr(e), False))) {
+	if !owns(ChExpr(e)) && !(flow && Option.isSome(carried(d, ChExpr(e)))) {
 		return apply(d, k, walkExpr(d, e)?)
 	}
 	match e.kind {
@@ -732,13 +798,49 @@ fun expr(d : D, e : Expr, k : Cont, tail : Bool, flow : Bool) -> Option Expr {
 				+ "cannot hold a '?'; make the 'return' a statement of its own",
 			e.span,
 		)
-		EBreak(_) -> oops(
+		-- With no lifted loop around, the `break` leaves no loop this pass
+		-- lowers: keep it, with its value translated, for the checker.
+		EBreak(Some(value)) -> if d.depth == 0 {
+			expr(
+				d,
+				value,
+				KFn(fun(v) = apply(d, k, mkExpr(d, e.span, EBreak(Some(v))))),
+				False,
+				False,
+			)
+		} else {
+			oops(
+				d,
+				"this 'break' is nested in another expression, so its value "
+					+ "cannot hold a '?'; make the 'break' a statement of its own",
+				e.span,
+			)
+		}
+		-- At depth 0 neither holds a `?` nor is carried, so the test at the top
+		-- has returned.
+		EBreak(None) | EContinue -> oops(
 			d,
-			"this 'break' is nested in another expression, so its value "
-				+ "cannot hold a '?'; make the 'break' a statement of its own",
+			"this '"
+				+ keyword(e)
+				+ "' is nested in another expression inside a loop that holds a "
+				+ "'?'; make the '"
+				+ keyword(e)
+				+ "' a statement of its own",
 			e.span,
 		)
-		_ -> bug("'?' is not supported in this expression yet", e.span)
+		-- In flow mode, for a transfer in it: a `do` is a context of its own
+		-- when it holds a `?`, and an ordinary block otherwise, and neither
+		-- can carry the transfer out.
+		EDo(_) -> {
+			let Some(found) = carried(d, ChExpr(e)) else {
+				bug("this 'do' block has no '?' around it to translate", e.span)
+			}
+			leavingDo(d, found)
+		}
+		-- Every other kind holds neither a `?` nor a transfer this pass
+		-- carries, so the test at the top has returned, or is gone before
+		-- this pass.
+		_ -> bug("this expression has no translation", e.span)
 	}
 }
 
@@ -809,9 +911,9 @@ fun ifExpr(
 	tail : Bool,
 	flow : Bool,
 ) -> Option Expr {
-	let lifted = branching(then, flow)
+	let lifted = branching(d, then, flow)
 		|| (match otherwise {
-			Some(o) -> branching(o, flow)
+			Some(o) -> branching(d, o, flow)
 			None    -> False
 		})
 
@@ -877,11 +979,11 @@ fun matchExpr(
 		-- text (`guardFault`), which this one is or follows, so raise that.
 		for g in a.guards {
 			let condition = guardExpr(g)
-			if owns(ChExpr(condition)) || flow && Option.isSome(escapes(ChExpr(condition), False)) {
+			if owns(ChExpr(condition)) || flow && Option.isSome(carried(d, ChExpr(condition))) {
 				return stopAt(d.guardFault, condition.span)
 			}
 		}
-		if branching(a.body, flow) { lifted = True }
+		if branching(d, a.body, flow) { lifted = True }
 	}
 
 	if !lifted {
@@ -949,12 +1051,17 @@ fun branchesEnd(k : Cont, tail : Bool) -> Bool = match k {
 -- is tried, so neither a `?` nor a transfer that `?` would carry as a `Flow`
 -- can take the rest of the match as its continuation. The first condition is
 -- the `match`'s subject, which can hold either.
-fun guardFault(c : Child) -> Option (String, Span) {
+fun guardFault(d : D, c : Child, inLoop : Bool) -> Option (String, Span) {
+	var inner = inLoop
 	match c {
 		ChExpr(e) -> match e.kind {
-			EDo(body)           -> if owns(ChExpr(body)) { return None }
-			ELambda(_, _, _, _) -> return None
-			_                   -> {}
+			EDo(body)             -> if owns(ChExpr(body)) { return None }
+			ELambda(_, _, _, _)   -> return None
+			EWhile(_, _)          -> { inner = True }
+			EForIn(_, _, _, _, _) -> { inner = True }
+			EForC(_, _, _, _)     -> { inner = True }
+			ELoop(_)              -> { inner = True }
+			_                     -> {}
 		}
 		ChStmt(s) -> if let SFun(_) = s.kind { return None }
 		ChArm(a) -> for g in a.guards {
@@ -966,7 +1073,10 @@ fun guardFault(c : Child) -> Option (String, Span) {
 					condition.span,
 				))
 			}
-			if let Some(found) = escapes(ChExpr(condition), False) {
+			-- A `break` or `continue` with no loop around it at all is left for
+			-- the checker, as `carried` leaves it.
+			let outside = !inLoop && d.depth == 0 && d.loops == 0
+			if let Some(found) = escapes(ChExpr(condition), outside) {
 				return Some((
 					"this '"
 						+ keyword(found)
@@ -980,7 +1090,7 @@ fun guardFault(c : Child) -> Option (String, Span) {
 		_ -> {}
 	}
 	for ch in children(c) {
-		if let Some(fault) = guardFault(ch) { return Some(fault) }
+		if let Some(fault) = guardFault(d, ch, inner) { return Some(fault) }
 	}
 	None
 }
@@ -1457,9 +1567,12 @@ fun wrap(d : D, prefix : Vec Stmt, value : Expr, span : Span) -> Expr {
 fun walkExpr(d : D, e : Expr) -> Option Expr {
 	if !sugared(ChExpr(e)) { return Some(e) }
 	match e.kind {
-		EDo(body) -> return context(d, body)
+		EDo(body) -> {
+			refuseLeavingDo(d, body)?
+			return context(d, body)
+		}
 		ELambda(params, ret, body, backslash) -> {
-			e.kind = ELambda(params, ret, context(d, body)?, backslash)
+			e.kind = ELambda(params, ret, callback(d, body)?, backslash)
 			return Some(e)
 		}
 		-- Reported and left as written: `Frontend.loadSource` desugars no
@@ -1502,21 +1615,29 @@ fun walkExpr(d : D, e : Expr) -> Option Expr {
 		EIf(cond, then, otherwise) -> {
 			e.kind = EIf(walkExpr(d, cond)?, walkExpr(d, then)?, walkOpt(d, otherwise)?)
 		}
+		-- A loop with no `?` in it stays a loop, so count it around its parts.
 		EWhile(cond, body) -> {
+			d.loops = d.loops + 1
 			e.kind = EWhile(walkExpr(d, cond)?, walkExpr(d, body)?)
+			d.loops = d.loops - 1
 		}
 		EForIn(pat, iterable, body, iterFn, nextFn) -> {
-			e.kind = EForIn(pat, walkExpr(d, iterable)?, walkExpr(d, body)?, iterFn, nextFn)
+			let walked = walkExpr(d, iterable)?
+			d.loops = d.loops + 1
+			e.kind = EForIn(pat, walked, walkExpr(d, body)?, iterFn, nextFn)
+			d.loops = d.loops - 1
 		}
 		EForC(init, cond, step, body) -> {
-			e.kind = EForC(
-				walkOptStmt(d, init)?,
-				walkExpr(d, cond)?,
-				walkOptStmt(d, step)?,
-				walkExpr(d, body)?,
-			)
+			let start = walkOptStmt(d, init)?
+			d.loops = d.loops + 1
+			e.kind = EForC(start, walkExpr(d, cond)?, walkOptStmt(d, step)?, walkExpr(d, body)?)
+			d.loops = d.loops - 1
 		}
-		ELoop(body) -> { e.kind = ELoop(walkExpr(d, body)?) }
+		ELoop(body) -> {
+			d.loops = d.loops + 1
+			e.kind = ELoop(walkExpr(d, body)?)
+			d.loops = d.loops - 1
+		}
 		EMatch(scrutinee, arms) -> {
 			for a in arms { walkArm(d, a)? }
 			e.kind = EMatch(walkExpr(d, scrutinee)?, arms)

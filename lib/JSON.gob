@@ -15,7 +15,7 @@ export (JSON(..), ParseError(..), parse, get, pretty, compact, quote, maxDepth)
 ---
 --- **Objects keep everything.** A `JObject` holds its members in the order
 --- they are written, duplicate keys included. `get` returns the last member
---- with a key, which is the member most other readers keep.
+--- with a key.
 ---
 --- **Strings are Unicode scalar values.** A `\u` escape of a surrogate pair is
 --- the one code point the pair encodes. A surrogate escape that is not half of
@@ -40,7 +40,8 @@ type JSON : Eq
 	| JArray(Vec JSON)
 	| JObject(Vec (String, JSON))
 
---- Shows a value as `compact` writes it.
+--- Shows a value as `compact` writes it, and so panics on a `JFloat` that is
+--- NaN or infinite.
 instance Show JSON {
 	fun show(j) {
 		let out = String.builder()
@@ -51,7 +52,8 @@ instance Show JSON {
 
 --- Why text is not JSON: where `parse` stopped, and what it expected there.
 --- `offset` counts bytes from 0; `line` and `column` count from 1, and
---- `column` counts code points.
+--- `column` counts code points. Only a line feed ends a line: after CRLF the
+--- column counts from the byte after the LF, and a lone CR ends none.
 type ParseError = ParseError { offset : Int, line : Int, column : Int, expected : String }
 
 --- Shows the line, the column, and what was expected there.
@@ -77,8 +79,11 @@ let maxDepth = 512
 type Parser = Parser { text : String, bytes : Prim.Array Byte, var at : Int, var depth : Int }
 
 --- Returns the one JSON value `text` holds, with whitespace around it
---- allowed. Accepts exactly RFC 8259: no comments, no trailing commas, no
---- single quotes, and nothing after the value.
+--- allowed. Accepts RFC 8259's grammar and nothing more: no comments, no
+--- trailing commas, no single quotes, and nothing after the value. Of what
+--- the grammar allows, refuses two things: arrays and objects nested more
+--- than `maxDepth` deep, and a number too large for a finite `Float`. A
+--- number too small for a nonzero `Float` reads as zero.
 fun parse(text : String) -> Either ParseError JSON {
 	let p = Parser { text = text, bytes = bytesOf(text), at = 0, depth = 0 }
 	skipSpace(p)
@@ -382,8 +387,10 @@ fun get(j : JSON, key : String) -> Option JSON = match j {
 
 --- Writes `j` to `out` with two spaces of indentation per level, starting at
 --- `depth` levels, one element or member to a line, and an empty array or
---- object on one line. Writes no newline after the last line. Panics on a
---- `JFloat` that is NaN or infinite, which JSON cannot write.
+--- object on one line. Writes no newline after the last line. `parse` reads
+--- it back as a value equal to `j` when `j` nests no more than `maxDepth`
+--- deep. Panics on a `JFloat` that is NaN or infinite, which JSON cannot
+--- write.
 fun pretty(j : JSON, depth : Int, out : String.Builder) -> Unit = match j {
 	JArray(elements) -> {
 		if len(elements) == 0 { return String.push(out, "[]") }
@@ -416,8 +423,9 @@ fun pretty(j : JSON, depth : Int, out : String.Builder) -> Unit = match j {
 }
 
 --- Writes `j` to `out` on one line, with no whitespace between tokens.
---- `parse` reads it back as a value equal to `j`. Panics on a `JFloat` that
---- is NaN or infinite, which JSON cannot write.
+--- `parse` reads it back as a value equal to `j` when `j` nests no more
+--- than `maxDepth` deep. Panics on a `JFloat` that is NaN or infinite, which
+--- JSON cannot write.
 fun compact(j : JSON, out : String.Builder) -> Unit = match j {
 	JArray(elements) -> {
 		String.push(out, "[")

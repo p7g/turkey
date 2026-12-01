@@ -507,7 +507,8 @@ The entry module can also have statements at the top level: a call, an
 assignment, an `if`, a `match`, a loop or a block, anything that can be a
 statement of a [block](statements.md#blocks). A statement at the top level
 runs once, as the program starts, in the order described below. It binds
-nothing, so it means the same as `let _ = ...` around it:
+no name, and the value of an expression statement is discarded, as a
+block's statement's is:
 
 <!-- run -->
 ```kotlin
@@ -556,7 +557,8 @@ Before the program calls [`main`](modules.md#the-entry-point), every
 top-level `let`, `var` and statement runs, each exactly once. Within a module,
 they run in the order they are written, with one exception: before one runs,
 every top-level binding it uses that has not been initialized yet is
-initialized first, in the same way. A binding is used when the initializer or
+initialized first, in the same way, and in the order those bindings are
+written. A binding is used when the initializer or
 statement mentions it, and also when a function it calls, directly or
 through other functions or instance methods, mentions it.
 
@@ -598,15 +600,15 @@ let b = a + 1
 Across modules, the same rule applies to the whole program, with modules in
 this order:
 
-* A module's items run after those of the modules it imports, unless a
-  binding of the importer is needed earlier.
+* Outside an import cycle, a module's items run after those of the modules
+  it imports.
 * A module's imports are visited in the order they are written, and each
   imported module runs at its first import, so two modules that do not
   refer to each other run in the order their first imports are written.
 * In an [import cycle](modules.md#modules-and-files), the modules form one
   order, and the one the program reaches first runs first. A binding of
-  another module of the cycle moves earlier when an item of that module
-  needs it, as within one module.
+  any module of the cycle moves earlier when an earlier item needs it, as
+  within one module.
 
 <!-- module: Tea.gob -->
 ```kotlin

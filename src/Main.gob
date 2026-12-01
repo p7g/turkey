@@ -277,9 +277,6 @@ fun millis(d : Duration) -> String {
 -- does not.
 var linting = False
 
--- Whether this compile documents modules, as `doc` does.
-var documenting = False
-
 -- How `--types` lists the types of the program's top-level bindings
 -- (`listTypes`): as text or as JSON.
 type TypesFormat = TypesText | TypesJSON
@@ -326,12 +323,9 @@ type Sink = Sink { to : Destination, format : Format, name : String }
 fun main() {
 	let p = Args.parser(Env.args())
 	let building = match Args.next(p) {
-		Right(Some(Value("check"))) -> False
-		Right(Some(Value("build"))) -> True
-		Right(Some(Value("doc"))) -> {
-			documenting = True
-			return doc(p)
-		}
+		Right(Some(Value("check")))     -> False
+		Right(Some(Value("build")))     -> True
+		Right(Some(Value("doc")))       -> return doc(p)
 		Right(Some(Value("format")))    -> return format(p)
 		Right(Some(Value("highlight"))) -> return highlight(p)
 		Right(Some(Value(other))) -> die(
@@ -890,7 +884,7 @@ fun doc(p : Args.Parser) -> Unit {
 	}
 	Diag.compiling(entry)
 	let source = Source { name = entry, text = String.build(imports) }
-	let (checked, _, groups) = checkSource(source)
+	let (checked, _, groups) = checkSource(source, True)
 	let modules = []
 	let loaded = Map.new()
 	for group in groups {
@@ -1113,7 +1107,7 @@ fun compile(
 	if wants("classes") { dumpClasses(b, path) }
 	write(String.drain(b))
 	var at = Stopwatch.start()
-	let (checked, entry, groups) = checkSource(readOrDie(path))
+	let (checked, entry, groups) = checkSource(readOrDie(path), False)
 	at = lap("check", at)
 	if wants("types") { dumpTypes(b, checked, entry) }
 	-- Written at once, so that a program the later stages refuse still lists
@@ -1560,11 +1554,15 @@ fun loadResolved(path : String) -> Vec Modules.Module {
 -- finishes after everything it imports, but saying so here beats relying on it
 -- at every call site.
 fun loadProgram(path : String) -> (Vec (Vec Modules.Module), Modules.Module, Binders.Table) =
-	loadSource(readOrDie(path))
+	loadSource(readOrDie(path), False)
 
 -- `loadProgram`, for an entry whose text is `source`, and whose modules are
 -- looked for beside `source.name` and in the library.
-fun loadSource(source : Source) -> (Vec (Vec Modules.Module), Modules.Module, Binders.Table) {
+fun loadSource(source : Source, documenting : Bool) -> (
+	Vec (Vec Modules.Module),
+	Modules.Module,
+	Binders.Table,
+) {
 	let library = libRoot()
 	let loader = Modules.newLoader([directoryOf(source.name), library])
 	loader.statementsAnywhere = documenting
@@ -3173,15 +3171,19 @@ fun frontOf(checked : Checked) -> Front = Front {
 }
 
 fun checkProgram(path : String) -> (Checked, Modules.Module) {
-	let (checked, entry, _) = checkSource(readOrDie(path))
+	let (checked, entry, _) = checkSource(readOrDie(path), False)
 	(checked, entry)
 }
 
 -- `checkProgram`, for an entry whose text is `source`, and every module of
 -- the program, a component at a time.
-fun checkSource(source : Source) -> (Checked, Modules.Module, Vec (Vec Modules.Module)) {
+fun checkSource(source : Source, documenting : Bool) -> (
+	Checked,
+	Modules.Module,
+	Vec (Vec Modules.Module),
+) {
 	Solved.resetDictNames()
-	let (groups, entry, binders) = loadSource(source)
+	let (groups, entry, binders) = loadSource(source, documenting)
 	Diag.stopOnErrors()
 	let checked = Checked {
 		decls = Decls.newDeclTable()
@@ -3544,7 +3546,9 @@ fun visibleConstructors(m : Modules.Module) -> Set.Set String {
 	out
 }
 
--- `main`, if the entry module defines one, is `fun() -> Unit`.
+-- `main`, if the entry module defines one, is declared with `fun` and is
+-- `fun() -> Unit`. The program calls only a `main` declared with `fun`, so
+-- one bound with `let` would be skipped without a word.
 --
 -- Checked on the scheme once inference is done, so a `main` that generalized is
 -- refused with the type it was given. Without this a `main` returning a value

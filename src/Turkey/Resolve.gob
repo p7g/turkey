@@ -111,19 +111,19 @@ type R = R {
 	var typeVars : Map String Span
 	-- Where each qualifier the module's imports introduce is written, as
 	-- `qualifierSites` finds them. Empty unless `defs` is recording.
-	var qualifierSites : Map String Span
+	var qualifierSites : Map String (Vec (String, Span))
+	-- Where each name the module's import lists bring under another name,
+	-- `x as y`, writes that name, by the name. Empty unless `defs` is
+	-- recording.
+	var renames : Map String Span
 }
 
 --- `operators` is the table `operators` makes, and `binders` the one `declare`
 --- filled.
-fun program(
-	scope : Scope,
-	p : Program,
-	operators : Map String (Group, String),
-	binders : Binders.Table,
-) -> Unit {
+fun program(m : Module, operators : Map String (Group, String), binders : Binders.Table) -> Unit {
+	let p = m.program
 	let r = R {
-		scope          = scope
+		scope          = m.scope
 		locals         = Vec.new(4)
 		operators      = operators
 		binders        = binders
@@ -133,8 +133,12 @@ fun program(
 		names          = p.names
 		typeVars       = Map.new()
 		qualifierSites = Map.new()
+		renames        = Map.new()
 	}
-	if r.defs.recording { r.qualifierSites = qualifierSites(p) }
+	if r.defs.recording {
+		r.qualifierSites = qualifierSites(m)
+		r.renames = renameSites(p)
+	}
 	-- Each top-level declaration is a unit of diagnostics (`Diag.beginUnit`):
 	-- one undeclared operator in a chain is reported once, not again as a
 	-- precedence error against the placeholder group it was given.
@@ -602,7 +606,7 @@ fun pattern(r : R, p : Pat) -> Unit = match p.kind {
 		noteNode(r, p.id, name, ToConstructor(target), target)
 		p.kind = PRecord(target, fields, rest)
 		for (label, sub) in fields {
-			noteLabel(r, sub.id, label, target, punned(r, sub.id, sub.span))
+			if r.defs.recording { noteLabel(r, sub.id, label, target, punned(r, sub.id, sub.span)) }
 			pattern(r, sub)
 		}
 	}
@@ -722,7 +726,7 @@ fun expr(r : R, e : Expr) -> Unit = match e.kind {
 		noteName(r, e.span, name, ToConstructor(target), target)
 		e.kind = ERecord(target, fields)
 		for (label, value) in fields {
-			let pun = punned(r, value.id, value.span)
+			let pun = r.defs.recording && punned(r, value.id, value.span)
 			let before = len(r.defs.uses)
 			noteLabel(r, value.id, label, target, pun)
 			expr(r, value)
@@ -1256,6 +1260,11 @@ fun noteName(r : R, outer : Span, written : String, target : Target, internal : 
 -- `internal`. A qualified name is two uses: its qualifier means the module it
 -- reads, and its last component the declaration.
 fun noteWritten(r : R, where : Span, written : String, target : Target, internal : String) -> Unit {
+	-- A name an import brings under another name means where the import
+	-- writes that name, unless the module declares the name itself.
+	if let Some(at) = Map.get(r.renames, written) {
+		if shortName(internal) != written { return note(r, where, written, ToSpan(at)) }
+	}
 	let Some((qualifier, means)) = qualifierOf(r, written, internal) else {
 		return note(r, where, written, target)
 	}
@@ -1277,15 +1286,12 @@ fun qualifierOf(r : R, written : String, internal : String) -> Option (String, T
 	while let Some((before, _)) = String.rsplitOnce(prefix, ".") {
 		prefix = before
 		if let Some(modules) = Map.get(r.scope.qualifiers, prefix) {
-			if let Some(at) = Map.get(r.qualifierSites, prefix) {
-				return Some((prefix, ToSpan(at)))
-			}
 			if len(modules) == 0 { return None }
-			let owner = Prelude.moduleOf(internal)
-			for m in modules {
-				if Some(m.name) == owner { return Some((prefix, fileOf(m))) }
+			let m = readThrough(modules, shortName(written), internal)
+			for (name, at) in Map.getOr(r.qualifierSites, prefix, []) {
+				if name == m.name || name == "" { return Some((prefix, ToSpan(at))) }
 			}
-			return Some((prefix, fileOf(modules[0])))
+			return Some((prefix, fileOf(m)))
 		}
 	}
 	None
@@ -1294,18 +1300,77 @@ fun qualifierOf(r : R, written : String, internal : String) -> Option (String, T
 -- What a module name means: the start of the module's file.
 fun fileOf(m : Module) -> Target = ToSpan(Source.span(m.file, 1, 1))
 
--- Where each qualifier the import lines of `p` introduce is written: an
--- import's alias, or its module name when it has none, and each `module Q`
--- its list names.
-fun qualifierSites(p : Program) -> Map String Span {
+-- Returns the module of `modules`, all under one qualifier, that a name
+-- written under it with the last component `short` is read through, meaning
+-- `internal`: one that exports `internal` as `short`, or else the one that
+-- declares it, or else the first.
+fun readThrough(modules : Vec Module, short : String, internal : String) -> Module {
+	for m in modules {
+		for space in Modules.spaces(m.exports) {
+			if Map.get(space, short) == Some(internal) { return m }
+		}
+	}
+	let owner = Prelude.moduleOf(internal)
+	for m in modules {
+		if Some(m.name) == owner { return m }
+	}
+	modules[0]
+}
+
+-- The last component of `name`, a dotted name or an internal one.
+fun shortName(name : String) -> String {
+	let bare = match String.splitOnce(name, Prelude.sep) {
+		Some((_, after)) -> after
+		None             -> name
+	}
+	match String.rsplitOnce(bare, ".") {
+		Some((_, last)) -> last
+		None            -> bare
+	}
+}
+
+-- Where each qualifier that `m`'s import lines declare is written, with the
+-- name of the module it reads there: an import's alias, and each new name
+-- `module Q as R` gives a qualifier, which reads whatever `Q` does and is
+-- paired with no module name. Two imports may share an alias, so a qualifier
+-- may have several sites. A qualifier that is an import's own module name
+-- declares nothing, and means the module's file.
+fun qualifierSites(m : Module) -> Map String (Vec (String, Span)) {
 	let out = Map.new()
-	for imp in p.imports {
-		match (imp.alias, imp.aliasSpan) {
-			(Some(alias), Some(at)) -> Map.put(out, alias, at)
-			_                       -> Map.put(out, imp.name, imp.nameSpan)
+	let add = fun(qualifier, site) = match Map.get(out, qualifier) {
+		Some(sites) -> Vec.push(sites, site)
+		None        -> Map.put(out, qualifier, [site])
+	}
+	for imp in m.program.imports {
+		if let (Some(alias), Some(at)) = (imp.alias, imp.aliasSpan) {
+			add(alias, (Map.getOr(m.imported, imp.name, imp.name), at))
 		}
 		for entry in Option.unwrapOr(imp.items, []) {
-			if entry.item.qualifier { Map.put(out, entry.item.name, entry.item.nameSpan) }
+			if let (True, Some(to), Some(at)) = (
+				entry.item.qualifier,
+				entry.rename,
+				entry.renameSpan,
+			) {
+				if to != "_" { add(to, ("", at)) }
+			}
+		}
+	}
+	out
+}
+
+-- Where each name that `p`'s import lists bring under another name, `x as
+-- y`, writes the new name, by the new name.
+fun renameSites(p : Program) -> Map String Span {
+	let out = Map.new()
+	for imp in p.imports {
+		for entry in Option.unwrapOr(imp.items, []) {
+			if let (False, Some(to), Some(at)) = (
+				entry.item.qualifier,
+				entry.rename,
+				entry.renameSpan,
+			) {
+				if to != "_" { Map.put(out, to, at) }
+			}
 		}
 	}
 	out
@@ -1451,8 +1516,9 @@ fun declarationOf(binders : Binders.Table, target : Target) -> Option Span {
 
 -- Adds to `out` what the names in `m`'s import lines and export list mean.
 -- An import line's module name and alias mean the module's file, and its
--- list's names their declarations. The export list's names are read in `m`'s
--- own scope, where a qualifier means the import line that introduces it.
+-- list's names their declarations; a new name, `x as y`, is a declaration and
+-- no use. The export list's names are read in `m`'s own scope, where a
+-- qualifier means each alias that declares it, or else the module's file.
 fun moduleLines(
 	binders : Binders.Table,
 	m : Module,
@@ -1470,29 +1536,31 @@ fun moduleLines(
 		}
 	}
 	if let Some(e) = m.program.exportDecl {
-		let sites = qualifierSites(m.program)
+		let sites = qualifierSites(m)
 		for item in e.items { listItem(binders, item, m.scope, sites, out) }
 	}
 }
 
 -- Adds to `out` what the names of one import or export list item mean, read
 -- in `scope`: the imported module's exports, or the exporting module's own
--- scope. `sites` is where the scope's qualifiers are written, if anywhere.
+-- scope. `sites` is where the scope's qualifiers are declared, as
+-- `qualifierSites` finds them.
 fun listItem(
 	binders : Binders.Table,
 	item : ExportItem,
 	scope : Scope,
-	sites : Map String Span,
+	sites : Map String (Vec (String, Span)),
 	out : Vec Definition,
 ) -> Unit {
 	if item.qualifier {
 		let modules = Map.getOr(scope.qualifiers, item.name, [])
 		if len(modules) == 0 { return }
-		let means = match Map.get(sites, item.name) {
-			Some(at) -> at
-			None     -> Source.span(modules[0].file, 1, 1)
+		-- A qualifier two imports share is exported once, and means both.
+		let declared = Map.getOr(sites, item.name, [])
+		for (_, at) in declared { found(out, item.nameSpan, item.name, at) }
+		if len(declared) == 0 {
+			found(out, item.nameSpan, item.name, Source.span(modules[0].file, 1, 1))
 		}
-		found(out, item.nameSpan, item.name, means)
 		for entry in Option.unwrapOr(item.list, []) {
 			listItem(binders, entry.item, modules[0].exports, Map.new(), out)
 		}

@@ -34,6 +34,7 @@ export (
 	keepRewrites,
 	failWith,
 	exit,
+	withSession,
 )
 
 --- A diagnostic is a value.
@@ -45,11 +46,16 @@ export (
 --- older way, and stays for the sites that cannot carry on: it prints what has
 --- been reported, renders its own diagnostic and exits.
 ---
+--- What a compile has reported, and how it prints and ends, belongs to the
+--- compile rather than the process: every function here that reads or changes
+--- it must run inside `withSession`, and one that runs outside it panics.
+---
 --- Two renderings, and every diagnostic uses the one the driver chose. The text
 --- one is `file:line:col: stage: message`, with a line of the same shape for
 --- each note; the JSON one is an object to a line (`shown`).
 
 import System.Env as Env
+import ScopedValue (ScopedValue)
 import System.File as File
 import System.IO as IO
 import JSON (JSON(..))
@@ -177,16 +183,14 @@ fun placeText(where : Option Span, filename : String) -> String = match where {
 	None    -> filename
 }
 
--- Whether `shown` writes JSON rather than text.
-var json = False
-
---- Makes `shown`, and so every diagnostic printed from now on, JSON.
+--- Makes `shown`, and so every diagnostic printed from now on in this
+--- session, JSON.
 fun writeJSON() -> Unit {
-	json = True
+	current().json = True
 }
 
---- Returns whether `writeJSON` has been called.
-fun writingJSON() -> Bool = json
+--- Returns whether `writeJSON` has been called in this session.
+fun writingJSON() -> Bool = current().json
 
 --- Returns `d` as the driver prints it, ending in a newline: `render`'s text,
 --- or after `writeJSON`, one line holding one JSON object:
@@ -201,7 +205,7 @@ fun writingJSON() -> Bool = json
 --- or note with no span has `filename` as its file and `null` for each
 --- position.
 fun shown(d : Diag, filename : String) -> String {
-	if !json { return render(d, filename) + "\n" }
+	if !current().json { return render(d, filename) + "\n" }
 	let severity = match d.severity {
 		Error   -> "error"
 		Warning -> "warning"
@@ -247,82 +251,123 @@ fun place(where : Option Span, filename : String) -> Vec (String, JSON) = match 
 	]
 }
 
--- The file the driver was asked to compile, for a diagnostic that has no span
--- and whose raiser did not know the file either -- an import cycle, a missing
--- module. Such a diagnostic is rendered where it is raised, so without this it
--- would print `: type error: ...` with nothing before the colon.
-var entryFile = ""
-
-fun compiling(path : String) -> Unit {
-	entryFile = path
+-- -- the session ---------------------------------------------------------------------
+--
+-- One per compile, bound by `withSession`. The collector collects only while
+-- the front end runs, and the front end runs on one thread. The driver calls
+-- `stopCollecting` once the program is checked: the stages after it run on
+-- workers, and a site they share with the front end that reports an error
+-- then ends the compile, as `fail` does, instead of leaving it in a collector
+-- nothing would print. So no two threads write the record at once.
+type Session = Session {
+	-- The file the driver was asked to compile, for a diagnostic that has no
+	-- span and whose raiser did not know the file either -- an import cycle,
+	-- a missing module. Such a diagnostic is rendered where it is raised, so
+	-- without this it would print `: type error: ...` with nothing before the
+	-- colon.
+	var entryFile : String
+	-- Whether `shown` writes JSON rather than text.
+	var json : Bool
+	-- What has been reported and not yet printed, in the order it was
+	-- reported.
+	collected : Vec Diag
+	-- Whether an error has been reported, and how many have been kept.
+	var errorSeen  : Bool
+	var errorsKept : Int
+	-- Whether `report` collects, or ends the compile on an error.
+	var collecting : Bool
+	-- How many muted stretches are open (`beginMuted`).
+	var muted : Int
+	-- The errors `report` holds back instead of recording, while `beginHeld`
+	-- is in force, for a caller to report later or not at all.
+	var held : Option (Vec Diag)
+	-- How deep the current unit is, and whether it has reported an error.
+	-- Only the outermost unit counts.
+	var unitDepth  : Int
+	var unitFailed : Bool
+	-- Files the compile is part way through writing, removed by `exit` so
+	-- that a refused or failed build leaves none of them behind. A panic or a
+	-- signal does not go through `exit`, and leaves them.
+	var leftovers : Vec String
+	-- Files the compile has rewritten in place, each with the text it held
+	-- before, which `exit` writes back, and what `exit` prints when it does.
+	rewrites        : Vec (String, String)
+	var rewriteNote : String
+	-- The status `fail` exits with, and what it writes before what it
+	-- reports.
+	var failStatus : Int
+	var failNote   : String
 }
 
--- -- the collector --------------------------------------------------------------------
---
--- One for the process, as `entryFile` is. That is safe because it collects
--- only while the front end runs, and the front end runs on one thread. The
--- driver calls `stopCollecting` once the program is checked: the stages after
--- it run on workers, and a site they share with the front end that reports an
--- error then ends the compile, as `fail` does, instead of leaving it in a
--- collector nothing would print.
+let sessions : ScopedValue Session = ScopedValue.new()
 
--- What has been reported and not yet printed, in the order it was reported.
-var collected : Vec Diag = []
+--- Returns `f()`, run as one compile: with nothing reported, diagnostics
+--- written as text, and `fail` exiting with status 1, whatever an enclosing
+--- or an earlier session did. Tasks started inside `f` share its session.
+fun withSession(f : fun() -> a) -> a {
+	let fresh = Session {
+		entryFile   = ""
+		json        = False
+		collected   = []
+		errorSeen   = False
+		errorsKept  = 0
+		collecting  = True
+		muted       = 0
+		held        = None
+		unitDepth   = 0
+		unitFailed  = False
+		leftovers   = []
+		rewrites    = []
+		rewriteNote = ""
+		failStatus  = 1
+		failNote    = ""
+	}
+	ScopedValue.with(sessions, fresh, f)
+}
 
--- Whether an error has been reported, and how many have been kept.
-var errorSeen = False
-var errorsKept = 0
+-- The running compile's session. A function that reads it more than once
+-- takes it once into a local, since `ScopedValue.get` walks the bindings
+-- each time.
+fun current() -> Session = match ScopedValue.get(sessions) {
+	Some(session) -> session
+	-- A diagnostic reported outside every compile has nowhere to go, and
+	-- dropping it would hide a driver that forgot `withSession`.
+	None -> error("internal error: Turkey.Diag used outside 'withSession'")
+}
 
--- Whether `report` collects, or ends the compile on an error.
-var collecting = True
-
--- How many muted stretches are open (`beginMuted`).
-var muted = 0
-
--- The errors `report` holds back instead of recording, while `beginHeld` is
--- in force, for a caller to report later or not at all.
-var held : Option (Vec Diag) = None
-
--- How deep the current unit is, and whether it has reported an error. Only the
--- outermost unit counts.
-var unitDepth = 0
-var unitFailed = False
-
--- Files a compile is part way through writing, removed by `exit` so that a
--- refused or failed build leaves none of them behind. A panic or a signal
--- does not go through `exit`, and leaves them.
-var leftovers : Vec String = []
+--- Makes `path` the file a diagnostic with no span and no file of its own is
+--- rendered against.
+fun compiling(path : String) -> Unit {
+	current().entryFile = path
+}
 
 --- Removes the file at `path` when the compile exits through `exit` (which
 --- `fail` and `stopOnErrors` call), unless `keepOnExit(path)` comes first. A
 --- panic or a signal leaves it.
-fun removeOnExit(path : String) -> Unit = Vec.push(leftovers, path)
+fun removeOnExit(path : String) -> Unit = Vec.push(current().leftovers, path)
 
 --- Undoes `removeOnExit(path)`.
 fun keepOnExit(path : String) -> Unit {
-	leftovers = Vec.filter(leftovers, fun(p) = p != path)
+	let session = current()
+	session.leftovers = Vec.filter(session.leftovers, fun(p) = p != path)
 }
-
--- Files a compile has rewritten in place, each with the text it held before,
--- which `exit` writes back, and what `exit` prints when it does.
-var rewrites : Vec (String, String) = []
-var rewriteNote = ""
 
 --- Writes `before` back to the file at `path` when the compile exits through
 --- `exit`, unless `keepRewrites` comes first. `exit` prints the last
 --- `restoreNote` first. A panic or a signal leaves the file as it is.
-fun restoreOnExit(path : String, before : String) -> Unit = Vec.push(rewrites, (path, before))
+fun restoreOnExit(path : String, before : String) -> Unit =
+	Vec.push(current().rewrites, (path, before))
 
 --- Makes `note` what `exit` prints to stderr before it writes back what
 --- `restoreOnExit` named. A file it cannot write back it names after the
 --- note.
 fun restoreNote(note : String) -> Unit {
-	rewriteNote = note
+	current().rewriteNote = note
 }
 
 --- Undoes every `restoreOnExit` so far.
 fun keepRewrites() -> Unit {
-	Vec.clear(rewrites)
+	Vec.clear(current().rewrites)
 }
 
 --- Removes what `removeOnExit` named, writes back what `restoreOnExit` named,
@@ -330,15 +375,16 @@ fun keepRewrites() -> Unit {
 --- written back to is left alone, and `exit` prints the note only when some
 --- file needs the write-back.
 fun exit(status : Int) -> a {
-	for path in leftovers { let _ = File.removeFile(path) }
+	let session = current()
+	for path in session.leftovers { let _ = File.removeFile(path) }
 	-- A file whose open failed was never truncated, so it is as it was, and a
 	-- write-back would only report the same failure a second time.
-	let changed = Vec.filter(rewrites, fun((path, before)) = match File.readText(path) {
+	let changed = Vec.filter(session.rewrites, fun((path, before)) = match File.readText(path) {
 		Right(now) -> now != before
 		Left(_)    -> True
 	})
 	if len(changed) > 0 {
-		let _ = IO.writeText(IO.stderr(), rewriteNote + "\n")
+		let _ = IO.writeText(IO.stderr(), session.rewriteNote + "\n")
 		for (path, before) in changed {
 			if let Left(e) = File.writeText(path, before) {
 				let _ = IO.writeText(
@@ -358,32 +404,35 @@ fun exit(status : Int) -> a {
 --- dropped: the unit is abandoned in all but name, and what it reports after
 --- its first error is most often that error seen again from another use.
 fun report(d : Diag) -> Unit {
-	if muted > 0 { return }
-	if let Some(errors) = held {
+	let session = current()
+	if session.muted > 0 { return }
+	if let Some(errors) = session.held {
 		if let Error = d.severity { Vec.push(errors, d) }
 		return
 	}
 	if let Error = d.severity {
-		if !collecting { fail(d, "") }
-		if unitFailed { return }
-		if unitDepth > 0 { unitFailed = True }
-		errorSeen = True
-		errorsKept = errorsKept + 1
+		if !session.collecting { fail(d, "") }
+		if session.unitFailed { return }
+		if session.unitDepth > 0 { session.unitFailed = True }
+		session.errorSeen = True
+		session.errorsKept = session.errorsKept + 1
 	}
-	Vec.push(collected, d)
+	Vec.push(session.collected, d)
 }
 
 --- Starts a unit: the stretch of work whose errors after the first are dropped.
 fun beginUnit() -> Unit {
-	if unitDepth == 0 { unitFailed = False }
-	unitDepth = unitDepth + 1
+	let session = current()
+	if session.unitDepth == 0 { session.unitFailed = False }
+	session.unitDepth = session.unitDepth + 1
 }
 
 --- Ends the unit `beginUnit` started, and returns whether it reported an error.
 fun endUnit() -> Bool {
-	unitDepth = unitDepth - 1
-	let failed = unitFailed
-	if unitDepth == 0 { unitFailed = False }
+	let session = current()
+	session.unitDepth = session.unitDepth - 1
+	let failed = session.unitFailed
+	if session.unitDepth == 0 { session.unitFailed = False }
 	failed
 }
 
@@ -391,63 +440,67 @@ fun endUnit() -> Bool {
 --- `endMuted`: code that can never run, or a solve whose outcome its caller
 --- reports in its own words. Stretches nest.
 fun beginMuted() -> Unit {
-	muted = muted + 1
+	let session = current()
+	session.muted = session.muted + 1
 }
 
 --- Ends the stretch `beginMuted` started.
 fun endMuted() -> Unit {
-	muted = muted - 1
+	let session = current()
+	session.muted = session.muted - 1
 }
 
 --- Starts a stretch whose errors are held back rather than reported, until
 --- the matching `endHeld`, and whose warnings are dropped. Stretches do not
 --- nest.
 fun beginHeld() -> Unit {
-	held = Some([])
+	current().held = Some([])
 }
 
 --- Ends the stretch `beginHeld` started, and returns the errors it held back.
 fun endHeld() -> Vec Diag {
-	let out = match held {
+	let session = current()
+	let out = match session.held {
 		Some(errors) -> errors
 		None         -> []
 	}
-	held = None
+	session.held = None
 	out
 }
 
 --- Returns whether an error has been reported.
-fun hasErrors() -> Bool = errorSeen
+fun hasErrors() -> Bool = current().errorSeen
 
 --- Returns how many errors `report` has kept.
-fun errorCount() -> Int = errorsKept
+fun errorCount() -> Int = current().errorsKept
 
 --- Makes `report` end the compile on an error from now on, as `fail` does.
 fun stopCollecting() -> Unit {
-	collecting = False
+	current().collecting = False
 }
 
 --- Makes `report` collect again, as it does before `stopCollecting`: for a
---- driver that checks a program more than once in one process.
+--- driver that checks a program more than once in one session.
 fun resumeCollecting() -> Unit {
-	collecting = True
+	current().collecting = True
 }
 
 --- Prints what has been reported, in source order, to stderr. Exits with status
 --- 1 if any of it was an error, and returns otherwise.
 fun stopOnErrors() -> Unit {
 	printCollected()
-	if errorSeen { exit(1) }
+	if current().errorSeen { exit(1) }
 }
 
 fun printCollected() -> Unit {
+	let session = current()
 	-- Sorted by place, and stably, so two reports at one place keep their order.
-	let ordered = Vec.sortByKey(collected, fun(d) = match d.span {
+	let ordered = Vec.sortByKey(session.collected, fun(d) = match d.span {
 		Some(s) -> (s.file, (s.line, s.col))
 		None    -> ("", (0, 0))
 	})
-	for d in ordered { let _ = IO.writeText(IO.stderr(), shown(d, entryFile)) }
-	Vec.clear(collected)
+	for d in ordered { let _ = IO.writeText(IO.stderr(), shown(d, session.entryFile)) }
+	Vec.clear(session.collected)
 }
 
 --- Prints what has been reported, then `d`, and exits.
@@ -460,28 +513,30 @@ fun printCollected() -> Unit {
 ---
 --- Diverges, so it may be used where a value is expected.
 fun fail(d : Diag, filename : String) -> a {
+	let session = current()
 	printCollected()
-	let cascade = unitFailed || (errorSeen && d.stage == "internal error")
-	if failNote != "" { let _ = IO.writeText(IO.stderr(), failNote) }
+	let cascade = session.unitFailed || (session.errorSeen && d.stage == "internal error")
+	if session.failNote != "" { let _ = IO.writeText(IO.stderr(), session.failNote) }
 	if !cascade {
-		let name = if filename == "" || filename == generated().file { entryFile } else { filename }
+		let name = if filename == "" || filename == generated().file {
+			session.entryFile
+		} else {
+			filename
+		}
 		let _ = IO.writeText(IO.stderr(), shown(d, name))
 	}
-	exit(failStatus)
+	exit(session.failStatus)
 }
 
--- The status `fail` exits with, and what it writes before what it reports.
-var failStatus = 1
-var failNote = ""
-
---- Makes `fail` exit with `status` from now on, after writing `note` to
+--- Makes `fail` exit with `status` from now on in this session, after writing `note` to
 --- standard error before what it reports, until another call says otherwise.
 --- Returns the status and the note it replaces, for the caller to put back.
 --- The status starts as 1 and the note as empty.
 fun failWith(status : Int, note : String) -> (Int, String) {
-	let replaced = (failStatus, failNote)
-	failStatus = status
-	failNote = note
+	let session = current()
+	let replaced = (session.failStatus, session.failNote)
+	session.failStatus = status
+	session.failNote = note
 	replaced
 }
 

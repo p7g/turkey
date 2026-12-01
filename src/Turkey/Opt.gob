@@ -117,6 +117,7 @@ import Turkey.Types as Ty
 import Turkey.Types (VarCell(..), ConCell(..), TBottom, TCon, TApp, TFam, TFun, TTuple)
 import System.IO as IO
 import System.Parallel as Parallel
+import System.Sync as Sync
 import Time.Duration (Duration)
 import Time.Duration as Duration
 import Time.Stopwatch as Stopwatch
@@ -2453,7 +2454,7 @@ fun applyNames[
 	-- debugger shows the callee's variables, though its value is the
 	-- caller's: so its binding's span is the argument's, at the call's site.
 	let site = match how {
-		Inlined(callee, Some(call)) -> Some(newSite(fun() = mint(r), callee, call))
+		Inlined(callee, Some(call)) -> Some(newSite(callee, call))
 		_                           -> None
 	}
 	let bindingSpan = fun(span : Option Span) -> Option Span = match site {
@@ -2726,14 +2727,16 @@ let noScrutinees : Map Int Core = Map.new()
 -- The `sites` of a copier with no `rebase`, which never writes it.
 let noSites : Map Int InlineSite = Map.new()
 
+-- How many inline sites `newSite` has made, in every run of the optimizer.
+-- Atomic because components are reduced on several workers, and a body
+-- reduced on one worker, or in the other run, can be copied on another, so
+-- one copy can meet sites made anywhere. The ids vary with the schedule, and
+-- no output shows them: they are only ever compared with each other.
+let sitesMade = Sync.atomicInt(0)
+
 -- Returns a site of its own for the call of `callee` at `call`.
---
--- Number it with a binder id from `mint`, not a counter of its own: the
--- optimizer reduces components on several workers, and a body reduced on one
--- worker, or in the other run, can be copied by another, so the copy meets
--- sites made anywhere. Binder ids are already unique across all of them.
-fun newSite(mint : fun() -> Int, callee : String, call : Span) -> InlineSite =
-	InlineSite { callee = callee, call = call, id = mint() }
+fun newSite(callee : String, call : Span) -> InlineSite =
+	InlineSite { callee = callee, call = call, id = Sync.addAndGet(sitesMade, 1) }
 
 -- Returns `body` with each variable `subst` maps replaced by a copy of its own
 -- of the term it maps to, and each binder renamed as `renamed` says. When
@@ -2926,7 +2929,7 @@ fun rootedSite(c : Copier, inner : InlineSite, site : InlineSite) -> InlineSite 
 	match Map.get(c.sites, inner.id) {
 		Some(made) -> made
 		None -> {
-			let made = newSite(c.mint, inner.callee, atRoot(c, inner.call, site))
+			let made = newSite(inner.callee, atRoot(c, inner.call, site))
 			Map.put(c.sites, inner.id, made)
 			made
 		}

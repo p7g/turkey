@@ -1,0 +1,514 @@
+export (JSON(..), ParseError(..), parse, object, get, pretty, compact, quote, maxDepth)
+
+--- JSON as RFC 8259 defines it: a value type, a strict parser, and two
+--- writers.
+---
+---     match JSON.parse("{\"id\": 1, \"tags\": [\"a\", \"b\"]}") {
+---         Right(j) -> print(JSON.get(j, "id"))
+---         Left(e) -> print(e)
+---     }
+---
+--- **Numbers.** A number written without a fraction or an exponent that fits
+--- in `Int` is a `JInt`. Every other number is a `JFloat`, the nearest
+--- `Float` to it, so an integer too large for `Int` keeps its magnitude and
+--- loses precision past 2^53. A number too large for `Float` is refused.
+---
+--- **Objects are maps.** A `JObject` holds a `Map` from keys to values, which
+--- iterates in the order its keys were first put, so `parse` keeps the order
+--- members are written in and the writers write them in that order. When a
+--- key is written twice, the last value wins and the key keeps the position
+--- of its first appearance: `{"a": 1, "b": 2, "a": 3}` reads as
+--- `{"a": 3, "b": 2}`.
+---
+--- **Strings are Unicode scalar values.** A `\u` escape of a surrogate pair is
+--- the one code point the pair encodes. A surrogate escape that is not half of
+--- a pair has no `String` value, and reads as U+FFFD, the replacement
+--- character. It is one UTF-16 unit, as the surrogate was, so UTF-16 offsets
+--- into the text stay where they were.
+
+import Turkey.String (String(..), bytesOf)
+import Turkey.Array as Storage
+
+--- A JSON value. An object's members are written in the map's order, the
+--- order their keys were first put. Two values are equal when they are the
+--- same kind with equal contents; two objects are equal when they hold the
+--- same keys with equal values, in any order. A `JFloat` compares as a
+--- `Float` does, so `JFloat(1.0)` is not `JInt(1)`.
+type JSON : Eq
+	= JNull
+	| JBool(Bool)
+	| JInt(Int)
+	| JFloat(Float)
+	| JString(String)
+	| JArray(Vec JSON)
+	| JObject(Map String JSON)
+
+--- Shows a value as `compact` writes it, and so panics on a `JFloat` that is
+--- NaN or infinite.
+instance Show JSON {
+	fun show(j) {
+		let out = String.builder()
+		compact(j, out)
+		String.build(out)
+	}
+}
+
+--- Why text is not JSON: where `parse` stopped, and what it expected there.
+--- `offset` counts bytes from 0; `line` and `column` count from 1, and
+--- `column` counts code points. Only a line feed ends a line: after CRLF the
+--- column counts from the byte after the LF, and a lone CR ends none.
+type ParseError = ParseError { offset : Int, line : Int, column : Int, expected : String }
+
+--- Shows the line, the column, and what was expected there.
+instance Show ParseError {
+	fun show(e) =
+		"line "
+			+ Int.toString(e.line)
+			+ ", column "
+			+ Int.toString(e.column)
+			+ ": expected "
+			+ e.expected
+}
+
+--- Gives `show` as the message.
+instance Error ParseError { fun message(e) = show(e) }
+
+--- The most arrays and objects `parse` accepts nested inside one another.
+--- One more is a `ParseError`, not a stack overflow.
+let maxDepth = 512
+
+-- -- parsing ----------------------------------------------------------------
+
+type Parser = Parser { text : String, bytes : Prim.Array Byte, var at : Int, var depth : Int }
+
+--- Returns the one JSON value `text` holds, with whitespace around it
+--- allowed. Accepts RFC 8259's grammar and nothing more: no comments, no
+--- trailing commas, no single quotes, and nothing after the value. Of what
+--- the grammar allows, refuses two things: arrays and objects nested more
+--- than `maxDepth` deep, and a number too large for a finite `Float`. A
+--- number too small for a nonzero `Float` reads as zero.
+fun parse(text : String) -> Either ParseError JSON {
+	let p = Parser { text = text, bytes = bytesOf(text), at = 0, depth = 0 }
+	skipSpace(p)
+	let value = parseValue(p)?
+	skipSpace(p)
+	if p.at < len(p.bytes) { return Left(failure(p, "end of input")) }
+	Right(value)
+}
+
+-- The byte at the cursor, or -1 at the end of the text.
+fun peek(p : Parser) -> Int = if p.at < len(p.bytes) { Byte.toInt(p.bytes[p.at]) } else { -1 }
+
+fun advance(p : Parser) -> Unit { p.at = p.at + 1 }
+
+fun skipSpace(p : Parser) -> Unit {
+	while isSpace(peek(p)) { advance(p) }
+}
+
+fun isSpace(b : Int) -> Bool = match b {
+	0x20 | 0x09 | 0x0A | 0x0D -> True
+	_                         -> False
+}
+
+fun isDigit(b : Int) -> Bool = b >= 0x30 && b <= 0x39
+
+fun failure(p : Parser, expected : String) -> ParseError = failureAt(p, p.at, expected)
+
+fun failureAt(p : Parser, offset : Int, expected : String) -> ParseError {
+	var line = 1
+	var lineStart = 0
+	for var i = 0; i < offset; i = i + 1 {
+		if Byte.toInt(p.bytes[i]) == 0x0A {
+			line = line + 1
+			lineStart = i + 1
+		}
+	}
+	-- Count the bytes that start a code point, which is every byte but a
+	-- UTF-8 continuation byte.
+	var column = 1
+	for var i = lineStart; i < offset; i = i + 1 {
+		if Byte.toInt(p.bytes[i]) & 0xC0 != 0x80 { column = column + 1 }
+	}
+	ParseError { offset = offset, line = line, column = column, expected = expected }
+}
+
+-- Parses the value at the cursor, which is not whitespace.
+fun parseValue(p : Parser) -> Either ParseError JSON = match peek(p) {
+	0x7B -> parseObject(p)
+	0x5B -> parseArray(p)
+	0x22 -> Either.map(parseString(p), JString)
+	0x74 -> parseWord(p, "true", JBool(True))
+	0x66 -> parseWord(p, "false", JBool(False))
+	0x6E -> parseWord(p, "null", JNull)
+	b    -> if b == 0x2D || isDigit(b) { parseNumber(p) } else { Left(failure(p, "a value")) }
+}
+
+fun parseWord(p : Parser, word : String, value : JSON) -> Either ParseError JSON {
+	let expected = bytesOf(word)
+	for var i = 0; i < len(expected); i = i + 1 {
+		if peek(p) != Byte.toInt(expected[i]) { return Left(failure(p, "'" + word + "'")) }
+		advance(p)
+	}
+	Right(value)
+}
+
+-- Enters one more array or object, refusing to go past `maxDepth`.
+fun enter(p : Parser) -> Either ParseError Unit {
+	if p.depth == maxDepth {
+		return Left(failure(p, "at most " + Int.toString(maxDepth) + " levels of nesting"))
+	}
+	p.depth = p.depth + 1
+	advance(p)
+	Right(())
+}
+
+fun parseArray(p : Parser) -> Either ParseError JSON {
+	enter(p)?
+	let elements : Vec JSON = []
+	skipSpace(p)
+	if peek(p) == 0x5D {
+		advance(p)
+		p.depth = p.depth - 1
+		return Right(JArray(elements))
+	}
+	loop {
+		skipSpace(p)
+		Vec.push(elements, parseValue(p)?)
+		skipSpace(p)
+		match peek(p) {
+			0x2C -> advance(p)
+			0x5D -> {
+				advance(p)
+				p.depth = p.depth - 1
+				return Right(JArray(elements))
+			}
+			_ -> return Left(failure(p, "',' or ']'"))
+		}
+	}
+}
+
+fun parseObject(p : Parser) -> Either ParseError JSON {
+	enter(p)?
+	let members : Map String JSON = Map.new()
+	skipSpace(p)
+	if peek(p) == 0x7D {
+		advance(p)
+		p.depth = p.depth - 1
+		return Right(JObject(members))
+	}
+	loop {
+		skipSpace(p)
+		if peek(p) != 0x22 { return Left(failure(p, "a string key")) }
+		let key = parseString(p)?
+		skipSpace(p)
+		if peek(p) != 0x3A { return Left(failure(p, "':'")) }
+		advance(p)
+		skipSpace(p)
+		-- A key read before keeps its position and takes the new value.
+		Map.put(members, key, parseValue(p)?)
+		skipSpace(p)
+		match peek(p) {
+			0x2C -> advance(p)
+			0x7D -> {
+				advance(p)
+				p.depth = p.depth - 1
+				return Right(JObject(members))
+			}
+			_ -> return Left(failure(p, "',' or '}'"))
+		}
+	}
+}
+
+-- Parses the string literal whose opening quote is at the cursor.
+fun parseString(p : Parser) -> Either ParseError String {
+	advance(p)
+	let out = String.builder()
+	-- Copy each run of bytes that needs no decoding as one slice. A run starts
+	-- after a quote or an escape and ends before one, all of them ASCII, so
+	-- both ends are code point boundaries.
+	var run = p.at
+	loop {
+		let b = peek(p)
+		if b == -1 { return Left(failure(p, "'\"' to end the string")) }
+		if b == 0x22 || b == 0x5C {
+			String.push(out, sliceBytes(p, run, p.at))
+			advance(p)
+			if b == 0x22 { return Right(String.build(out)) }
+			parseEscape(p, out)?
+			run = p.at
+		} else if b < 0x20 {
+			return Left(failure(p, "an escape in place of a control character"))
+		} else {
+			advance(p)
+		}
+	}
+}
+
+fun sliceBytes(p : Parser, start : Int, stop : Int) -> String {
+	let out = Storage.uninitialized(stop - start)
+	Storage.move(out, 0, p.bytes, start, stop - start)
+	String(out)
+}
+
+-- Parses the escape after a backslash, at the cursor, onto `out`.
+fun parseEscape(p : Parser, out : String.Builder) -> Either ParseError Unit {
+	let decoded = match peek(p) {
+		0x22 -> "\""
+		0x5C -> "\\"
+		0x2F -> "/"
+		0x62 -> codePoint(0x08)
+		0x66 -> codePoint(0x0C)
+		0x6E -> "\n"
+		0x72 -> codePoint(0x0D)
+		0x74 -> "\t"
+		0x75 -> {
+			advance(p)
+			return Right(String.push(out, parseUnicode(p)?))
+		}
+		_ -> return Left(failure(p, "an escape: one of \" \\ / b f n r t u"))
+	}
+	advance(p)
+	Right(String.push(out, decoded))
+}
+
+-- Parses the four hex digits after `\u`, and the low half of a surrogate pair
+-- after them when they are the high half.
+fun parseUnicode(p : Parser) -> Either ParseError String {
+	let unit = parseHex4(p)?
+	if unit >= 0xD800 && unit < 0xDC00 && lowSurrogateFollows(p) {
+		p.at = p.at + 2
+		let low = parseHex4(p)?
+		return Right(codePoint(0x10000 + (unit - 0xD800) * 0x400 + (low - 0xDC00)))
+	}
+	-- A lone surrogate, high or low, is not a scalar value, and `codePoint`
+	-- makes it U+FFFD.
+	Right(codePoint(unit))
+}
+
+-- Whether the cursor is at `\u` and a low surrogate, without moving it.
+fun lowSurrogateFollows(p : Parser) -> Bool {
+	if p.at + 6 > len(p.bytes) { return False }
+	if Byte.toInt(p.bytes[p.at]) != 0x5C || Byte.toInt(p.bytes[p.at + 1]) != 0x75 { return False }
+	var unit = 0
+	for var i = p.at + 2; i < p.at + 6; i = i + 1 {
+		let digit = hexValue(Byte.toInt(p.bytes[i]))
+		if digit < 0 { return False }
+		unit = unit * 16 + digit
+	}
+	unit >= 0xDC00 && unit < 0xE000
+}
+
+fun parseHex4(p : Parser) -> Either ParseError Int {
+	var unit = 0
+	for var i = 0; i < 4; i = i + 1 {
+		let digit = hexValue(peek(p))
+		if digit < 0 { return Left(failure(p, "a hexadecimal digit")) }
+		unit = unit * 16 + digit
+		advance(p)
+	}
+	Right(unit)
+}
+
+-- The value of hexadecimal digit `b`, or -1 if it is not one.
+fun hexValue(b : Int) -> Int =
+	if b >= 0x30 && b <= 0x39 {
+		b - 0x30
+	} else if b >= 0x41 && b <= 0x46 {
+		b - 0x41 + 10
+	} else if b >= 0x61 && b <= 0x66 {
+		b - 0x61 + 10
+	} else {
+		-1
+	}
+
+-- The code point `n` as a string, or U+FFFD when `n` is a surrogate.
+fun codePoint(n : Int) -> String = match Char.fromInt(n) {
+	Some(c) -> Char.toString(c)
+	None    -> "\u{FFFD}"
+}
+
+fun parseNumber(p : Parser) -> Either ParseError JSON {
+	let start = p.at
+	var integral = True
+	if peek(p) == 0x2D { advance(p) }
+	if peek(p) == 0x30 {
+		advance(p)
+	} else if isDigit(peek(p)) {
+		skipDigits(p)
+	} else {
+		return Left(failure(p, "a digit"))
+	}
+	if peek(p) == 0x2E {
+		integral = False
+		advance(p)
+		if !isDigit(peek(p)) { return Left(failure(p, "a digit after '.'")) }
+		skipDigits(p)
+	}
+	if peek(p) == 0x65 || peek(p) == 0x45 {
+		integral = False
+		advance(p)
+		if peek(p) == 0x2B || peek(p) == 0x2D { advance(p) }
+		if !isDigit(peek(p)) { return Left(failure(p, "a digit in the exponent")) }
+		skipDigits(p)
+	}
+	let text = sliceBytes(p, start, p.at)
+	if integral {
+		if let Some(n) = Int.parse(text) { return Right(JInt(n)) }
+	}
+	-- The text matched the grammar above, so `Float.parse` reads it, given
+	-- the fraction or exponent it requires; `e0` changes no value. The result
+	-- is infinite only when the number is too large for a `Float`.
+	match Float.parse(if integral { text + "e0" } else { text }) {
+		Some(x) -> if Float.isFinite(x) {
+			Right(JFloat(x))
+		} else {
+			Left(failureAt(p, start, "a number no larger than a Float can hold"))
+		}
+		None -> Left(failureAt(p, start, "a number"))
+	}
+}
+
+fun skipDigits(p : Parser) -> Unit {
+	while isDigit(peek(p)) { advance(p) }
+}
+
+-- -- building ---------------------------------------------------------------
+
+--- Returns the object whose members are `pairs`, in order. A key that
+--- appears twice takes the later value, at the earlier position.
+fun object[Iterator c, Item c ~ (String, JSON)](pairs : c) -> JSON {
+	let members = Map.new()
+	for (key, value) in pairs { Map.put(members, key, value) }
+	JObject(members)
+}
+
+-- -- lookup -----------------------------------------------------------------
+
+--- Returns the value of `j`'s member `key`, or `None` if `j` has no such
+--- member or is not an object.
+fun get(j : JSON, key : String) -> Option JSON = match j {
+	JObject(members) -> Map.get(members, key)
+	_                -> None
+}
+
+-- -- writing ----------------------------------------------------------------
+
+--- Writes `j` to `out` with two spaces of indentation per level, starting at
+--- `depth` levels, one element or member to a line, and an empty array or
+--- object on one line. Writes no newline after the last line. `parse` reads
+--- it back as a value equal to `j` when `j` nests no more than `maxDepth`
+--- deep. Panics on a `JFloat` that is NaN or infinite, which JSON cannot
+--- write.
+fun pretty(j : JSON, depth : Int, out : String.Builder) -> Unit = match j {
+	JArray(elements) -> {
+		if len(elements) == 0 { return String.push(out, "[]") }
+		String.push(out, "[")
+		for var i = 0; i < len(elements); i = i + 1 {
+			String.push(out, if i == 0 { "\n" } else { ",\n" })
+			indent(depth + 1, out)
+			pretty(elements[i], depth + 1, out)
+		}
+		String.push(out, "\n")
+		indent(depth, out)
+		String.push(out, "]")
+	}
+	JObject(members) -> {
+		if len(members) == 0 { return String.push(out, "{}") }
+		String.push(out, "{")
+		var first = True
+		for (key, value) in members {
+			String.push(out, if first { "\n" } else { ",\n" })
+			first = False
+			indent(depth + 1, out)
+			quote(key, out)
+			String.push(out, ": ")
+			pretty(value, depth + 1, out)
+		}
+		String.push(out, "\n")
+		indent(depth, out)
+		String.push(out, "}")
+	}
+	_ -> scalar(j, out)
+}
+
+--- Writes `j` to `out` on one line, with no whitespace between tokens.
+--- `parse` reads it back as a value equal to `j` when `j` nests no more
+--- than `maxDepth` deep. Panics on a `JFloat` that is NaN or infinite, which
+--- JSON cannot write.
+fun compact(j : JSON, out : String.Builder) -> Unit = match j {
+	JArray(elements) -> {
+		String.push(out, "[")
+		for var i = 0; i < len(elements); i = i + 1 {
+			if i > 0 { String.push(out, ",") }
+			compact(elements[i], out)
+		}
+		String.push(out, "]")
+	}
+	JObject(members) -> {
+		String.push(out, "{")
+		var first = True
+		for (key, value) in members {
+			if !first { String.push(out, ",") }
+			first = False
+			quote(key, out)
+			String.push(out, ":")
+			compact(value, out)
+		}
+		String.push(out, "}")
+	}
+	_ -> scalar(j, out)
+}
+
+-- Writes a value that is neither an array nor an object.
+fun scalar(j : JSON, out : String.Builder) -> Unit = match j {
+	JNull    -> String.push(out, "null")
+	JBool(b) -> String.push(out, if b { "true" } else { "false" })
+	JInt(n)  -> String.push(out, Int.toString(n))
+	JFloat(x) -> {
+		if !Float.isFinite(x) {
+			error(
+				"JSON cannot write the Float "
+					+ Float.toString(x)
+					+ "; only finite numbers have a JSON form",
+			)
+		}
+		-- `Float.toString` writes a finite value as JSON's number grammar
+		-- allows, and always with a `.` or an exponent, so `parse` reads it
+		-- back as a `JFloat` and not a `JInt`.
+		String.push(out, Float.toString(x))
+	}
+	JString(s) -> quote(s, out)
+	-- Unreachable from `pretty` and `compact`, which lay these out themselves.
+	JArray(_) | JObject(_) -> compact(j, out)
+}
+
+fun indent(depth : Int, out : String.Builder) -> Unit =
+	String.push(out, String.repeat("  ", depth))
+
+--- Writes `s` to `out` as a JSON string literal. Escapes `"`, `\` and every
+--- control character, and nothing else: `\n` and `\t` as themselves, the
+--- other controls as `\u00XX` with lowercase hexadecimal digits.
+fun quote(s : String, out : String.Builder) -> Unit {
+	String.push(out, "\"")
+	for c in String.codePoints(s) {
+		match c {
+			'"'  -> String.push(out, "\\\"")
+			'\\' -> String.push(out, "\\\\")
+			'\n' -> String.push(out, "\\n")
+			'\t' -> String.push(out, "\\t")
+			_ -> if Char.toInt(c) < 32 {
+				String.push(
+					out,
+					"\\u00" + hexDigit(Char.toInt(c) / 16) + hexDigit(Char.toInt(c) % 16),
+				)
+			} else {
+				String.push(out, Char.toString(c))
+			}
+		}
+	}
+	String.push(out, "\"")
+}
+
+fun hexDigit(n : Int) -> String = hexDigits[n]
+
+let hexDigits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]

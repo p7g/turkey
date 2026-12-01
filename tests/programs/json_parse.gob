@@ -1,0 +1,151 @@
+import JSON (JSON(..))
+import JSON as JSON
+
+fun check(condition : Bool, label : String) {
+    if !condition { error("FAIL: " + label) }
+    print("PASS: " + label)
+}
+
+fun parsed(text : String) -> JSON = match JSON.parse(text) {
+    Right(j) -> j
+    Left(e) -> error("FAIL: " + show(text) + " did not parse: " + show(e))
+}
+
+fun refused(text : String) -> String = match JSON.parse(text) {
+    Right(j) -> error("FAIL: " + show(text) + " parsed as " + show(j))
+    Left(e) -> show(e)
+}
+
+fun compactString(j : JSON) -> String {
+    let out = String.builder()
+    JSON.compact(j, out)
+    String.build(out)
+}
+
+fun main() {
+    -- Each kind of value.
+    check(parsed("null") == JNull, "null")
+    check(parsed("true") == JBool(True), "true")
+    check(parsed("false") == JBool(False), "false")
+    check(parsed("42") == JInt(42), "integer")
+    check(parsed("-7") == JInt(-7), "negative integer")
+    check(parsed("0") == JInt(0), "zero")
+    check(parsed("\"hi\"") == JString("hi"), "string")
+    check(parsed("[]") == JArray([]), "empty array")
+    check(parsed("{}") == JSON.object([]), "empty object")
+    check(parsed(" \t\n\r[ 1 , [2] , {\"a\" : null} ]\n") == JArray([JInt(1), JArray([JInt(2)]), JSON.object([("a", JNull)])]),
+          "whitespace between tokens")
+
+    -- Numbers: `JInt` when integral and in range, `JFloat` otherwise.
+    check(parsed("1.5") == JFloat(1.5), "fraction")
+    check(parsed("-2.5e3") == JFloat(-2500.0), "exponent")
+    check(parsed("1E2") == JFloat(100.0), "capital exponent is a JFloat")
+    check(parsed("1e-2") == JFloat(0.01), "negative exponent")
+    check(parsed("9223372036854775807") == JInt(9223372036854775807), "largest Int")
+    check(parsed("-9223372036854775808") == JInt(-9223372036854775807 - 1), "smallest Int")
+    check(parsed("9223372036854775808") == JFloat(9223372036854775808.0), "past Int is a JFloat")
+    print(refused("1e400"))
+    print(refused("-1e400"))
+    for bad in ["01", "-", "1.", ".5", "1e", "1e+", "+1", "0x10", "Infinity", "NaN", "-01"] {
+        print(compactString(JString(bad)) + " -> " + refused(bad))
+    }
+    print(show(JFloat(1.0)) + " " + show(JFloat(-0.5)) + " " + show(JFloat(1.0e21)) + " " + show(JFloat(1.0e-7)))
+
+    -- Every escape.
+    check(parsed("\"\\\" \\\\ \\/ \\b \\f \\n \\r \\t\"")
+              == JString("\" \\ / " + Char.toString(Char.fromInt(8)!) + " " + Char.toString(Char.fromInt(12)!) + " \n \r \t"),
+          "short escapes")
+    check(parsed("\"\\u0041\\u00e9\\u4E2D\"") == JString("Aé中"), "\\u escapes, either case")
+    check(parsed("\"\\u0000\"") == JString(Char.toString(Char.fromInt(0)!)), "\\u0000")
+    for bad in ["\"\\x\"", "\"\\u12\"", "\"\\u12g4\"", "\"\\U0041\"", "\"\\'\"", "\"tab\there\"", "\"line\nbreak\"",
+                "\"open"] {
+        print(compactString(JString(bad)) + " -> " + refused(bad))
+    }
+
+    -- Surrogates: a pair is one code point, a lone half is U+FFFD.
+    check(parsed("\"\\ud83d\\ude00\"") == JString("\u{1F600}"), "surrogate pair")
+    check(parsed("\"\\uD834\\uDD1E\"") == JString("\u{1D11E}"), "surrogate pair, capitals")
+    check(parsed("\"\\ud83d\"") == JString("\u{FFFD}"), "lone high surrogate")
+    check(parsed("\"\\ude00\"") == JString("\u{FFFD}"), "lone low surrogate")
+    check(parsed("\"\\ud83dx\"") == JString("\u{FFFD}x"), "high surrogate before a character")
+    check(parsed("\"\\ud83d\\u0041\"") == JString("\u{FFFD}A"), "high surrogate before another escape")
+    check(parsed("\"\\ud83d\\ud83d\\ude00\"") == JString("\u{FFFD}\u{1F600}"), "two highs, then a low")
+    check(parsed("\"\\ude00\\ud83d\"") == JString("\u{FFFD}\u{FFFD}"), "low before high")
+    check(parsed("\"😀\"") == JString("\u{1F600}"), "raw code point outside the BMP")
+
+    -- Duplicate keys: the last value wins, at the first position.
+    let dup = parsed("{\"a\": 1, \"b\": 2, \"a\": 3}")
+    check(dup == JSON.object([("a", JInt(3)), ("b", JInt(2))]), "a duplicate key takes the last value")
+    print(dup)
+    check(JSON.get(dup, "a") == Some(JInt(3)), "get of a duplicated key")
+    check(JSON.get(dup, "b") == Some(JInt(2)), "get")
+    check(JSON.get(dup, "c") == None, "get of a missing key")
+    check(JSON.get(JArray([]), "a") == None, "get of a non-object")
+    check(parsed("{\"x\": 1, \"y\": 2}") == parsed("{\"y\": 2, \"x\": 1}"), "objects are equal in any order")
+    check(parsed("{\"x\": 1}") != parsed("{\"x\": 1, \"y\": 2}"), "objects with different keys differ")
+    print(parsed("{\"z\": 1, \"a\": 2, \"m\": 3}"))
+
+    -- Trailing input, and the rest of what RFC 8259 leaves out.
+    for bad in ["1 2", "{} {}", "null x", "[1,]", "{\"a\":1,}", "[1 2]", "{\"a\" 1}", "{a:1}", "{'a':1}", "// c\n1",
+                "", "   ", "nul", "True", "[", "{\"a\":", "\"a\"\u{0}"] {
+        print(compactString(JString(bad)) + " -> " + refused(bad))
+    }
+    print(refused("[1,\n  2,\n  @]"))
+    print(refused("[\"é\", x]"))
+
+    -- The depth limit.
+    let deepest = String.repeat("[", JSON.maxDepth) + String.repeat("]", JSON.maxDepth)
+    check(Either.isRight(JSON.parse(deepest)), "maxDepth levels of nesting")
+    let tooDeep = String.repeat("[", JSON.maxDepth + 1) + String.repeat("]", JSON.maxDepth + 1)
+    print(refused(tooDeep))
+    print(refused(String.repeat("{\"a\":", JSON.maxDepth + 1)))
+    print(refused(String.repeat("[", 100000)))
+
+    -- More numbers.
+    for text in ["-0", "-0.0", "-9223372036854775809", "1e-400", "1E+2", "0e0", "1" + String.repeat("0", 300)] {
+        print(compactString(JString(text)) + " -> " + show(parsed(text)))
+    }
+    check(parsed("-0") == JInt(0), "-0 is the JInt 0")
+    check(parsed("-9223372036854775809") == JFloat(-9223372036854775808.0), "below Int is a JFloat")
+    check(parsed("1e-400") == JFloat(0.0), "too small for a Float reads as zero")
+    for x in [0.1, 5.0e-324, 1.7976931348623157e308, -0.0] {
+        check(parsed(compactString(JFloat(x))) == JFloat(x), "round trip of " + Float.toString(x))
+    }
+    check(parsed(compactString(JInt(Int.minValue()))) == JInt(Int.minValue()), "round trip of the smallest Int")
+
+    -- More escapes, and characters a string may hold unescaped.
+    for bad in ["\"\\ud83d\\uZZZZ\"", "\"\\ud83d\\u12"] {
+        print(compactString(JString(bad)) + " -> " + refused(bad))
+    }
+    check(parsed("\"\u{7F}\u{2028}\u{2029}\"") == JString("\u{7F}\u{2028}\u{2029}"), "DEL, U+2028 and U+2029 unescaped")
+
+    -- Whitespace is space, tab, LF and CR only; separators are required.
+    for bad in ["\u{C}1", "\u{B}1", "\u{A0}1", "\u{FEFF}1", "1\u{C}", "[1,,2]", "{\"a\":1 \"b\":2}", "{1:2}"] {
+        print(compactString(JString(bad)) + " -> " + refused(bad))
+    }
+    print(refused("[1,\r\n x]"))
+
+    -- A value nested deeper than `maxDepth` writes, and does not read back.
+    var deep = JArray([])
+    for var i = 0; i < JSON.maxDepth; i = i + 1 { deep = JArray([deep]) }
+    print(refused(compactString(deep)))
+
+    -- Writing, and reading back what was written.
+    let nested = JSON.object([
+        ("name", JString("q\"uo\\te\n\t<\u{1}\u{1F}é😀")),
+        ("n", JArray([JInt(0), JInt(-12), JFloat(3.25), JFloat(-1.0e-300), JFloat(1.0e300), JFloat(2.0)])),
+        ("flags", JArray([JBool(True), JBool(False), JNull])),
+        ("empty", JSON.object([])),
+        ("deep", JSON.object([("x", JArray([JArray([JSON.object([("y", JArray([]))])])]))])),
+        ("x", JInt(1)),
+        ("x", JInt(2)),
+    ])
+    let written = compactString(nested)
+    print(written)
+    check(parsed(written) == nested, "parse(compact(j)) == j")
+    let out = String.builder()
+    JSON.pretty(nested, 0, out)
+    let prettyText = String.build(out)
+    print(prettyText)
+    check(parsed(prettyText) == nested, "parse(pretty(j)) == j")
+}

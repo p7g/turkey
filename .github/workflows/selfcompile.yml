@@ -1,0 +1,91 @@
+# What a pull request costs the self-compile: its base's compiler and its
+# merge commit's compiler, each built as `stage3` (`build.sh --fixpoint`),
+# compile the merge commit's source and the base's, on one runner in one job.
+# `scripts/bench-selfcompile.sh` does the measuring and writes two tables to
+# the job summary:
+#
+# * the compiler change: both compilers on the merge commit's source, so a
+#   bigger source does not count;
+# * the self-compile: the base's compiler on the base's source against the
+#   merge commit's compiler on its own, which counts the source too.
+#
+# The base's compiler rejects the merge commit's lib/ when a pull request
+# changes the interface between the compiler and the runtime; the first
+# table then says so, and the second still compares.
+#
+# A change in instructions retired, output size or bytes allocated of 1% or
+# more is flagged as a warning on the run. Nothing fails the job: a pull
+# request may cost the self-compile on purpose. Instructions are counted by
+# `perf stat` with one worker, where five runs on this runner varied by
+# 0.03%; wall time on a shared runner varies by several percent, so it and
+# peak memory are shown and never flagged. The hosted macOS runners are VMs
+# that count no instructions, so this runs on Linux only.
+#
+# Takes about 12 minutes, beside the suite's longest job at about 17.
+name: selfcompile
+
+on:
+  pull_request:
+    paths:
+      - src/**
+      - lib/**
+      - bootstrap/**
+      - scripts/build.sh
+      - scripts/bench-selfcompile.sh
+      - .github/workflows/selfcompile.yml
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  selfcompile:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      BASE: ${{ github.event.pull_request.base.sha }}
+      BENCH: ${{ runner.temp }}/bench
+    steps:
+      - uses: actions/checkout@v4
+        # The base commit has to be there to build it.
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q time linux-tools-$(uname -r)
+          echo -1 | sudo tee /proc/sys/kernel/perf_event_paranoid
+      - name: build
+        run: |
+          sh scripts/bench-selfcompile.sh build "$BASE" "$BENCH/base"
+          sh scripts/bench-selfcompile.sh build HEAD "$BENCH/head"
+          sh scripts/bench-selfcompile.sh input "$BASE" "$BENCH/base-src"
+          sh scripts/bench-selfcompile.sh input HEAD "$BENCH/head-src"
+      - name: measure
+        run: |
+          b=$BENCH/base h=$BENCH/head
+          set -- "base=$b/stage3@$BENCH/head-src" "head=$h/stage3@$BENCH/head-src" \
+                 "base-own=$b/stage3@$BENCH/base-src"
+          TURKEY_WORKERS=1 sh scripts/bench-selfcompile.sh time 2 "$@" | tee "$BENCH/serial.tsv"
+          sh scripts/bench-selfcompile.sh time 2 "$@" | tee "$BENCH/parallel.tsv"
+          TURKEY_WORKERS=1 sh scripts/bench-selfcompile.sh gc \
+              "base=$b/stage3-gc@$BENCH/head-src" "head=$h/stage3-gc@$BENCH/head-src" \
+              "base-own=$b/stage3-gc@$BENCH/base-src" | tee "$BENCH/gc.tsv"
+      - name: report
+        run: |
+          r() { sh scripts/bench-selfcompile.sh compare \
+              "$BENCH/serial.tsv" "$BENCH/parallel.tsv" "$BENCH/gc.tsv" "$@"; }
+          {
+            echo "## Self-compile: base ${BASE:0:8} against ${GITHUB_SHA:0:8}"
+            echo
+            r base head "Compiler change, on the pull request's source"
+            r base-own head "Self-compile, each compiler on its own source"
+          } >"$BENCH/summary.md" 2>"$BENCH/flags.txt"
+          cat "$BENCH/summary.md" >>"$GITHUB_STEP_SUMMARY"
+          cat "$BENCH/summary.md"
+          while IFS= read -r line; do
+            echo "::warning title=Self-compile cost::$line"
+          done <"$BENCH/flags.txt"

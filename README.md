@@ -179,17 +179,27 @@ top.
 for compilers built from two commits: instructions retired, peak memory,
 bytes allocated, collections, output size and time. CI runs it on every pull
 request that touches the compiler or the library, and writes the comparison
-to the run's summary. By hand, on macOS or Linux:
+to the run's summary. By hand, on macOS or Linux, with nothing else
+running on the machine:
 
 ```sh
-sh scripts/bench-selfcompile.sh build main /tmp/bench/base
-sh scripts/bench-selfcompile.sh build HEAD /tmp/bench/head
-sh scripts/bench-selfcompile.sh input HEAD /tmp/bench/src
+b=/tmp/bench
+sh scripts/bench-selfcompile.sh build main $b/base
+sh scripts/bench-selfcompile.sh build HEAD $b/head
+sh scripts/bench-selfcompile.sh input HEAD $b/src
 TURKEY_WORKERS=1 sh scripts/bench-selfcompile.sh time 3 \
-    base=/tmp/bench/base/stage3@/tmp/bench/src \
-    head=/tmp/bench/head/stage3@/tmp/bench/src >/tmp/bench/times.tsv
-sh scripts/bench-selfcompile.sh summary /tmp/bench/times.tsv
+    base=$b/base/stage3@$b/src head=$b/head/stage3@$b/src >$b/serial.tsv
+sh scripts/bench-selfcompile.sh time 2 \
+    base=$b/base/stage3@$b/src head=$b/head/stage3@$b/src >$b/parallel.tsv
+TURKEY_WORKERS=1 sh scripts/bench-selfcompile.sh gc \
+    base=$b/base/stage3-gc@$b/src head=$b/head/stage3-gc@$b/src >$b/gc.tsv
+sh scripts/bench-selfcompile.sh compare $b/serial.tsv $b/parallel.tsv $b/gc.tsv \
+    base head "Compiler change"
+git worktree remove $b/base/tree && git worktree remove $b/head/tree
 ```
+
+`build` checks each commit out as a worktree under its directory, which the
+last line removes.
 
 ### Debugging and profiling
 

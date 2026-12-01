@@ -14,7 +14,9 @@
 # table then says so, and the second still compares.
 #
 # A change of 3% or more in instructions retired, or of 1% or more in output
-# size or bytes allocated, is flagged as a warning on the run. Nothing fails
+# size or bytes allocated, is flagged on the run: a cost as a warning, a
+# saving as a notice. A flagged metric that was not measured (no perf, a
+# failed --gc-stats run) is a warning too. Nothing fails
 # the job: a pull request may cost the self-compile on purpose. Instructions
 # are counted by `perf stat` with one worker, and vary by up to 2% between
 # runs of one compiler because the collector's schedule depends on measured
@@ -43,20 +45,25 @@ concurrency:
 permissions:
   contents: read
 
+# An explicit bash runs with pipefail, so a measurement that dies inside
+# `| tee` fails its step.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   selfcompile:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
-    env:
-      BASE: ${{ github.event.pull_request.base.sha }}
     steps:
       - uses: actions/checkout@v4
-        # The base commit has to be there to build it.
+        # The merge commit and its parents: the first is the base it was
+        # merged onto, which `pull_request.base.sha` need not be.
         with:
-          fetch-depth: 0
-          filter: blob:none
+          fetch-depth: 2
       - run: |
           echo "BENCH=$RUNNER_TEMP/bench" >>"$GITHUB_ENV"
+          echo "BASE=$(git rev-parse HEAD^1)" >>"$GITHUB_ENV"
           sudo apt-get update -q
           sudo apt-get install -y -q time linux-tools-$(uname -r)
           echo -1 | sudo tee /proc/sys/kernel/perf_event_paranoid
@@ -77,17 +84,20 @@ jobs:
               "base=$b/stage3-gc@$BENCH/head-src" "head=$h/stage3-gc@$BENCH/head-src" \
               "base-own=$b/stage3-gc@$BENCH/base-src" | tee "$BENCH/gc.tsv"
       - name: report
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           r() { sh scripts/bench-selfcompile.sh compare \
               "$BENCH/serial.tsv" "$BENCH/parallel.tsv" "$BENCH/gc.tsv" "$@"; }
           {
-            echo "## Self-compile: base ${BASE:0:8} against ${GITHUB_SHA:0:8}"
+            echo "## Self-compile: base ${BASE:0:8} against ${HEAD_SHA:0:8} (merge ${GITHUB_SHA:0:8})"
             echo
             r base head "Compiler change, on the pull request's source"
             r base-own head "Self-compile, each compiler on its own source"
           } >"$BENCH/summary.md" 2>"$BENCH/flags.txt"
           cat "$BENCH/summary.md" >>"$GITHUB_STEP_SUMMARY"
           cat "$BENCH/summary.md"
-          while IFS= read -r line; do
-            echo "::warning title=Self-compile cost::$line"
+          # Each flag is `warning` or `notice`, a tab, and the text.
+          while IFS=$'\t' read -r kind text; do
+            echo "::$kind title=Self-compile cost::$text"
           done <"$BENCH/flags.txt"

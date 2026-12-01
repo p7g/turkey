@@ -12,7 +12,8 @@
 #
 #   build COMMIT DIR
 #       Check COMMIT out into DIR/tree (a detached worktree of this
-#       repository), run its scripts/build.sh --fixpoint there and copy its
+#       repository, made if missing; remove it afterwards with
+#       `git worktree remove DIR/tree`), run its scripts/build.sh --fixpoint there and copy its
 #       stage3 to DIR/stage3. stage3 is measured rather than stage2 because
 #       stage2 is COMMIT's source compiled by the committed bootstrap's code
 #       generation, not by COMMIT's own. Also write DIR/stage3-gc, the same
@@ -55,8 +56,10 @@
 #       memory and wall time from PARALLEL. Print to stderr one line per
 #       metric whose change is a flag: at least $BENCH_INSTRUCTIONS_THRESHOLD
 #       percent (default 3) in instructions, or $BENCH_THRESHOLD percent
-#       (default 1) in output size or bytes allocated. Time, peak memory and
-#       collections are shown but never flagged. Exits 0 whatever it flags.
+#       (default 1) in output size or bytes allocated. Each line is `warning`
+#       (a cost, or a flagged metric that was not measured) or `notice` (a
+#       saving), a tab, and the text. Time, peak memory and collections are
+#       shown but never flagged. Exits 0 whatever it flags.
 #
 # Count instructions with TURKEY_WORKERS=1. With several workers, a thread
 # that waits for a lock or for the world to stop loops on sched_yield, as
@@ -156,19 +159,22 @@ build)
     dir=$2
     mkdir -p "$dir"
     dir=$(cd "$dir" && pwd)
-    if [ ! -d "$dir/tree" ]; then
+    if [ -d "$dir/tree" ]; then
+        git -C "$dir/tree" checkout -q --detach "$commit"
+    else
         git -C "$ROOT" worktree add -q --detach "$dir/tree" "$commit"
     fi
     # A fixpoint build occasionally fails for reasons outside the commit
-    # (another session's load, a flaky link); retry it a few times.
+    # (another session's load, a flaky link), so retry it a few times. Each
+    # failure is printed: one that is a fixpoint mismatch, gone on a retry,
+    # is a determinism bug and must not pass unseen.
     tries=0
     until (cd "$dir/tree" && sh scripts/build.sh --fixpoint --out "$dir/stages") \
         >"$dir/build.log" 2>&1; do
         tries=$((tries + 1))
-        if [ $tries -ge 3 ]; then
-            tail -20 "$dir/build.log" >&2
-            exit 1
-        fi
+        echo "$commit: build.sh --fixpoint failed (attempt $tries of 3):" >&2
+        tail -20 "$dir/build.log" >&2
+        [ $tries -ge 3 ] && exit 1
     done
     cp "$dir/stages/stage3" "$dir/stage3"
     git -C "$dir/tree" rev-parse HEAD >"$dir/commit"
@@ -232,8 +238,8 @@ gc)
             /^\[gc\] minor / { minor = $3; full = $5 }
             END { gsub(",", "", minor); gsub(",", "", full)
                   printf "%s\t%s\t%s\t%s\t%s\n", n, s,
-                      minor == "" ? "-" : minor, full == "" ? "-" : full,
-                      bytes == "" ? "-" : bytes }' "$out/log"
+                      (minor == "" ? "-" : minor), (full == "" ? "-" : full),
+                      (bytes == "" ? "-" : bytes) }' "$out/log"
     done
     rm -rf "$out"
     ;;
@@ -265,7 +271,7 @@ summary)
                 g = med(ins, n, c) / 1e9; gl = lo / 1e9; gh = hi / 1e9
                 printf "%-14s %5d %5.2f (%4.2f-%4.2f) %5.2f (%5.2f-%5.2f) %5.0f (%4.0f-%4.0f) %6.1f (%5.1f-%5.1f)  %s\n",
                     n, c, w, wl, wh, u, ul, uh, f, fl, fh, g, gl, gh,
-                    bad[n] ? "FAILED" : (differ[n] ? "OUTPUT DIFFERS" : "ok")
+                    (bad[n] ? "FAILED" : (differ[n] ? "OUTPUT DIFFERS" : "ok"))
             }
         }' "$file"
     ;;
@@ -276,8 +282,9 @@ compare)
         # Collect each run of BEFORE and AFTER: `time` rows of one-worker
         # runs from the first file and of many-worker runs from the second,
         # and `gc` rows from the third. A metric is keyed by its file, "1."
-        # or "n.", since the two kinds of run differ in every one.
-        FNR == 1 { file++ }
+        # or "n.", since the two kinds of run differ in every one. Files are
+        # told apart by name, since an empty one has no first record.
+        { file = FILENAME == ARGV[1] ? 1 : (FILENAME == ARGV[2] ? 2 : 3) }
         file <= 2 && ($2 == b || $2 == a) {
             n = $2; f = file == 1 ? "1." : "n."
             if ($3 != 0) { bad[n] = $3; next }
@@ -312,7 +319,8 @@ compare)
         }
         # Print one row: metric M of both names, or of the gc totals where G
         # is set, and its change, flagged where LIMIT is set and the change is
-        # at least LIMIT percent.
+        # at least LIMIT percent. A flagged metric that either side lacks is
+        # a warning itself, since it can no longer flag anything.
         function row(label, m, scale, fmt, limit, g,   x, y, bx, ax, d, mark) {
             if (g) {
                 x = ((b, m) in gc) ? gc[b, m] : "-"; y = ((a, m) in gc) ? gc[a, m] : "-"
@@ -327,10 +335,14 @@ compare)
                 d = (y - x) / x * 100
                 if (limit && (d >= limit || d <= -limit)) {
                     mark = d > 0 ? "⚠️ up" : "down"
-                    printf "%s: %s %+.2f%% (%s → %s)\n", title, label, d, bx, ax \
-                        > "/dev/stderr"
+                    printf "%s\t%s: %s %+.2f%% (%s → %s)\n", (d > 0 ? "warning" : "notice"),
+                        title, label, d, bx, ax > "/dev/stderr"
                 }
                 d = sprintf("%+.2f%%", d)
+            } else if (limit) {
+                mark = "⚠️ missing"
+                printf "warning\t%s: %s not measured (%s → %s), so it cannot flag\n",
+                    title, label, bx, ax > "/dev/stderr"
             }
             printf "| %s | %s | %s | %s | %s |\n", label, bx, ax, d, mark
         }
@@ -338,8 +350,8 @@ compare)
             printf "### %s\n\n", title
             if (b in bad || a in bad || !runs[b, "1."] || !runs[a, "1."]) {
                 printf "Not compared: %s %s, %s %s.\n\n", b,
-                    b in bad ? "exited " bad[b] : (runs[b, "1."] ? "ran" : "did not run"), a,
-                    a in bad ? "exited " bad[a] : (runs[a, "1."] ? "ran" : "did not run")
+                    ((b in bad) ? "exited " bad[b] : (runs[b, "1."] ? "ran" : "did not run")), a,
+                    ((a in bad) ? "exited " bad[a] : (runs[a, "1."] ? "ran" : "did not run"))
                 exit
             }
             printf "Medians, range in parentheses. Flagged: a change of %s%% or more ", counted
@@ -355,12 +367,12 @@ compare)
             row("wall time (s)", "n.wall", 1, "%.1f", 0, 0)
             if (differ[b] || differ[a])
                 printf "\nA compiler wrote different bytes in different runs: %s%s.\n",
-                    differ[b] ? b " " : "", differ[a] ? a : ""
+                    (differ[b] ? b " " : ""), (differ[a] ? a : "")
             printf "\n"
         }' "$serial" "$parallel" "$gcs"
     ;;
 *)
-    sed -n '2,74p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,77p' "$0" | sed 's/^# \{0,1\}//'
     exit 2
     ;;
 esac

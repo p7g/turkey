@@ -54,7 +54,6 @@ import Turkey.Ast (..)
 import System.Env as Env
 import System.File as File
 import System.IO as IO
-import URL as URL
 -- `Data.Set` is not one of the Prelude's qualifiers.
 import Data.Set as Set
 import Turkey.Deps as Deps
@@ -509,7 +508,7 @@ fun openDocument(l : Loader, name : String, text : String) -> Bool =
 --- names no file. A name that starts with a scheme (a letter, then letters,
 --- digits, `+`, `-` or `.`, then `:`) is a URI, and anything else is a path,
 --- taken against the working directory if it is relative. A URI names a file
---- only if it is a well-formed `file:` URI whose host is empty or `localhost`,
+--- only if it is a well-formed `file:` (or `FILE:`) URI whose host is empty or `localhost`,
 --- whose path is absolute, not `/`, and has no segment that holds a `/` once
 --- percent-decoded, and that has no query or fragment. Any other URI, and a
 --- name that starts like a URI and does not parse, such as one with a space or
@@ -546,25 +545,66 @@ fun hasScheme(name : String) -> Bool {
 	False
 }
 
--- The path a `file:` URI names, if it names one.
+-- The path a `file:` URI names, if it names one. The URI must be written as
+-- RFC 3986 has it: no space, control character, backslash or byte outside
+-- ASCII, and every `%` starting two hexadecimal digits.
 fun fileURIPath(name : String) -> Option String {
-	let u = match URL.parse(name) {
-		Right(u) -> u
-		Left(_)  -> return None
+	let rest = match String.stripPrefix(name, "file:") {
+		Some(r) -> r
+		None    -> String.stripPrefix(name, "FILE:")?
 	}
-	if URL.scheme(u) != "file" || Option.isSome(URL.query(u)) || Option.isSome(URL.fragment(u)) {
-		return None
-	}
-	if let Some(a) = URL.authority(u) {
-		let host = URL.host(a)
+	var path = rest
+	if let Some(after) = String.stripPrefix(rest, "//") {
+		let parts = String.split(after, "/")
+		if len(parts) < 2 { return None }
+		let host = foldCase(parts[0])
 		if host != "" && host != "localhost" { return None }
+		path = "/" + String.join(Vec.slice(parts, 1, len(parts)), "/")
 	}
-	if !String.startsWith(URL.path(u), "/") { return None }
-	let parts = URL.segments(u)?
-	if Iter.any(parts, fun(part : String) = String.contains(part, "/")) { return None }
-	let path = cleanPath(String.join(parts, "/"))
-	if path == "/" { None } else { Some(path) }
+	if !String.startsWith(path, "/") { return None }
+	let segments = []
+	for segment in String.split(path, "/") {
+		Vec.push(segments, decodeSegment(segment)?)
+	}
+	let cleaned = cleanPath(String.join(segments, "/"))
+	if cleaned == "/" { None } else { Some(cleaned) }
 }
+
+-- Returns `segment` with each `%XX` replaced by the byte it encodes, or `None`
+-- if it holds a byte a URI may not, a malformed escape, an encoded `/`, or
+-- bytes that are not UTF-8 once decoded.
+fun decodeSegment(segment : String) -> Option String {
+	let bytes = String.toBytes(segment)
+	let out = []
+	var i = 0
+	while i < len(bytes) {
+		let b = Byte.toInt(bytes[i])
+		if b <= 32 || b >= 127 || b == 92 || b == 63 || b == 35 { return None }
+		if b == 37 {
+			if i + 2 >= len(bytes) { return None }
+			let high = hexDigit(Byte.toInt(bytes[i + 1]))?
+			let low = hexDigit(Byte.toInt(bytes[i + 2]))?
+			Vec.push(out, Byte.truncate(high * 16 + low))
+			i = i + 3
+		} else {
+			Vec.push(out, bytes[i])
+			i = i + 1
+		}
+	}
+	let decoded = String.fromBytes(out)?
+	if String.contains(decoded, "/") { None } else { Some(decoded) }
+}
+
+fun hexDigit(b : Int) -> Option Int =
+	if b >= 48 && b <= 57 {
+		Some(b - 48)
+	} else if b >= 65 && b <= 70 {
+		Some(b - 55)
+	} else if b >= 97 && b <= 102 {
+		Some(b - 87)
+	} else {
+		None
+	}
 
 -- Returns the absolute path of the plain path `file`, which the loader built
 -- from a root and a module's name.

@@ -405,6 +405,8 @@ type FunDecl = FunDecl {
 	id       : Int
 	span     : Span
 	var name : String
+	--- Where the name is written, or `span` for a function the compiler wrote.
+	nameSpan : Span
 	params   : Vec Pat
 	ret      : Option Type
 	var body : Option Expr
@@ -443,6 +445,8 @@ type ForeignDecl = ForeignDecl {
 	span : Span
 	--- The name Turkey binds.
 	var name : String
+	--- Where `name` is written.
+	nameSpan : Span
 	--- The symbol C defines. Always written, even when it is spelled the same,
 	--- so which of the two is which is never something a reader works out.
 	symbol : String
@@ -494,7 +498,11 @@ type ConDecl = ConDecl {
 type TypeDecl = TypeDecl {
 	span     : Span
 	var name : String
+	--- Where the name is written.
+	nameSpan : Span
 	params   : Vec String
+	--- Where each of `params` is written, in the same order.
+	paramSpans : Vec Span
 	--- The list after `:`, in the order written. Empty when there is none.
 	derives  : Vec Derive
 	variants : Option (Vec ConDecl)
@@ -516,6 +524,8 @@ type Derive = Derive {
 type FamDecl = FamDecl {
 	span     : Span
 	var name : String
+	--- Where the name is written.
+	nameSpan : Span
 	param    : String
 }
 
@@ -523,21 +533,29 @@ type FamDecl = FamDecl {
 type FamBind = FamBind {
 	span     : Span
 	var name : String
+	--- Where the name is written.
+	nameSpan : Span
 	body     : Type
 }
 
 type ClassDecl = ClassDecl {
 	span     : Span
 	var name : String
+	--- Where the name is written.
+	nameSpan : Span
 	param    : String
-	supers   : Vec Pred
-	methods  : Vec FunDecl
-	families : Vec FamDecl
+	--- Where `param` is written.
+	paramSpan : Span
+	supers    : Vec Pred
+	methods   : Vec FunDecl
+	families  : Vec FamDecl
 }
 
 type InstanceDecl = InstanceDecl {
-	span     : Span
-	var cls  : String
+	span    : Span
+	var cls : String
+	--- Where the class's name is written, qualifier included.
+	clsSpan  : Span
 	head     : Type
 	context  : Vec Pred
 	methods  : Vec FunDecl
@@ -552,6 +570,9 @@ type InfixDecl = InfixDecl {
 	group      : Group
 	op         : String
 	var target : String
+	--- `target` as written, which resolution replaces with what it means.
+	written : String
+	--- Where `target` is written, qualifier included.
 	targetSpan : Span
 }
 
@@ -561,7 +582,11 @@ type InfixDecl = InfixDecl {
 type ExportItem = ExportItem {
 	span : Span
 	name : String
-	subs : Option (Vec String)
+	--- Where `name` is written, qualifier included.
+	nameSpan : Span
+	subs     : Option (Vec String)
+	--- Where each of `subs` is written, in the same order.
+	subSpans : Vec Span
 	--- Whether the entry begins with `module`. `name` is then the qualifier
 	--- `Q`, which may have dots, and the entry names no declaration.
 	qualifier : Bool
@@ -586,16 +611,22 @@ type ExportDecl = ExportDecl {
 type ImportItem = ImportItem {
 	item   : ExportItem
 	rename : Option String
+	--- Where `rename` is written.
+	renameSpan : Option Span
 }
 
 --- `items` is the list, or `None` when there is none. `rest` is a `..` in the
 --- list, which brings every export the other items do not name.
 type ImportDecl = ImportDecl {
-	span  : Span
-	name  : String
-	alias : Option String
-	items : Option (Vec ImportItem)
-	rest  : Bool
+	span : Span
+	name : String
+	--- Where `name` is written, from its first component to its last.
+	nameSpan : Span
+	alias    : Option String
+	--- Where `alias` is written.
+	aliasSpan : Option Span
+	items     : Option (Vec ImportItem)
+	rest      : Bool
 }
 
 --- A top-level item. Statements are only `let`, `var` and `fun` up here; the
@@ -621,6 +652,17 @@ type Program = Program {
 	--- desugaring may rewrite the block's transfers into values before
 	--- anything checks types.
 	letElses : Vec LetElse
+	--- Where each record field's label is written, in a construction
+	--- `C { x = e }` or a pattern `C { x = p }`, by the node id of the field's
+	--- value or pattern. A punned field `C { x }` has the label's own span.
+	--- `Turkey.Resolve` reads it and then empties it.
+	var labels : Map Int Span
+	--- Where the name of each named type, `T args`, and each constructor
+	--- pattern, `C(ps)` or `C { fs }`, is written, qualifier included, by node
+	--- id. A parenthesized one's entry is also under the id of its
+	--- parentheses, which `removeTypeAndPatternParens` turns into that node.
+	--- `Turkey.Resolve` reads it and then empties it.
+	var names : Map Int Span
 	-- The block each of these statements is in has the context's monad as
 	-- the head of its type, so `Turkey.Discards` reads the monad off the
 	-- block, and tells a monadic value left without its `?` from any other
@@ -1287,6 +1329,8 @@ fun removeTypeAndPatternParens(p : Program) -> Unit {
 		imports    = _
 		decls
 		letElses     = _
+		labels       = _
+		names        = _
 		doStatements = _
 		comments     = _
 		blankLines   = _
@@ -1296,26 +1340,44 @@ fun removeTypeAndPatternParens(p : Program) -> Unit {
 			DStmt(s) -> plainStmt(s)
 			DType(t) -> plainTypeDecl(t)
 			DClass(c) -> {
-				let ClassDecl { span = _, name = _, param = _, supers, methods, families = _ } = c
+				let ClassDecl {
+					span      = _
+					name      = _
+					nameSpan  = _
+					param     = _
+					paramSpan = _
+					supers
+					methods
+					families = _
+				} = c
 				for pr in supers { plainPred(pr) }
 				for m in methods { plainFun(m) }
 			}
 			DInstance(i) -> {
-				let InstanceDecl { span = _, cls = _, head, context, methods, families } = i
+				let InstanceDecl {
+					span    = _
+					cls     = _
+					clsSpan = _
+					head
+					context
+					methods
+					families
+				} = i
 				plainType(head)
 				for pr in context { plainPred(pr) }
 				for m in methods { plainFun(m) }
 				for fam in families {
-					let FamBind { span = _, name = _, body } = fam
+					let FamBind { span = _, name = _, nameSpan = _, body } = fam
 					plainType(body)
 				}
 			}
 			DForeign(f) -> {
 				let ForeignDecl {
-					id     = _
-					span   = _
-					name   = _
-					symbol = _
+					id       = _
+					span     = _
+					name     = _
+					nameSpan = _
+					symbol   = _
 					params
 					fixed = _
 					ret
@@ -1330,7 +1392,16 @@ fun removeTypeAndPatternParens(p : Program) -> Unit {
 }
 
 fun plainTypeDecl(t : TypeDecl) -> Unit {
-	let TypeDecl { span = _, name = _, params = _, derives = _, variants, alias } = t
+	let TypeDecl {
+		span       = _
+		name       = _
+		nameSpan   = _
+		params     = _
+		paramSpans = _
+		derives    = _
+		variants
+		alias
+	} = t
 	if let Some(a) = alias { plainType(a) }
 	for v in Option.unwrapOr(variants, []) {
 		let ConDecl {
@@ -1398,9 +1469,10 @@ fun plainPat(p : Pat) -> Unit {
 
 fun plainFun(f : FunDecl) -> Unit {
 	let FunDecl {
-		id   = _
-		span = _
-		name = _
+		id       = _
+		span     = _
+		name     = _
+		nameSpan = _
 		params
 		ret
 		body

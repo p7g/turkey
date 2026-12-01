@@ -85,6 +85,8 @@ fun checkTree(program : Program) -> Unit {
 		imports
 		decls
 		letElses     = _
+		labels       = _
+		names        = _
 		doStatements = _
 		comments     = _
 		blankLines   = _
@@ -99,14 +101,40 @@ fun checkTree(program : Program) -> Unit {
 fun exportList(e : ExportDecl, out : Vec Span) -> Unit {
 	let ExportDecl { span, items, rest = _ } = e
 	node(span, out, fun(parts) {
-		for x in items { leaf(x.span, parts) }
+		for x in items { exportItem(x, parts) }
+	})
+}
+
+fun importItem(x : ImportItem, out : Vec Span) -> Unit {
+	let ImportItem { item, rename = _, renameSpan } = x
+	exportItem(item, out)
+	if let Some(at) = renameSpan { leaf(at, out) }
+}
+
+fun exportItem(x : ExportItem, out : Vec Span) -> Unit {
+	let ExportItem {
+		span
+		name = _
+		nameSpan
+		subs = _
+		subSpans
+		qualifier = _
+		list
+		rest = _
+	} = x
+	node(span, out, fun(parts) {
+		leaf(nameSpan, parts)
+		for s in subSpans { leaf(s, parts) }
+		if let Some(entries) = list { for e in entries { importItem(e, parts) } }
 	})
 }
 
 fun importDecl(i : ImportDecl, out : Vec Span) -> Unit {
-	let ImportDecl { span, name = _, alias = _, items, rest = _ } = i
+	let ImportDecl { span, name = _, nameSpan, alias = _, aliasSpan, items, rest = _ } = i
 	node(span, out, fun(parts) {
-		if let Some(xs) = items { for x in xs { leaf(x.item.span, parts) } }
+		leaf(nameSpan, parts)
+		if let Some(at) = aliasSpan { leaf(at, parts) }
+		if let Some(xs) = items { for x in xs { importItem(x, parts) } }
 	})
 }
 
@@ -117,14 +145,16 @@ fun decl(d : Decl, out : Vec Span) -> Unit = match d {
 	DInstance(i) -> instanceDecl(i, out)
 	DForeign(f)  -> foreignDecl(f, out)
 	DInfix(i) -> {
-		let InfixDecl { span, group = _, op = _, target = _, targetSpan } = i
+		let InfixDecl { span, group = _, op = _, target = _, written = _, targetSpan } = i
 		node(span, out, leaf(targetSpan, _))
 	}
 }
 
 fun typeDecl(t : TypeDecl, out : Vec Span) -> Unit {
-	let TypeDecl { span, name = _, params = _, derives, variants, alias } = t
+	let TypeDecl { span, name = _, nameSpan, params = _, paramSpans, derives, variants, alias } = t
 	node(span, out, fun(parts) {
+		leaf(nameSpan, parts)
+		for s in paramSpans { leaf(s, parts) }
 		for d in derives { leaf(d.span, parts) }
 		if let Some(vs) = variants { for v in vs { conDecl(v, parts) } }
 		if let Some(a) = alias { typeExpr(a, parts) }
@@ -142,30 +172,50 @@ fun conDecl(c : ConDecl, out : Vec Span) -> Unit {
 }
 
 fun classDecl(c : ClassDecl, out : Vec Span) -> Unit {
-	let ClassDecl { span, name = _, param = _, supers, methods, families } = c
+	let ClassDecl { span, name = _, nameSpan, param = _, paramSpan, supers, methods, families } = c
 	node(span, out, fun(parts) {
+		leaf(nameSpan, parts)
+		leaf(paramSpan, parts)
 		for p in supers { pred(p, parts) }
 		for m in methods { funDecl(m, parts) }
-		for f in families { leaf(f.span, parts) }
+		for f in families {
+			let FamDecl { span = at, name = _, nameSpan = named, param = _ } = f
+			node(at, parts, leaf(named, _))
+		}
 	})
 }
 
 fun instanceDecl(i : InstanceDecl, out : Vec Span) -> Unit {
-	let InstanceDecl { span, cls = _, head, context, methods, families } = i
+	let InstanceDecl { span, cls = _, clsSpan, head, context, methods, families } = i
 	node(span, out, fun(parts) {
+		leaf(clsSpan, parts)
 		typeExpr(head, parts)
 		for p in context { pred(p, parts) }
 		for m in methods { funDecl(m, parts) }
 		for f in families {
-			let FamBind { span = at, name = _, body } = f
-			node(at, parts, typeExpr(body, _))
+			let FamBind { span = at, name = _, nameSpan, body } = f
+			node(at, parts, fun(inner) {
+				leaf(nameSpan, inner)
+				typeExpr(body, inner)
+			})
 		}
 	})
 }
 
 fun foreignDecl(f : ForeignDecl, out : Vec Span) -> Unit {
-	let ForeignDecl { id = _, span, name = _, symbol = _, params, fixed = _, ret, library = _ } = f
+	let ForeignDecl {
+		id = _
+		span
+		name = _
+		nameSpan
+		symbol = _
+		params
+		fixed = _
+		ret
+		library = _
+	} = f
 	node(span, out, fun(parts) {
+		leaf(nameSpan, parts)
 		for p in params { pattern(p, parts) }
 		typeExpr(ret, parts)
 	})
@@ -176,6 +226,7 @@ fun funDecl(d : FunDecl, out : Vec Span) -> Unit {
 		id = _
 		span
 		name = _
+		nameSpan
 		params
 		ret
 		body
@@ -184,6 +235,7 @@ fun funDecl(d : FunDecl, out : Vec Span) -> Unit {
 		symbol      = _
 	} = d
 	node(span, out, fun(parts) {
+		leaf(nameSpan, parts)
 		for p in context { pred(p, parts) }
 		for p in params { pattern(p, parts) }
 		if let Some(t) = ret { typeExpr(t, parts) }

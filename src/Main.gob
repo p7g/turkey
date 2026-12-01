@@ -53,6 +53,7 @@ import Turkey.Desugar as Desugar
 import Turkey.Types as Ty
 import Turkey.Types (TFun, TCon, TVar)
 import Turkey.Decls as Decls
+import Turkey.Definitions as Definitions
 import Turkey.Classes as Classes
 import Turkey.Solved as Solved
 import Turkey.Constraints as Constraints
@@ -284,6 +285,10 @@ type TypesFormat = TypesText | TypesJSON
 -- The format `--types` asked for, or None when it was not given.
 var typesFormat : Option TypesFormat = None
 
+-- Whether resolution records what each name means, which only the
+-- `definitions` dump reads.
+var recordingDefinitions = False
+
 -- At most this many passes of `--fix`. Two checks whose fixes undo each other
 -- would otherwise rewrite a file for ever; past this many, they are reported
 -- as an internal error instead.
@@ -292,7 +297,8 @@ let fixPasses = 10
 -- What `--dump` can name, in the order the stages run. Its position is how far
 -- a compile has to go to print it.
 let stages = [
-	"decls", "classes", "types", "core", "mono", "opt", "ssa", "select", "listing", "positions",
+	"decls", "classes", "types", "definitions", "core", "mono", "opt", "ssa", "select", "listing",
+	"positions",
 ]
 
 -- Where `check` stops when no dump asks for more: lowering to Core, the last
@@ -1106,10 +1112,12 @@ fun compile(
 	if wants("decls") { dumpDecls(b, path) }
 	if wants("classes") { dumpClasses(b, path) }
 	write(String.drain(b))
+	recordingDefinitions = wants("definitions")
 	var at = Stopwatch.start()
 	let (checked, entry, groups) = checkSource(readOrDie(path))
 	at = lap("check", at)
 	if wants("types") { dumpTypes(b, checked, entry) }
+	if wants("definitions") { dumpDefinitions(b, checked, groups) }
 	-- Written at once, so that a program the later stages refuse still lists
 	-- the types it was given.
 	if let Some(format) = typesFormat { write(listTypes(format, checked, groups)) }
@@ -1569,10 +1577,11 @@ fun loadSource(source : Source) -> (Vec (Vec Modules.Module), Modules.Module, Bi
 	let libraryOwn = linting && buildsLibrary(source.name, library)
 	let operators = Resolve.operators(loader.order, Resolve.arities(loader.order))
 	let binders = Binders.newTable()
+	if recordingDefinitions { Definitions.record(binders.definitions) }
 	Resolve.declare(loader.order, binders)
 	let checking = checkingBinders()
 	for m in loader.order {
-		Resolve.program(m.scope, m.program, operators, binders)
+		Resolve.program(m, operators, binders)
 		-- Resolution goes on to every module past an error, so that all of
 		-- them report. Desugaring does not: it reads what resolution
 		-- recorded, and a reported error left a gap there.
@@ -1684,6 +1693,67 @@ fun dumpTypes(b : String.Builder, checked : Checked, entry : Modules.Module) -> 
 	for (name, _, scheme) in signatures(entry, checked.env, checked.classes, checked.binders) {
 		String.push(b, name + " : " + Ty.showScheme(scheme) + "\n")
 	}
+}
+
+-- Every name the program's own modules write, with the declaration it means:
+-- a line `FILE:L:C-L:C NAME -> FILE:L:C-L:C` each, in order of file and
+-- position, where each range ends before its second position. A use at a
+-- punned field ends in ` (pun)`. A declaration in the library is named by its
+-- path under the library, after `<lib>/`, and the text at its span in place
+-- of the position, so that an edit to the library moves no line of the dump
+-- that does not name what was edited.
+fun dumpDefinitions(
+	b : String.Builder,
+	checked : Checked,
+	groups : Vec (Vec Modules.Module),
+) -> Unit {
+	let modules = []
+	let own = Set.new()
+	let texts = Map.new()
+	for group in groups {
+		for m in group {
+			Vec.push(modules, m)
+			Map.put(texts, m.file, m.text)
+			if !m.library { Set.add(own, m.file) }
+		}
+	}
+	let found = Vec.filter(
+		Resolve.definitions(checked.binders, modules),
+		fun(d) = Set.contains(own, d.span.file),
+	)
+	let library = libRoot() + "/"
+	let at = fun(s : Source.Span) = "${s.file}:${s.line}:${s.col}-${s.endLine}:${s.endCol}"
+	let declared = fun(s : Source.Span) = match String.stripPrefix(s.file, library) {
+		None -> at(s)
+		Some(rest) -> if Source.isEmpty(s) {
+			"<lib>/" + rest
+		} else {
+			"<lib>/" + rest + " '" + textAt(Map.getOr(texts, s.file, ""), s) + "'"
+		}
+	}
+	let key = fun(d : Resolve.Definition) = (
+		d.span.file,
+		d.span.line,
+		d.span.col,
+		d.span.endCol,
+		d.declared.file,
+		d.declared.line,
+		d.declared.col,
+	)
+	for d in Vec.sortByKey(found, key) {
+		let pun = if d.pun { " (pun)" } else { "" }
+		String.push(b, at(d.span) + " " + d.name + " -> " + declared(d.declared) + pun + "\n")
+	}
+}
+
+-- The text of `text` at `s`, a span on one line.
+fun textAt(text : String, s : Source.Span) -> String {
+	let lines = String.lines(text)
+	if s.line < 1 || s.line > len(lines) { return "" }
+	let chars = String.toCodePoints(lines[s.line - 1])
+	let from = min(s.col - 1, len(chars))
+	let to = min(max(s.endCol - 1, from), len(chars))
+	String.fromCodePoints(Array.slice(chars, from, to))
 }
 
 -- What `--types` writes: the inferred type of each top-level binding and

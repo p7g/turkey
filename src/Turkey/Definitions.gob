@@ -1,0 +1,123 @@
+export (Table(..), Use(..), Target(..), newTable, record)
+
+--- For each name a program writes, the declaration it means: what
+--- go-to-definition reads, and what find-references and rename read inverted.
+---
+--- `Turkey.Resolve` fills the table while it resolves, and only while
+--- `recording` is set. The table is the binder table's, so it lives as long as
+--- the compile does, and a stage after resolution may add uses to it too,
+--- under the same test of `recording`. `uses` only grows, and
+--- `Turkey.Resolve.definitions` reads it, as pairs of spans, without changing
+--- it, so it can be read after any stage. A compile that does not record pays
+--- a test per name and per record field in `Turkey.Resolve`, and the parser's
+--- maps of the spans of names and field labels, an entry per named type,
+--- constructor pattern and record field, which `Turkey.Resolve` drops once it
+--- has walked a module.
+---
+--- A target is a declaration, and never another use, with one exception: an
+--- import's alias, `import M as S`, declares the qualifier `S`, which every
+--- `S.x` means, and is itself a use of `M`'s file. A qualifier no alias
+--- declares, such as `M` after `import M`, means the module's file directly.
+--- A new name an import gives, `import M (x as y)`, is a declaration only:
+--- every `y` in the importing module means it, and the `x` beside it means
+--- `x`'s declaration. A module that imports `y` in turn, through the first
+--- one's exports, means `x`'s declaration: only the module that writes the
+--- rename sees its site.
+---
+--- A span may carry more than one use. A punned field, `C { x }`, is one name
+--- that means both the field `x` and the variable `x`; every use at a punned
+--- field is marked `pun`, in an expression and in a pattern alike. In a
+--- pattern the variable's side is a binding, not a use, so only the field's
+--- use is recorded, at the variable's own declaration. A rename must
+--- therefore check for a pun-marked use both at each use it rewrites and at
+--- the declaration span itself, and write each pun out as `x = y` instead of
+--- rewriting the text in place.
+---
+--- A use is keyed by its span, not by a node id, because several of the names
+--- it covers have no node of their own: the qualifier of `Vec.push`, the label
+--- of a record field, the class of an `instance`.
+---
+--- A use records what it means as resolution decides it, and the declarations
+--- record where their names are written, separately. A use may come before the
+--- declaration it means, in its own module or in another module of the same
+--- cycle, so its declaration's span is looked up only when the table is read.
+---
+--- Every span is a name alone. A use's covers the name as written; a
+--- declaration's covers the declared name, not the declaration around it.
+---
+--- Resolution leaves out the names whose meaning needs types: the field a
+--- read `x.f` reads, the function a method call `x.f()` calls, and the
+--- instance that a use of a class method selects. Each depends on the type of
+--- a value, which only type checking knows; a stage after it can add them.
+---
+--- Every use is a definition: its target is the declaration the name means.
+--- Another relation, such as the instance a class method's use selects, would
+--- be a field of `Use` that is a definition unless set. A dump that marks only
+--- the other relations prints every line it prints now unchanged.
+
+import Turkey.Source (Span)
+
+--- What a use means.
+type Target
+	--- The term binder with this id in `Turkey.Binders`: a local, a parameter,
+	--- a top-level binding, a class method or a `foreign` definition.
+	= ToBinder(Int)
+	--- The type, alias or associated type with this internal name.
+	| ToType(String)
+	--- The constructor with this internal name.
+	| ToConstructor(String)
+	--- The class with this internal name.
+	| ToClass(String)
+	--- The field with this label of the constructor with this internal name.
+	| ToField(String, String)
+	--- The operator whose `infix` declaration has this internal name, `M#<>`.
+	| ToOperator(String)
+	--- The declaration whose name is written at this span: a type variable's,
+	--- or the start of a module's file.
+	| ToSpan(Span)
+
+--- One name as the program writes it, and what it means. `pun` is set for
+--- a use at a punned field.
+type Use = Use {
+	span    : Span
+	name    : String
+	target  : Target
+	var pun : Bool
+}
+
+--- The uses one compile has recorded, and where the declarations they mean
+--- have their names written.
+type Table = Table {
+	--- Whether resolution records anything.
+	var recording : Bool
+	uses          : Vec Use
+	--- Where each declaration's name is written, by internal name in its own
+	--- namespace. A field is keyed by its constructor's internal name, a
+	--- space, and its label.
+	types        : Map String Span
+	constructors : Map String Span
+	classes      : Map String Span
+	fields       : Map String Span
+	operators    : Map String Span
+	--- Where the name of each binder whose own span is its whole declaration
+	--- is written: a `fun`, a class method, a `foreign` definition. Every
+	--- other binder's span is its name already.
+	binders : Map Int Span
+}
+
+--- Returns an empty table that records nothing.
+fun newTable() -> Table = Table {
+	recording    = False
+	uses         = []
+	types        = Map.new()
+	constructors = Map.new()
+	classes      = Map.new()
+	fields       = Map.new()
+	operators    = Map.new()
+	binders      = Map.new()
+}
+
+--- Makes resolution record into `t` from now on.
+fun record(t : Table) -> Unit {
+	t.recording = True
+}

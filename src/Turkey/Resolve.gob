@@ -113,9 +113,9 @@ type R = R {
 	-- `qualifierSites` finds them. Empty unless `defs` is recording.
 	var qualifierSites : Map String (Vec (String, Span))
 	-- Where each name the module's import lists bring under another name,
-	-- `x as y`, writes that name, by the name. Empty unless `defs` is
-	-- recording.
-	var renames : Map String Span
+	-- `x as y`, writes that name, by the name, as `renameSites` finds them.
+	-- Empty unless `defs` is recording.
+	var renames : Map String (Vec Rename)
 	-- The name the module is loaded under, which begins the internal name of
 	-- each of its declarations.
 	moduleName : String
@@ -141,7 +141,7 @@ fun program(m : Module, operators : Map String (Group, String), binders : Binder
 	}
 	if r.defs.recording {
 		r.qualifierSites = qualifierSites(m)
-		r.renames = renameSites(p)
+		r.renames = renameSites(m)
 	}
 	-- Each top-level declaration is a unit of diagnostics (`Diag.beginUnit`):
 	-- one undeclared operator in a chain is reported once, not again as a
@@ -1265,13 +1265,12 @@ fun noteName(r : R, outer : Span, written : String, target : Target, internal : 
 -- reads, and its last component the declaration.
 fun noteWritten(r : R, where : Span, written : String, target : Target, internal : String) -> Unit {
 	-- A name an import brings under another name means where the import
-	-- writes that name, unless the module declares the name itself. What the
-	-- name means may be declared under the same name elsewhere, and reach
-	-- here through another module's rename, so only the declaring module
-	-- tells the two apart.
-	if let Some(at) = Map.get(r.renames, written) {
-		if Prelude.moduleOf(internal) != Some(r.moduleName) {
-			return note(r, where, written, ToSpan(at))
+	-- writes that name. The new name is a spelling, which a declaration of
+	-- another namespace, or the module's own, may share, so a site applies
+	-- only to the declaration it renames.
+	for rename in Map.getOr(r.renames, written, []) {
+		if rename.space == spaceOf(target) && rename.internal == internal {
+			return note(r, where, written, ToSpan(rename.at))
 		}
 	}
 	let Some((qualifier, means)) = qualifierOf(r, written, internal) else {
@@ -1380,29 +1379,69 @@ fun qualifierSites(m : Module) -> Map String (Vec (String, Span)) {
 
 -- The modules that the qualifier `q` in the exports of the module `from`,
 -- one that `m` imports, reads.
-fun qualifiedModules(m : Module, from : String, q : String) -> Vec Module {
-	for found in Modules.reachable(m.scope) {
-		if found.name == from { return Map.getOr(found.exports.qualifiers, q, []) }
+fun qualifiedModules(m : Module, from : String, q : String) -> Vec Module =
+	match exportsOf(m, from) {
+		Some(exports) -> Map.getOr(exports.qualifiers, q, [])
+		None          -> []
 	}
-	[]
+
+-- One declaration an import brings under another name: the namespace it is
+-- in, by its index in `Modules.spaces`, its internal name, and where the new
+-- name is written.
+type Rename = Rename {
+	space    : Int
+	internal : String
+	at       : Span
 }
 
--- Where each name that `p`'s import lists bring under another name, `x as
--- y`, writes the new name, by the new name.
-fun renameSites(p : Program) -> Map String Span {
+-- Where each name that `m`'s import lists bring under another name, `x as
+-- y`, writes the new name, by the new name, with what it renames: every
+-- declaration the imported module exports as `x`, one per namespace.
+fun renameSites(m : Module) -> Map String (Vec Rename) {
 	let out = Map.new()
-	for imp in p.imports {
+	for imp in m.program.imports {
+		let from = Map.getOr(m.imported, imp.name, imp.name)
 		for entry in Option.unwrapOr(imp.items, []) {
 			if let (False, Some(to), Some(at)) = (
 				entry.item.qualifier,
 				entry.rename,
 				entry.renameSpan,
 			) {
-				if to != "_" { Map.put(out, to, at) }
+				if to == "_" { continue }
+				let Some(exports) = exportsOf(m, from) else { continue }
+				let spaces = Modules.spaces(exports)
+				for i in Int.range(0, len(spaces)) {
+					if let Some(internal) = Map.get(spaces[i], entry.item.name) {
+						let found = Rename { space = i, internal = internal, at = at }
+						match Map.get(out, to) {
+							Some(renames) -> Vec.push(renames, found)
+							None          -> Map.put(out, to, [found])
+						}
+					}
+				}
 			}
 		}
 	}
 	out
+}
+
+-- The exports of the module named `name`, one that `m` can reach.
+fun exportsOf(m : Module, name : String) -> Option Scope {
+	for found in Modules.reachable(m.scope) {
+		if found.name == name { return Some(found.exports) }
+	}
+	None
+}
+
+-- The index in `Modules.spaces` of the namespace `target` is in, or -1 for
+-- a target in none.
+fun spaceOf(target : Target) -> Int = match target {
+	ToBinder(_)               -> 0
+	ToType(_)                 -> 1
+	ToConstructor(_)          -> 2
+	ToClass(_)                -> 3
+	ToOperator(_)             -> 4
+	ToField(_, _) | ToSpan(_) -> -1
 }
 
 -- Records, for the field `label` of the constructor `con`, the use whose
@@ -1584,8 +1623,9 @@ fun listItem(
 	if item.qualifier {
 		let modules = Map.getOr(scope.qualifiers, item.name, [])
 		if len(modules) == 0 { return }
-		-- A `module` item must name one module, so its qualifier is
-		-- declared by one import at most.
+		-- A `module` item must name one module. Two imports of that one module
+		-- under one alias give its qualifier two sites, and the item means
+		-- the first.
 		let declared = Map.getOr(sites, item.name, [])
 		let means = if len(declared) > 0 {
 			declared[0].1

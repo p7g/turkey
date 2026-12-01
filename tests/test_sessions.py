@@ -1,0 +1,52 @@
+"""`src/Turkey/Diag.gob`: what one `Diag.withSession` reports, prints and
+cleans up does not reach another in the same process.
+
+`src/SessionCases.gob` runs several sessions one after another, one nested in
+another, and one whose tasks run on workers, and prints a line per fact it
+checks.
+"""
+
+from pathlib import Path
+
+from tests import lang
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DRIVER = REPO_ROOT / "src" / "SessionCases.gob"
+
+
+def test_sessions_are_independent(tmp_path: Path) -> None:
+    # Several workers, so that the tasks a session starts run on threads
+    # other than the one that bound it.
+    result = lang.run(
+        DRIVER, args=(str(tmp_path),), cwd=REPO_ROOT, env={"TURKEY_WORKERS": "8"}
+    )
+    assert result.code == 0, result.stderr
+    assert result.stdout.splitlines() == [
+        "first session counts its error: True",
+        "second session starts clean: True",
+        "second session has no error after printing: True",
+        "first session writes JSON: True",
+        "second session writes text: True",
+        "second session fails with 1 and no note: True",
+        "inner session starts clean: True",
+        "outer session keeps its count: True",
+        "outer session still writes text: True",
+        "every worker sees its session: True",
+    ]
+    # The second session prints its own warning and nothing the first
+    # reported.
+    assert result.stderr == "second.gob: warning: second session's warning\n"
+    # The last session's exit removes the file it named, and not the one an
+    # earlier session named.
+    assert (tmp_path / "earlier").exists()
+    assert not (tmp_path / "last").exists()
+
+
+def test_diag_outside_a_session_is_an_internal_error() -> None:
+    result = lang.run(DRIVER, args=("outside",), cwd=REPO_ROOT)
+    assert result.code == 1
+    assert result.stdout == ""
+    assert (
+        "panic: internal error: Turkey.Diag used outside 'withSession'"
+        in result.stderr
+    )

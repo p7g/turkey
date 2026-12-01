@@ -1,0 +1,110 @@
+-- An entry point in `src/`, beside `FreshCases.gob`: runs several
+-- `Diag.withSession`s in one process and prints what each sees of the
+-- others, one line per fact. Every line ends in `True` when sessions are
+-- independent.
+--
+-- With the argument `outside`, it calls `Diag` outside every session
+-- instead, which panics. With a directory as its argument, it ends by
+-- exiting through a session's `exit`, after naming one file in that
+-- directory for an earlier session to remove and one for the last.
+--
+-- `tests/test_sessions.py` runs it.
+
+import System.Env as Env
+import System.File as File
+import System.Parallel as Parallel
+import Turkey.Diag as Diag
+
+fun main() {
+	let args = Env.args()
+	if len(args) > 0 && args[0] == "outside" {
+		print("outside: ${Diag.hasErrors()}")
+		return
+	}
+	collectors()
+	formats()
+	statuses()
+	nesting()
+	workers()
+	if len(args) > 0 { leftovers(args[0]) }
+}
+
+fun say(fact : String, holds : Bool) -> Unit = print("${fact}: ${holds}")
+
+-- A session that reported an error leaves the next with nothing reported,
+-- and the next prints only its own diagnostics.
+fun collectors() -> Unit {
+	Diag.withSession(fun() {
+		Diag.report(Diag.whole("type error", "first session's error"))
+		Diag.report(Diag.warning("first session's warning"))
+		say("first session counts its error", Diag.hasErrors() && Diag.errorCount() == 1)
+	})
+	Diag.withSession(fun() {
+		say("second session starts clean", !Diag.hasErrors() && Diag.errorCount() == 0)
+		Diag.compiling("second.gob")
+		Diag.report(Diag.warning("second session's warning"))
+		-- Prints the second session's warning alone, to stderr, and returns,
+		-- since this session has no error.
+		Diag.stopOnErrors()
+		say("second session has no error after printing", !Diag.hasErrors())
+	})
+}
+
+-- `writeJSON` in one session does not reach the next.
+fun formats() -> Unit {
+	Diag.withSession(fun() {
+		Diag.writeJSON()
+		say("first session writes JSON", Diag.writingJSON())
+	})
+	Diag.withSession(fun() = say("second session writes text", !Diag.writingJSON()))
+}
+
+-- `failWith` in one session leaves the next failing with status 1.
+fun statuses() -> Unit {
+	Diag.withSession(fun() {
+		let _ = Diag.failWith(3, "first session's note\n")
+	})
+	Diag.withSession(fun() {
+		let (status, note) = Diag.failWith(1, "")
+		say("second session fails with 1 and no note", status == 1 && note == "")
+	})
+}
+
+-- A nested session starts clean, and the outer one is as it was after it.
+fun nesting() -> Unit {
+	Diag.withSession(fun() {
+		Diag.report(Diag.whole("type error", "outer session's error"))
+		Diag.withSession(fun() {
+			say("inner session starts clean", !Diag.hasErrors())
+			Diag.writeJSON()
+			Diag.report(Diag.whole("type error", "inner session's error"))
+			Diag.report(Diag.whole("type error", "inner session's second error"))
+		})
+		say("outer session keeps its count", Diag.errorCount() == 1)
+		say("outer session still writes text", !Diag.writingJSON())
+	})
+}
+
+-- Tasks started inside a session see it.
+fun workers() -> Unit {
+	Diag.withSession(fun() {
+		Diag.writeJSON()
+		let seen = Parallel.map(Array.filled(64, ()), fun(_) = Diag.writingJSON())
+		say("every worker sees its session", Iter.all(seen, fun(json) = json))
+	})
+}
+
+-- Names `earlier` for the first session to remove and `last` for the second,
+-- and exits through the second. Only `last` is removed.
+fun leftovers(directory : String) -> Unit {
+	let earlier = directory + "/earlier"
+	let last = directory + "/last"
+	for path in [earlier, last] {
+		if let Left(e) = File.writeText(path, "") { error(Error.describe(e)) }
+	}
+	Diag.withSession(fun() = Diag.removeOnExit(earlier))
+	Diag.withSession(fun() {
+		Diag.removeOnExit(last)
+		Diag.exit(0)
+	})
+}

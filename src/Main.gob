@@ -37,6 +37,7 @@ import Time.Duration (Duration)
 import Time.Duration as Duration
 import Time.Stopwatch as Stopwatch
 import Turkey.Diag as Diag
+import Turkey.Frontend (..)
 import Turkey.MethodCalls as MethodCalls
 import Turkey.Format as Format
 import Turkey.Format (Outcome(..))
@@ -49,20 +50,15 @@ import Turkey.Resolve as Resolve
 import Turkey.Binders as Binders
 import Turkey.Prelude as Prelude
 import Turkey.Demangle as Demangle
-import Turkey.Desugar as Desugar
 import Turkey.Types as Ty
-import Turkey.Types (TFun, TCon, TVar)
 import Turkey.Decls as Decls
 import Turkey.Definitions as Definitions
 import Turkey.Classes as Classes
 import Turkey.Solved as Solved
 import Turkey.Constraints as Constraints
 import Turkey.Typed as Typed
-import Turkey.PrimTypes as PrimTypes
-import Turkey.Prims as Prims
 import Turkey.Inert as Inert
 import Turkey.Infer as Infer
-import Turkey.Evidence as Evidence
 import Turkey.Core as Core
 import Turkey.Lower as Lower
 import Turkey.Coretc as Coretc
@@ -112,15 +108,11 @@ import Turkey.Ast (
 	Program(..),
 	Decl(..),
 	Stmt(..),
-	StmtKind(..),
 	FunDecl(..),
 	ClassDecl(..),
 	ForeignLibrary(..),
 	LibraryKind(..),
-	TypeKind(..),
 	Pat(..),
-	PatKind(..),
-	varPatterns,
 	unparsed,
 )
 import Turkey.JSON as ScriptJSON
@@ -219,39 +211,6 @@ fun relativeToWorking(path : String) -> String = match Env.currentDirectory() {
 	None -> path
 }
 
--- What the command line chose, for every file of this run. The driver hands
--- it to each stage that reads it rather than keeping it in globals, so that
--- one process can run compiles with different settings.
-type Settings = Settings {
-	-- What `--target` chose.
-	target : Target.Target
-	-- What the other flags did (`Turkey.Build`).
-	build : Build.Build
-	-- `--timings`: how long each phase took, and how the backend's time is
-	-- spread over functions, on stderr. What a decision about parallel or
-	-- incremental compilation needs to know first: which phases are worth
-	-- splitting, and whether the work in them is even enough to split.
-	timings : Bool
-	-- How much debug information `build` writes (`Debug`). The code is the
-	-- same at every level; only the items `Turkey.Emit` and `Turkey.Dwarf`
-	-- add, none of which has a byte in the code, tell the builds apart.
-	debug : Debug
-	-- Whether this compile runs the checks: `check` and `build` do, and `doc`
-	-- does not.
-	linting : Bool
-	-- The format `--types` asked for, or None when it was not given.
-	typesFormat : Option TypesFormat
-	-- What `--allow`, `--warn`, `--deny` and `--deny-warnings` chose.
-	levels : Lint.Levels
-	-- Whether resolution records what each name means, which only the
-	-- `definitions` dump reads.
-	recordingDefinitions : Bool
-	-- Whether this compile documents modules, as `doc` does. It loads every
-	-- file as an import of an entry it writes, so any module may have
-	-- statements at the top level.
-	documenting : Bool
-}
-
 -- The settings of a command that takes no compile flags: the host, a plain
 -- build, and no checks.
 let defaults = Settings {
@@ -265,13 +224,6 @@ let defaults = Settings {
 	recordingDefinitions = False
 	documenting          = False
 }
-
--- What `--debug` and `-g` ask for: nothing; the line table, each function's
--- name and range, and the calls inlined into it (`--debug=lines`), which is
--- what a profiler and a backtrace need; or that and each function's
--- variables, with their locations and types (`-g`, `--debug=full`), which is
--- what a debugger needs to show values.
-type Debug = NoDebug | Lines | Full
 
 -- Whether `build` writes any debug information.
 fun debugInfo(settings : Settings) -> Bool = match settings.debug {
@@ -320,10 +272,6 @@ fun millis(d : Duration) -> String {
 	Int.toString(tenths / 10) + "." + Int.toString(tenths % 10) + "ms"
 }
 
--- How `--types` lists the types of the program's top-level bindings
--- (`listTypes`): as text or as JSON.
-type TypesFormat = TypesText | TypesJSON
-
 -- At most this many passes of `--fix`. Two checks whose fixes undo each other
 -- would otherwise rewrite a file for ever; past this many, they are reported
 -- as an internal error instead.
@@ -361,7 +309,15 @@ type Pending = Pending { path : String, var partial : Option (String, File.File 
 -- entry file's name without its extension, whatever the output's.
 type Sink = Sink { to : Destination, format : Format, name : String }
 
-fun main() = Diag.withSession(fun() = Lint.withRun(run))
+fun main() = Diag.withSession(fun() = Lint.withRun(drive))
+
+-- Runs the command, and exits as the compile would have if it stopped: every
+-- stage returns once the compile has stopped, and this is where the process
+-- ends with the status the stop recorded.
+fun drive() -> Unit {
+	run()
+	Diag.exitIfStopped()
+}
 
 fun run() {
 	let p = Args.parser(Env.args())
@@ -495,6 +451,9 @@ fun run() {
 	for path in paths {
 		Diag.compiling(path)
 		if fixing { fix(settings, path) } else { compile(settings, b, path, dumps, listing, sink) }
+		-- A stopped compile has printed all it will, and the next file is not
+		-- compiled.
+		if Diag.stopped() { return }
 	}
 	write(String.build(b))
 	if let Some(Sink { to = ToAssembly(pending), .. }) = sink { finishAssembly(pending) }
@@ -766,6 +725,9 @@ fun formatFile(path : String, checking : Bool, unparsed : Int) -> Int {
 	Diag.compiling(path)
 	let source = readOrDie(path)
 	match Format.format(source, unparsed) {
+		-- Each file is a process of its own but on WASI, where the first file
+		-- that does not parse ends the program.
+		Unparsed -> Diag.exitStopped()
 		Refused(why) -> {
 			toStderr(path + ": internal error: the formatter refuses this file: " + why + "\n")
 			11
@@ -807,6 +769,7 @@ fun formatInput(name : String, checking : Bool) -> Unit {
 	}
 	let _ = Diag.failWith(3, "")
 	match Format.format(Source { name = name, text = text }, 2) {
+		Unparsed -> Diag.exitIfStopped()
 		Refused(why) -> {
 			toStderr(name + ": internal error: the formatter refuses this file: " + why + "\n")
 			Diag.exit(2)
@@ -962,7 +925,7 @@ fun doc(p : Args.Parser) -> Unit {
 	}
 	Diag.compiling(entry)
 	let source = Source { name = entry, text = String.build(imports) }
-	let (checked, _, groups) = checkSource(settings, source)
+	let Some((checked, _, groups)) = checkFile(settings, source) else { return }
 	let modules = []
 	let loaded = Map.new()
 	for group in groups {
@@ -1182,13 +1145,13 @@ fun compile(
 	}
 	if let Some(_) = sink { reach = len(stages) }
 	let through = fun(stage) = reach <= position(stage)
-	if wants("decls") { dumpDecls(settings, b, path) }
-	if wants("classes") { dumpClasses(settings, b, path) }
+	if wants("decls") && !dumpDecls(settings, b, path) { return }
+	if wants("classes") && !dumpClasses(settings, b, path) { return }
 	write(String.drain(b))
 	var at = Stopwatch.start()
 	-- Only this load records definitions: the dumps above discard theirs.
 	let checking = if wants("definitions") { withDefinitions(settings) } else { settings }
-	let (checked, entry, groups) = checkSource(checking, readOrDie(path))
+	let Some((checked, entry, groups)) = checkFile(checking, readOrDie(path)) else { return }
 	at = lap(settings, "check", at)
 	if wants("types") { dumpTypes(b, checked, entry) }
 	if wants("definitions") { dumpDefinitions(b, checked, groups) }
@@ -1197,7 +1160,7 @@ fun compile(
 	if let Some(format) = settings.typesFormat { write(listTypes(format, checked, groups)) }
 	let program = lowered(settings, checked)
 	at = lap(settings, "lower", at)
-	Lint.report(lint(checked))
+	if Lint.report(lint(checked)) { return }
 	at = lap(settings, "lint", at)
 	-- Nothing after the lint reads the type table or the typed statements,
 	-- which are much of the heap. Keep only what the later passes read, so
@@ -1554,15 +1517,6 @@ fun showCounts(counts : Map String Int, most : Int, b : String.Builder) -> Unit 
 	}
 }
 
--- Every finding of the checks on `checked`, the syntactic checks' among them.
--- Run after lowering, the last stage that can reject a program, since a
--- program that is rejected reports its errors and nothing else.
-fun lint(checked : Checked) -> Vec Lint.Reported {
-	let found = Lint.runTyped(Checks.registry, checked.types)
-	if Lint.checkingFixes() { Lint.checkOverlaps(found) }
-	found
-}
-
 -- `check --fix`: checks `path`, applies the mechanical fixes of what the
 -- checks found to the program's own modules, and checks again, until a pass
 -- finds nothing to fix. Then prints what is left, as `check` would.
@@ -1576,7 +1530,7 @@ fun fix(settings : Settings, path : String) -> Unit {
 	var pass = 0
 	loop {
 		Diag.resumeCollecting()
-		let (checked, _) = checkProgram(settings, path)
+		let Some((checked, _)) = checkProgram(settings, path) else { return }
 		let _ = lowered(settings, checked)
 		let found = lint(checked)
 		-- The pass that just checked clean keeps what the one before it wrote.
@@ -1592,7 +1546,7 @@ fun fix(settings : Settings, path : String) -> Unit {
 						+ "\n",
 				)
 			}
-			Lint.report(found)
+			let _ = Lint.report(found)
 			return
 		}
 		let names = fixNames(fixes)
@@ -1646,82 +1600,25 @@ fun position(stage : String) -> Int = match Array.indexOf(stages, stage) {
 	None    -> error("not a stage: " + stage)
 }
 
--- Every module of the program, loaded, resolved and desugared, in dependency
--- order. What every stage from here on starts from.
-fun loadResolved(settings : Settings, path : String) -> Vec Modules.Module {
-	let (groups, _, _) = loadProgram(settings, path)
-	let modules = Vec.new(8)
-	for group in groups {
-		for m in group { Vec.push(modules, m) }
-	}
-	modules
-}
-
 -- Every module of the program, a component of modules that import each other
 -- at a time, the entry among them, and the binder table resolution filled.
 -- The entry is in the last component to finish loading, since a component
 -- finishes after everything it imports, but saying so here beats relying on it
--- at every call site.
-fun loadProgram(settings : Settings, path : String) -> (
-	Vec (Vec Modules.Module),
-	Modules.Module,
-	Binders.Table,
-) =
-	loadSource(settings, readOrDie(path))
+-- at every call site. `None` once the compile has stopped.
+fun loadProgram(settings : Settings, path : String) -> Option Loaded {
+	let source = readOrDie(path)
+	let (loader, libraryOwn) = loaderFor(settings, source)
+	loadSource(settings, loader, libraryOwn, source)
+}
 
--- `loadProgram`, for an entry whose text is `source`, and whose modules are
--- looked for beside `source.name` and in the library.
-fun loadSource(settings : Settings, source : Source) -> (
-	Vec (Vec Modules.Module),
-	Modules.Module,
-	Binders.Table,
-) {
+-- A loader that looks for the modules of the program whose entry is `source`
+-- beside `source.name` and in the library, and whether the library is own
+-- code for this compile (`buildsLibrary`), as `loadSource` takes them.
+fun loaderFor(settings : Settings, source : Source) -> (Modules.Loader, Bool) {
 	let library = libRoot()
 	let loader = Modules.newLoader([directoryOf(source.name), library])
 	loader.statementsAnywhere = settings.documenting
-	let entry = Modules.loadEntry(loader, source, "Main")
-	-- An import that failed leaves its names out of scope, and resolving
-	-- against that scope would report every use of them again.
-	Diag.stopOnErrors()
-	Lint.begin(settings.levels)
-	let libraryOwn = settings.linting && buildsLibrary(source.name, library)
-	let operators = Resolve.operators(loader.order, Resolve.arities(loader.order))
-	let binders = Binders.newTable()
-	if settings.recordingDefinitions { Definitions.record(binders.definitions) }
-	Resolve.declare(loader.order, binders)
-	let checking = checkingBinders()
-	for m in loader.order {
-		Resolve.program(m, operators, binders)
-		-- Resolution goes on to every module past an error, so that all of
-		-- them report. Desugaring does not: it reads what resolution
-		-- recorded, and a reported error left a gap there.
-		-- Every module's directives are read, own code or not, since a
-		-- malformed one is an error wherever it is.
-		let directives = Directives.parse(
-			m.program.comments,
-			m.text,
-			Lint.unexpected(Checks.registry, _),
-		)
-		if !Diag.hasErrors() {
-			-- The syntactic checks see the module as written, which
-			-- desugaring rewrites in place.
-			if settings.linting && (!m.library || libraryOwn) {
-				let f = Lint.resolved(
-					m.file,
-					m.text,
-					m.program,
-					binders,
-					Modules.importUses(loader, m),
-				)
-				Lint.claim(f, directives)
-				Lint.runSyntactic(Checks.registry, f)
-			}
-			Desugar.program(m.program, m.scope, binders)
-			if checking { Binders.checkReferences(binders, m.program, m.file) }
-		}
-	}
-	Diag.stopOnErrors()
-	(loader.groups, entry, binders)
+	(loader, settings.linting && buildsLibrary(source.name, library))
 }
 
 -- Whether the library at `library` is own code for a compile of `entry`,
@@ -1740,40 +1637,34 @@ fun buildsLibrary(entry : String, library : String) -> Bool {
 	String.startsWith(real, root + "/") || String.startsWith(real, parentOf(root) + "/src/")
 }
 
--- Whether to check that resolution and desugaring recorded a binder for every
--- binding occurrence and reference. The test suite sets
--- `TURKEY_CHECK_BINDERS` for everything it compiles. Off otherwise, because
--- each check walks the whole program, and a gap the check finds turns a valid
--- program into an internal error.
-fun checkingBinders() -> Bool = match Env.get("TURKEY_CHECK_BINDERS") {
-	Some(_) -> True
-	None    -> False
-}
-
 -- The program's declaration table, and nothing after it: every type constructor
 -- with the kind inferred for it, every value constructor with the scheme it was
 -- generalized to. One table for the whole program, which is what makes the
--- two-modules-claim-one-short-name rule visible at all.
-fun dumpDecls(settings : Settings, b : String.Builder, path : String) -> Unit {
-	let (table, _) = registerTables(settings, path, False)
+-- two-modules-claim-one-short-name rule visible at all. `False` once the
+-- compile has stopped, with nothing written.
+fun dumpDecls(settings : Settings, b : String.Builder, path : String) -> Bool {
+	let Some((table, _)) = registerTables(settings, path, False) else { return False }
 	String.push(b, Decls.showDeclarations(table))
+	True
 }
 
 -- Everything before the first constraint is generated: types, constructors,
 -- classes, their methods' schemes, their families, and the instance table. One
--- pair of tables for the whole program.
-fun dumpClasses(settings : Settings, b : String.Builder, path : String) -> Unit {
-	let (_, classes) = registerTables(settings, path, True)
+-- pair of tables for the whole program. `False` once the compile has
+-- stopped, with nothing written.
+fun dumpClasses(settings : Settings, b : String.Builder, path : String) -> Bool {
+	let Some((_, classes)) = registerTables(settings, path, True) else { return False }
 	String.push(b, Classes.showClasses(classes))
+	True
 }
 
-fun registerTables(settings : Settings, path : String, withClasses : Bool) -> (
+fun registerTables(settings : Settings, path : String, withClasses : Bool) -> Option (
 	Decls.DeclTable,
 	Classes.ClassTable,
 ) {
 	let table = Decls.newDeclTable()
 	let classes = Classes.newClassTable(table)
-	let (groups, _, _) = loadProgram(settings, path)
+	let Some(Loaded { groups = groups, .. }) = loadProgram(settings, path) else { return None }
 	for group in groups {
 		let types = Vec.new(8)
 		let classDecls = Vec.new(4)
@@ -1791,9 +1682,9 @@ fun registerTables(settings : Settings, path : String, withClasses : Bool) -> (
 		}
 		Decls.registerAll(table, types)
 		if withClasses { Classes.registerAll(classes, classDecls, instDecls) }
-		Diag.stopOnErrors()
+		if Diag.stopsOnErrors() { return None }
 	}
-	(table, classes)
+	Some((table, classes))
 }
 
 -- The inferred type of each of the entry module's top-level bindings.
@@ -3347,25 +3238,6 @@ fun dumpSsa(
 	}
 }
 
--- What the whole front end leaves behind.
-type Checked = Checked {
-	decls       : Decls.DeclTable
-	var classes : Classes.ClassTable
-	env         : Constraints.Env
-	types       : Typed.TypeTable
-	-- Every module's top-level items, in evaluation order. A binding is always
-	-- initialized before anything that reads it, and the lowering keeps that
-	-- order because the running program depends on it.
-	ordered : Vec Stmt
-	-- The modules that came from the shipped library.
-	library : Set.Set String
-	-- Which binder each binding occurrence and reference means.
-	binders : Binders.Table
-	-- Every module's file, in the order the modules were loaded: what a
-	-- source position's file number counts.
-	files : Vec String
-}
-
 -- The front end's results that the passes after the lint read: `Checked`
 -- without the type table, the typed statements and the files.
 type Front = Front {
@@ -3384,557 +3256,20 @@ fun frontOf(checked : Checked) -> Front = Front {
 	binders = checked.binders
 }
 
-fun checkProgram(settings : Settings, path : String) -> (Checked, Modules.Module) {
-	let (checked, entry, _) = checkSource(settings, readOrDie(path))
-	(checked, entry)
+fun checkProgram(settings : Settings, path : String) -> Option (Checked, Modules.Module) {
+	let Some((checked, entry, _)) = checkFile(settings, readOrDie(path)) else { return None }
+	Some((checked, entry))
 }
 
--- `checkProgram`, for an entry whose text is `source`, and every module of
--- the program, a component at a time.
-fun checkSource(settings : Settings, source : Source) -> (
+-- `checkSource`, with the loader and the library's ownership `loaderFor`
+-- gives.
+fun checkFile(settings : Settings, source : Source) -> Option (
 	Checked,
 	Modules.Module,
 	Vec (Vec Modules.Module),
 ) {
-	Solved.resetDictNames()
-	let (groups, entry, binders) = loadSource(settings, source)
-	Diag.stopOnErrors()
-	let checked = Checked {
-		decls = Decls.newDeclTable()
-		classes = Classes.newClassTable(
-			Decls.newDeclTable(),
-		)
-		env     = initialEnv(binders)
-		types   = Typed.newTypeTable()
-		ordered = Vec.new(32)
-		library = Set.new()
-		binders = binders
-		files   = []
-	}
-	checked.classes = Classes.newClassTable(checked.decls)
-	let homes = methodHomes(groups, binders, checked.classes)
-	-- A component of modules is checked in one run: their bindings may use
-	-- each other, so they are inferred together.
-	for group in groups {
-		let programs = Vec.new(len(group))
-		let visibleByFile = Map.new()
-		for m in group {
-			Vec.push(checked.files, m.file)
-			if m.library { Set.add(checked.library, m.name) }
-			Vec.push(programs, (m.name, m.program))
-			Map.put(visibleByFile, m.file, visibleConstructors(m))
-		}
-		let g = Infer.newGenerator(
-			checked.decls,
-			checked.env,
-			checked.classes,
-			checked.types,
-			binders,
-		)
-		-- A constraint with no span has no module to go by, and is held to the
-		-- group's first; a group of one module has no other. Made before
-		-- generation, which derives the instances derive lists ask for, and
-		-- a derivation's context is the solver's to simplify.
-		let fallback = visibleConstructors(group[0])
-		let solver = Constraints.newSolver(
-			checked.decls,
-			checked.env,
-			checked.classes,
-			fun(where) = match where {
-				Some(sp) -> Map.getOr(visibleByFile, sp.file, fallback)
-				None     -> fallback
-			},
-		)
-		solver.homes = homes
-		let (items, constraint) = Infer.generate(g, programs)
-		-- The generator goes on past an error with a placeholder in its place,
-		-- which a constraint built around it would only report against again.
-		Diag.stopOnErrors()
-		Infer.solve(g, solver, constraint)
-		-- Exhaustiveness and evidence read the solved types, which an error
-		-- has left with a harmless answer in place of the real one.
-		Diag.stopOnErrors()
-		Infer.checkExhaustiveness(g)
-		Diag.stopOnErrors()
-		Evidence.run(checked.classes, solver.uses, g.instanceChecks)
-		for item in Infer.evaluationOrder(g, items) { Vec.push(checked.ordered, item) }
-		Diag.stopOnErrors()
-	}
-	if checkingBinders() { Binders.checkInferred(binders, source.name) }
-	checkMain(entry, checked.env, checked.classes)
-	Diag.stopOnErrors()
-	Diag.stopCollecting()
-	(checked, entry, groups)
-}
-
--- Where the method calls of a program find their functions
--- (`Turkey.MethodCalls`). The homes of the library's internal types are
--- worked out here, once, from what the public library modules export, so
--- that a type exported by two of them is reported whatever the program
--- calls.
-fun methodHomes(
-	groups : Vec (Vec Modules.Module),
-	binders : Binders.Table,
-	classes : Classes.ClassTable,
-) -> MethodCalls.Homes {
-	let byName = Map.new()
-	let byFile = Map.new()
-	-- Every type alias, by its internal name, and the head of what it stands
-	-- for.
-	let aliases : Map String String = Map.new()
-	for group in groups {
-		for m in group {
-			Map.put(byName, m.name, m)
-			Map.put(byFile, m.file, m)
-			for d in m.program.decls {
-				if let DType(t) = d {
-					if let Some(body) = t.alias {
-						if let TECon(head, _) = body.kind { Map.put(aliases, t.name, head) }
-					}
-				}
-			}
-		}
-	}
-	let internal = internalHomes(groups, aliases)
-	let caller = fun(where : Option Source.Span) = match where {
-		Some(sp) -> Map.get(byFile, sp.file)
-		None     -> None
-	}
-	MethodCalls.Homes {
-		home = fun(tycon) {
-			if let Some((owner, _)) = String.rsplitOnce(tycon, "#") {
-				if !MethodCalls.isInternal(owner) { return Right(owner) }
-			}
-			match Map.get(internal, tycon) {
-				Some(home) -> Right(home)
-				None       -> Left("no public module exports it")
-			}
-		}
-		lookup = fun(home, label, where) {
-			let m = match Map.get(byName, home) {
-				Some(m) -> m
-				None    -> return None
-			}
-			let own = Prelude.internal(home, label)
-			let target = match caller(where) {
-				Some(c) -> if c.name == home && Map.get(m.scope.values, label) == Some(own) {
-					Some(own)
-				} else {
-					Map.get(m.exports.values, label)
-				}
-				None -> Map.get(m.exports.values, label)
-			}
-			match target {
-				Some(t) -> match Binders.named(binders, t) {
-					Some(id) -> Some((t, id))
-					None     -> None
-				}
-				None -> None
-			}
-		}
-		declares = fun(home, label) = match Map.get(byName, home) {
-			Some(m) -> Map.get(m.scope.values, label) == Some(Prelude.internal(home, label))
-			None    -> False
-		}
-		elsewhere = fun(label, where) {
-			let out = Vec.new(1)
-			if let Some(c) = caller(where) {
-				for (q, modules) in Map.entries(c.scope.qualifiers) {
-					if Iter.any(modules, fun(other) = Map.contains(other.exports.values, label)) {
-						Vec.push(out, q + "." + label)
-					}
-				}
-			}
-			out
-		}
-		refer = fun(node, id) = Binders.record(binders, node, id)
-		classMethod = fun(label, where) {
-			let c = caller(where)?
-			-- Two classes' methods in scope under the name: the call cannot
-			-- choose, as a call by name cannot.
-			if let Some(targets) = Map.get(
-				Modules.conflictsIn(c.scope, Modules.ValueSpace),
-				label,
-			) {
-				let classesOf = Vec.filter(
-					Vec.map(targets, fun(t) = Classes.method(classes, t)),
-					Option.isSome,
-				)
-				if len(classesOf) > 1 {
-					let names = Vec.sort(
-						Vec.map(classesOf, fun(info) = match info {
-							Some(i) -> "'" + Ty.shortName(i.cls) + "'"
-							None    -> ""
-						}),
-					)
-					return Some(
-						Left(
-							"'"
-								+ label
-								+ "' is a method of both "
-								+ String.join(names, " and ")
-								+ "; call it by its class's qualified name",
-						),
-					)
-				}
-			}
-			let target = Map.get(c.scope.values, label)?
-			let info = match Classes.method(classes, target) {
-				Some(info) -> info
-				-- A function of the name hides a class method of it that an
-				-- import brings, as it does from a call by name.
-				None ->
-					if Iter.any(
-						Modules.reachable(c.scope),
-						fun(other) = match Map.get(other.exports.values, label) {
-							Some(t) -> Option.isSome(Classes.method(classes, t))
-							None    -> False
-						},
-					) {
-						let whose = match String.rsplitOnce(target, "#") {
-							Some((owner, _)) -> if owner == c.name {
-								"this module's '" + label + "'"
-							} else {
-								"the imported '" + owner + "." + label + "'"
-							}
-							None -> "'" + label + "'"
-						}
-						return Some(
-							Left(
-								"cannot call the class method '"
-									+ label
-									+ "': "
-									+ whose
-									+ " hides it, as it does from a call by name",
-							),
-						)
-					} else {
-						return None
-					}
-			}
-			if !hasReceiver(info) {
-				let why = if parameterCount(info) == 0 {
-					"it has no parameters"
-				} else {
-					"its first parameter's type is not headed by the class's type variable"
-				}
-				return Some(
-					Left(
-						"the method '"
-							+ label
-							+ "' of class '"
-							+ Ty.shortName(info.cls)
-							+ "' has no receiver: "
-							+ why
-							+ ", so it cannot be called with '.'",
-					),
-				)
-			}
-			let id = Binders.named(binders, target)?
-			Some(Right((target, id)))
-		}
-		spelling = fun(home, label, where) {
-			if let Some(c) = caller(where) {
-				if c.name == home { return label }
-				for (q, modules) in Map.entries(c.scope.qualifiers) {
-					if Iter.any(modules, fun(other) = other.name == home) { return q + "." + label }
-				}
-			}
-			home + "." + label
-		}
-	}
-}
-
--- Returns how many parameters the class method `info` takes.
-fun parameterCount(info : Classes.MethodInfo) -> Int = match Ty.prune(info.scheme.body) {
-	TFun(params, _) -> len(params)
-	_               -> 0
-}
-
--- Returns whether the class method `info` has a receiver: a first parameter
--- whose type is headed by the class's type variable, which a method call's
--- receiver is then of. `show(a)` and `map(f a, ...)` have one; `pure(a)` and
--- `zero()` do not.
-fun hasReceiver(info : Classes.MethodInfo) -> Bool {
-	let TFun(params, _) = Ty.prune(info.scheme.body) else { return False }
-	if len(params) == 0 { return False }
-	match Ty.spine(Ty.prune(params[0])).0 {
-		TVar(v) -> v.id == info.classVar.id
-		_       -> False
-	}
-}
-
--- The home of each type internal to the library that a public library
--- module exports, by itself or through an alias of it, and has from no other
--- public module: that module. Reports a type that two of them export so,
--- since a type has one home.
-fun internalHomes(
-	groups : Vec (Vec Modules.Module),
-	aliases : Map String String,
-) -> Map String String {
-	let byName = Map.new()
-	for group in groups {
-		for m in group { Map.put(byName, m.name, m) }
-	}
-	let isPublic = fun(m : Modules.Module) = m.library && !MethodCalls.isInternal(m.name)
-	-- Each exporter of each internal type, and whether it has the type from
-	-- another public module and so only passes it on, as `Net.HTTP` does its
-	-- parts'.
-	let exporters : Map String (Vec (String, Bool)) = Map.new()
-	for group in groups {
-		for m in group {
-			if !isPublic(m) { continue }
-			for target in Map.values(m.exports.types) {
-				let head = aliasHead(aliases, target)
-				let isInternal = match String.rsplitOnce(head, "#") {
-					Some((owner, _)) -> MethodCalls.isInternal(owner)
-					None             -> True
-				}
-				if !isInternal { continue }
-				let passedOn =
-					Iter.any(Map.values(m.imported), fun(name) = match Map.get(byName, name) {
-						Some(other) -> isPublic(other)
-							&& Iter.any(
-								Map.values(other.exports.types),
-								fun(t) = aliasHead(aliases, t) == head,
-							)
-						None -> False
-					})
-				let entry = (m.name, passedOn)
-				match Map.get(exporters, head) {
-					Some(found) -> if !Iter.any(found, fun((n, _)) = n == m.name) {
-						Vec.push(found, entry)
-					}
-					None -> Map.put(exporters, head, [entry])
-				}
-			}
-		}
-	}
-	let out = Map.new()
-	for (tycon, found) in Map.entries(exporters) {
-		let origins = Vec.filter(found, fun((_, passedOn)) = !passedOn)
-		if len(origins) == 1 {
-			Map.put(out, tycon, origins[0].0)
-		} else {
-			-- None at all is public modules passing the type to each other.
-			let named = if len(origins) == 0 { found } else { origins }
-			Ty.typeError(
-				"the library type '"
-					+ Ty.shortName(tycon)
-					+ "' is exported by "
-					+ String.join(
-						Vec.map(Vec.sort(Vec.map(named, fun((n, _)) = n)), fun(n) = "'" + n + "'"),
-						" and ",
-					)
-					+ (if len(origins) == 0 { ", each from the other" } else { "" })
-					+ "; a type internal to the library can have only one public module",
-				None,
-			)
-		}
-	}
-	out
-}
-
--- The type constructor the type named `name` is, through any aliases.
-fun aliasHead(aliases : Map String String, name : String) -> String {
-	var at = name
-	for _ in Int.range(0, 16) {
-		match Map.get(aliases, at) {
-			Some(next) -> { at = next }
-			None       -> return at
-		}
-	}
-	at
-}
-
--- The value constructors a module's scope can name, ambiguous ones included.
-fun visibleConstructors(m : Modules.Module) -> Set.Set String {
-	let out = Set.new()
-	for (_, target) in Map.entries(m.scope.cons) { Set.add(out, target) }
-	for other in Modules.reachable(m.scope) {
-		for (_, target) in Map.entries(other.exports.cons) { Set.add(out, target) }
-	}
-	for (_, targets) in Map.entries(Modules.conflictsIn(m.scope, Modules.ConstructorSpace)) {
-		for target in targets { Set.add(out, target) }
-	}
-	out
-}
-
--- `main`, if the entry module defines one, is declared with `fun` and is
--- `fun() -> Unit`. The program calls only a `main` declared with `fun`, so
--- one bound with `let` would be skipped without a word.
---
--- Checked on the scheme once inference is done, so a `main` that generalized is
--- refused with the type it was given. Without this a `main` returning a value
--- runs and drops it, and one taking a parameter reaches the backend and crashes
--- it -- both of which a reader is entitled to hear about as a type error.
-fun checkMain(entry : Modules.Module, env : Constraints.Env, classes : Classes.ClassTable) -> Unit {
-	for item in entry.program.decls {
-		if let DStmt(s) = item {
-			for (name, span) in bindingNames(s) {
-				if name == Prelude.internal(entry.name, "main") {
-					if !isFun(s) {
-						Diag.report(
-							Diag.at(
-								"type error",
-								"'main' is the entry point and must be declared with 'fun'",
-								span,
-							),
-						)
-						continue
-					}
-					if let Some(binding) = Constraints.lookup_(env, name) {
-						let scheme = reduced(classes, binding.scheme)
-						if !isEntryType(scheme) {
-							Diag.report(
-								Diag.at(
-									"type error",
-									"'main' has type '"
-										+ Ty.showScheme(scheme)
-										+ "', and the entry point must have type "
-										+ "'fun() -> Unit'",
-									s.span,
-								),
-							)
-						}
-					}
-				}
-			}
-		}
-	}
-}
-
-fun isFun(s : Stmt) -> Bool = if let SFun(_) = s.kind { True } else { False }
-
--- The entry module's `main`, by the name the backend calls it by: the `fun`
--- the entry declares, and not a `main` it imports.
-fun entryMain(entry : Modules.Module) -> Option String {
-	let own = Prelude.internal(entry.name, "main")
-	for item in entry.program.decls {
-		if let DStmt(s) = item {
-			if let SFun(_) = s.kind {
-				for (name, _) in bindingNames(s) {
-					if name == own { return Some(own) }
-				}
-			}
-		}
-	}
-	None
-}
-
--- Instantiable at `fun() -> Unit` is what is asked: a `main` that only panics
--- is `forall a. fun() -> a`, and is a `main`.
-fun isEntryType(scheme : Ty.Scheme) -> Bool {
-	if len(scheme.preds) > 0 { return False }
-	match Ty.prune(scheme.body) {
-		TFun(params, ret) -> len(params) == 0
-			&& match Ty.prune(ret) {
-				TCon(c) -> c.name == "Unit"
-				TVar(_) -> True
-				_       -> False
-			}
-		_ -> False
-	}
-}
-
--- The environment every module is checked in. What a module may *write* is
--- settled by its scope one stage earlier, so this holds every primitive for
--- everybody.
-fun initialEnv(binders : Binders.Table) -> Constraints.Env {
-	let env = Constraints.newEnv()
-	for b in Prims.all {
-		let name = Prims.spelling(b)
-		let id = match Binders.named(binders, name) {
-			Some(id) -> id
-			None     -> die("internal error: the primitive '" + name + "' has no binder")
-		}
-		Constraints.define(env, id, name, Constraints.Binding {
-			scheme  = PrimTypes.spellingScheme(b)
-			mutable = False
-		})
-	}
-	env
-}
-
--- A scheme with its family applications reduced at every level.
---
--- A field access has the type `Field.n r`, and once `r` is a known record that
--- family *is* the field's type. The solver reduces at the head, which is all
--- unification compares; a signature is read whole, and a monomorphic binding
--- never passes through generalization at all, so the reduction that a reader
--- needs happens here.
-fun reduced(classes : Classes.ClassTable, scheme : Ty.Scheme) -> Ty.Scheme {
-	let instances = Inert.empty(classes)
-	let preds = Vec.new(len(scheme.preds))
-	for p in scheme.preds {
-		Vec.push(preds, Ty.pred(p.name, Array.map(p.args, Inert.rewrite(instances, _))))
-	}
-	let out = Ty.Scheme {
-		quantified = scheme.quantified
-		body       = Inert.rewrite(instances, scheme.body)
-		preds      = preds
-	}
-	out
-}
-
--- The bindings and class methods `m` declares at the top level, in the order
--- it declares them, each with where it is declared and its scheme. Each is
--- under the name its author wrote rather than the qualified one resolution
--- gave it: the module a name came from is not news to the person who wrote
--- the file. A `fun` or a method is where its declaration starts, and a
--- variable a `let` or `var` pattern binds is where the pattern writes it.
-fun signatures(
-	m : Modules.Module,
-	env : Constraints.Env,
-	classes : Classes.ClassTable,
-	binders : Binders.Table,
-) -> Vec (String, Source.Span, Ty.Scheme) {
-	let out = Vec.new(16)
-	for item in m.program.decls {
-		match item {
-			-- A method's scheme is stated by its class rather than inferred, but
-			-- it is still the thing a reader wants to see, and the class
-			-- variable's discovered kind shows up nowhere else.
-			DClass(c) -> {
-				if let Some(info) = Map.get(classes.classes, c.name) {
-					for meth in c.methods {
-						if let Some(mi) = Map.get(info.methods, meth.name) {
-							Vec.push(out, (Classes.surfaceMember(meth.name), meth.span, mi.scheme))
-						}
-					}
-				}
-			}
-			DStmt(s) -> for (name, span) in bindingNames(s) {
-				if let Some(binding) = Constraints.lookup_(env, name) {
-					let written = match Binders.named(binders, name) {
-						Some(id) -> Binders.binderAt(binders, id).name
-						None     -> name
-					}
-					Vec.push(out, (written, span, reduced(classes, binding.scheme)))
-				}
-			}
-			DError(where) -> unparsed("a declaration", "the signature listing", where)
-			_             -> {}
-		}
-	}
-	out
-}
-
--- The names a top-level statement binds, each with where it is declared; a
--- pattern's are sorted by name.
-fun bindingNames(s : Stmt) -> Vec (String, Source.Span) = match s.kind {
-	SFun(d)      -> [(d.name, d.span)]
-	SLet(pat, _) -> variablesOf(pat)
-	SVar(pat, _) -> variablesOf(pat)
-	_            -> []
-}
-
-fun variablesOf(pat : Pat) -> Vec (String, Source.Span) {
-	let out = Vec.new(4)
-	for v in varPatterns(pat) {
-		if let PVar(name) = v.kind { Vec.push(out, (name, v.span)) }
-	}
-	Vec.sortByKey(out, _.0)
+	let (loader, libraryOwn) = loaderFor(settings, source)
+	checkSource(settings, loader, libraryOwn, source)
 }
 
 -- The directory a path is in, as a search root. A path with no separator is in

@@ -546,15 +546,16 @@ fun collect(lint : Run, c : Check, found : Vec Finding, into : Vec Reported) -> 
 
 -- -- reporting ----------------------------------------------------------------------
 
---- Prints every finding of `found` not at `Allow` to stderr, in source order,
---- then, when printing text, `countLine`'s line if there were any. Exits
---- with status 1 if any was at `Deny`, and returns otherwise.
-fun report(found : Vec Reported) -> Unit {
+--- Prints every finding of `found` not at `Allow`, in source order, then,
+--- when printing text, `countLine`'s line if there were any, as
+--- `Diag.reportFindings` prints them. Stops the compile with status 1 if any
+--- was at `Deny`, and returns whether the compile has stopped.
+fun report(found : Vec Reported) -> Bool {
 	let shown = Vec.filter(found, fun(r) = match r.level {
 		Allow -> False
 		_     -> True
 	})
-	if len(shown) == 0 { return }
+	if len(shown) == 0 { return Diag.stopped() }
 	-- Sorted by place, and stably, so two findings at one place keep the
 	-- order of the registry.
 	let ordered = Vec.sortByKey(shown, fun(r) {
@@ -563,7 +564,7 @@ fun report(found : Vec Reported) -> Unit {
 	})
 	var warnings = 0
 	var errors = 0
-	let out = String.builder()
+	let out = Vec.new(len(ordered))
 	for r in ordered {
 		let d = match r.level {
 			Deny -> {
@@ -575,13 +576,12 @@ fun report(found : Vec Reported) -> Unit {
 				Diag.warningAt(r.finding.message, r.finding.span)
 			}
 		}
-		String.push(out, Diag.shown(Diag.coded(d, r.check), r.finding.span.file))
+		Vec.push(out, Diag.Printed { diag = Diag.coded(d, r.check), file = r.finding.span.file })
 	}
 	-- A JSON reader counts the objects, and a line that is not one would
 	-- only have to be skipped.
-	if !Diag.writingJSON() { String.push(out, countLine(errors, warnings) + "\n") }
-	let _ = IO.writeText(IO.stderr(), String.build(out))
-	if errors > 0 { Diag.exit(1) }
+	let summary = if Diag.writingJSON() { "" } else { countLine(errors, warnings) + "\n" }
+	Diag.reportFindings(out, summary, errors > 0)
 }
 
 --- Returns the line that ends a compile's findings: `2 warnings`, `1 error`,

@@ -28,7 +28,13 @@ import Turkey.Diag as Diag
 import Turkey.Modules as Modules
 import Turkey.Source (Source(..))
 
-fun main() {
+-- One compile's session: a stopped load ends the process as `turkey` does.
+fun main() = Diag.withSession(fun() {
+    run()
+    Diag.exitIfStopped()
+})
+
+fun run() {
     let args = Env.args()
     let mode = args[0]
     let root = args[1]
@@ -91,7 +97,9 @@ fun main() {
         "samepath" -> {
             let _ = Modules.openDocument(l, "file://" + root + "/Main.gob", "this is not a program")
             let text = "fun main() = print(1)\\n"
-            let m = Modules.loadEntry(l, Source { name = root + "/Main.gob", text = text }, "Main")
+            let Some(m) = Modules.loadEntry(l, Source { name = root + "/Main.gob", text = text }, "Main") else {
+                return
+            }
             Diag.stopOnErrors()
             print(m.text)
         }

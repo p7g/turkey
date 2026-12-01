@@ -1,0 +1,100 @@
+-- An entry point in `src/`, beside `SessionCases.gob`: checks each file it is
+-- given with `Turkey.Frontend.checkDocuments`, one after another in this one
+-- process, and prints what each check came to: its diagnostics as
+-- `turkey check` prints them, the line counting the checks' findings that
+-- follows them, then a line `status N` and the stages that finished.
+--
+-- Each file's modules are looked for beside it, as `turkey check` looks for
+-- them. With `--deny-warnings` first, every finding is an error, as that flag
+-- makes it for `turkey check`. With `--silent` first, it checks the files and
+-- prints nothing, so that anything on stdout or stderr is something a check
+-- wrote itself.
+--
+-- `tests/test_compiles.py` runs it.
+
+import System.Env as Env
+import System.File as File
+import Turkey.Build as Build
+import Turkey.Diag as Diag
+import Turkey.Frontend as Frontend
+import Turkey.Frontend (Debug(..), Request(..), Settings(..))
+import Turkey.Lint as Lint
+import Turkey.Source (Source(..))
+import Turkey.Target as Target
+
+fun main() {
+	let args = Env.args()
+	let silent = len(args) > 0 && args[0] == "--silent"
+	let denying = len(args) > 0 && args[0] == "--deny-warnings"
+	let files = if silent || denying { Array.slice(args, 1, len(args)) } else { args }
+	let settings = if denying { denyingWarnings } else { plain }
+	let library = Option.unwrapOr(Env.get("TURKEY_LIB"), "lib")
+	for path in files {
+		let text = match File.readText(path) {
+			Right(text) -> text
+			Left(e)     -> error("cannot read '${path}': ${Error.describe(e)}")
+		}
+		let checking = Frontend.checkDocuments(Request {
+			settings   = settings
+			roots      = [directoryOf(path)]
+			library    = library
+			libraryOwn = False
+			entry      = Source { name = path, text = text }
+			documents  = []
+		})
+		if !silent {
+			var errors = 0
+			var warnings = 0
+			for p in checking.diagnostics {
+				write(Diag.render(p.diag, p.file) + "\n")
+				-- The checks' findings carry their check's name; `turkey
+				-- check` follows them with a line counting them.
+				if Option.isSome(p.diag.code) {
+					match p.diag.severity {
+						Diag.Error   -> { errors = errors + 1 }
+						Diag.Warning -> { warnings = warnings + 1 }
+					}
+				}
+			}
+			if errors + warnings > 0 { print(Lint.countLine(errors, warnings)) }
+			print("status ${checking.status}")
+			say("loaded", Option.isSome(checking.loaded))
+			say("checked", Option.isSome(checking.checked))
+		}
+	}
+}
+
+fun say(stage : String, finished : Bool) -> Unit = print("${stage}: ${finished}")
+
+-- The directory `path` is in, as `turkey check` searches it.
+fun directoryOf(path : String) -> String {
+	let parts = String.split(path, "/")
+	if len(parts) < 2 { return "." }
+	String.join(Vec.slice(parts, 0, len(parts) - 1), "/")
+}
+
+-- What `turkey check` runs with when given no flags.
+let plain = Settings {
+	target               = Target.host()
+	build                = Build.plain
+	timings              = False
+	debug                = NoDebug
+	linting              = True
+	typesFormat          = None
+	levels               = Lint.defaultLevels()
+	recordingDefinitions = False
+	documenting          = False
+}
+
+-- What `turkey check --deny-warnings` runs with.
+let denyingWarnings = Settings {
+	target               = Target.host()
+	build                = Build.plain
+	timings              = False
+	debug                = NoDebug
+	linting              = True
+	typesFormat          = None
+	levels               = Lint.Levels { overrides = Map.new(), warningsDenied = True }
+	recordingDefinitions = False
+	documenting          = False
+}

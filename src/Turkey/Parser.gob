@@ -214,10 +214,6 @@ fun oops(p : P, message : String, where : Span, fallback : a) -> a {
 	fallback
 }
 
--- Ends the compile with a parse error.
-fun fatal(p : P, message : String, where : Span) -> a =
-	Diag.fail(Diag.at("parse error", message, where), p.file)
-
 -- Returns whether a list that `closer` ends goes on: the cursor is not at
 -- `closer`, and the parse has not stopped. A stopped parse is at end of input,
 -- which ends no such list by itself.
@@ -230,6 +226,8 @@ fun errorType(p : P, where : Span) -> Type = Type {
 }
 
 fun errorPat(p : P, where : Span) -> Pat = patNode(p, where, PError(where))
+
+fun errorExpr(p : P, where : Span) -> Expr = exprNode(p, where, EError(where))
 
 -- Returns how a message names a token: as the user wrote it, in quotes. A
 -- string or character literal carries its own quotes, a keyword says it is
@@ -1721,10 +1719,11 @@ fun parseFunBody(p : P) -> Expr {
 		return body
 	}
 	if at(p, "{") { return parseBlock(p) }
-	fatal(
+	oops(
 		p,
 		"expected '=' or a block to begin a function body, found " + describe(cur(p)),
 		cur(p).span,
+		errorExpr(p, cur(p).span),
 	)
 }
 
@@ -2067,7 +2066,12 @@ fun parseUnary(p : P) -> Expr {
 	if isOperatorRun(cur(p)) && !at(p, "!") && !at(p, "-") {
 		let hint = splitHint(cur(p))
 		if hint != "" {
-			fatal(p, "expected an expression, found " + describe(cur(p)) + hint, cur(p).span)
+			return oops(
+				p,
+				"expected an expression, found " + describe(cur(p)) + hint,
+				cur(p).span,
+				errorExpr(p, cur(p).span),
+			)
 		}
 	}
 	if at(p, "!") || at(p, "-") {
@@ -2222,7 +2226,12 @@ fun parseAtom(p : P) -> Expr {
 			step(p)
 			mkExpr(p, tok.span, EContinue)
 		}
-		_ -> fatal(p, "expected an expression, found " + describe(tok), tok.span)
+		_ -> oops(
+			p,
+			"expected an expression, found " + describe(tok),
+			tok.span,
+			errorExpr(p, tok.span),
+		)
 	}
 }
 
@@ -2291,7 +2300,12 @@ fun parseInterp(p : P, tok : Token) -> Expr {
 				let e = mkExpr(p, Source.through(tok.span, next.span), EInterp(pieces, holes))
 				return closeAround(p, e, holes)
 			}
-			_ -> fatal(p, "expected '}' to close this hole, found " + describe(next), next.span)
+			_ -> return oops(
+				p,
+				"expected '}' to close this hole, found " + describe(next),
+				next.span,
+				errorExpr(p, tok.span),
+			)
 		}
 	}
 }
@@ -2631,7 +2645,12 @@ fun closeAround(p : P, e : Expr, parts : Vec Expr) -> Expr {
 fun closeWhole(p : P, e : Expr) -> Expr {
 	if p.pending == 0 || p.explicit > 0 { return e }
 	if isPlaceholder(e) {
-		fatal(p, "'_' on its own is not a function; write 'fun(x) = x'", e.span)
+		return oops(
+			p,
+			"'_' on its own is not a function; write 'fun(x) = x'",
+			e.span,
+			errorExpr(p, e.span),
+		)
 	}
 	closeImplicit(p, e)
 }
@@ -2640,11 +2659,12 @@ fun closeImplicit(p : P, e : Expr) -> Expr {
 	let found = placeholders(e)
 	if len(found) == 0 { return e }
 	if len(found) > 1 {
-		fatal(
+		return oops(
 			p,
 			"'_' appears more than once in this function; start it with '\\' "
 				+ "to make every '_' the same parameter, or write 'fun(a, b) = ...'",
 			found[1].span,
+			errorExpr(p, e.span),
 		)
 	}
 	shorthandLambda(p, e, found, e.span, False)
@@ -2675,10 +2695,11 @@ fun parseExplicit(p : P, tok : Token) -> Expr {
 	p.noRecord = saved
 	let found = placeholders(body)
 	if len(found) == 0 {
-		fatal(
+		return oops(
 			p,
 			"'\\' has no '_' after it; remove the '\\', or use '_' for " + "the parameter",
 			tok.span,
+			errorExpr(p, close(p, tok.span)),
 		)
 	}
 	shorthandLambda(p, body, found, close(p, tok.span), True)

@@ -321,8 +321,10 @@ except that `B` is written once, and every failing condition goes to it.
 
 Two tests in a row are an error, because `a && b` already says that: write
 `if let Some(n) = o, n > 0 && n < 10`, not `n > 0, n < 10`. A `?` can be in
-the first condition but not a later one, and only the first condition can
-match an [existential](types.md#existential-types) constructor.
+the first condition but not a later one, and in a function or `do` block that
+holds a `?`, a later condition cannot hold a `return`, `break` or `continue`
+either. Only the first condition can match an
+[existential](types.md#existential-types) constructor.
 
 <!-- run -->
 ```kotlin

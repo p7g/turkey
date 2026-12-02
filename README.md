@@ -440,7 +440,9 @@ sh scripts/docs.sh
 
 That writes `build/docs/index.html`, which opens in a browser as a file,
 alongside one page per module and the JSON. The same site is published to
-<https://p7g.github.io/turkey/> from `main` by `.github/workflows/docs.yml`.
+<https://p7g.github.io/turkey/library/> from `main` by
+`.github/workflows/docs.yml`, beside the tour, the playground and the home
+page, which `scripts/home-assemble.sh` builds from `home/`.
 
 `turkey highlight FILE` writes the file as an HTML fragment, every token and
 comment in a `<span>` whose class names its group, as the site's code is

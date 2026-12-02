@@ -51,6 +51,14 @@ PROGRAMS: dict[str, tuple[dict[str, str | bytes], str, bool, bool]] = {
         {"Main.gob": "import Broken\n\nfun main() { print(Broken.f()) }\n",
          "Broken.gob": "export (f)\n\nfun f() = max(1 2)\n"},
         "Main.gob", False, False),
+    # A parse error found only when an import cycle's module is read again
+    # with the cycle's type names known: with `Foo` a type, `Foo(Int,)` is an
+    # alias, and a one-component tuple cannot end in a comma.
+    "cycle_reparse_error": (
+        {"Main.gob": "import Cyc\n\nfun main() { print(1) }\n",
+         "Cyc.gob": "export (T)\n\nimport Other (..)\n\ntype T = Foo(Int,)\n",
+         "Other.gob": "export (Foo(..))\n\nimport Cyc ()\n\ntype Foo a = Foo(a)\n"},
+        "Main.gob", False, False),
     # A type error that solving finds.
     "solve_error": (
         {"Main.gob": 'fun main() {\n\tlet x : Int = "one"\n\tprint(x)\n}\n'},
@@ -227,3 +235,14 @@ def test_a_refusal_stops_before_the_next_module(tmp_path: Path) -> None:
     output = checked_alone(tmp_path, REPO_ROOT / "lib", "refused_then_unresolved/Main.gob")
     assert "unsupported" in output
     assert "nowhere" not in output
+
+
+def test_the_cycle_is_reread_with_its_type_names(tmp_path: Path) -> None:
+    # The error comes from the second read: the first takes `Foo(Int,)` for
+    # a constructor, whose payload may end in a comma.
+    entry = write(tmp_path, "cycle_reparse_error", PROGRAMS["cycle_reparse_error"])
+    output = checked_alone(tmp_path, REPO_ROOT / "lib", entry)
+    assert output.endswith(
+        "Cyc.gob:5:18: parse error: a tuple cannot have just one component; remove the "
+        "trailing ','\nstatus 1\n"), output
+    assert output.count("\n") == 2, output

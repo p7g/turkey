@@ -425,8 +425,8 @@ require("conform").setup({
 
 `turkey lsp` is a language server: it speaks the Language Server Protocol on
 standard input and output, and an editor that starts it shows the compiler's
-errors and the checks' warnings as you type, and formats a buffer as
-`turkey format` does. It takes no arguments, and finds the library as every
+errors and the checks' warnings as you type, formats a buffer as
+`turkey format` does, and jumps from a name to its declaration. It takes no arguments, and finds the library as every
 other command does.
 
 In Neovim, with the `turkey` filetype the plugin above sets:
@@ -468,9 +468,26 @@ the files it applies to, `*.gob`.
   open is read from disk, and its errors are shown too.
 * The first error stops a check, so a buffer shows its syntax error or its
   type errors, and the checks' warnings only once it has neither.
+* Go to definition works on every name whose meaning is settled by where
+  it is written: a variable, parameter or pattern variable, a function, a
+  type, a constructor, a class and its methods, a record field's label in
+  a record expression or pattern, an operator (its `infix` declaration), a
+  module's name or alias (the module's file), and a name in an import or
+  export list. The target may be in the same buffer, another open buffer,
+  a file on disk or the library.
+* Two constructs do not resolve yet, because which declaration they mean
+  depends on a type, and names are resolved before types are checked: the
+  field of a read, `x.f`, and the function of a method call, `x.f()`.
+* A buffer with a type error still has definitions. One with a syntax
+  error or an undefined name has none until it is fixed, since the check
+  stops before every name is resolved.
 * The server waits for a tenth of a second without a change before it
   checks, and a check takes from a sixth of a second for a small program
   to about a second and a half for the compiler itself.
+  Go to definition is answered from the last check, in about a
+  millisecond. Asked before an edit has been checked, it does not wait out
+  the tenth of a second: the buffer is checked at once, and the answer
+  takes as long as that check.
 
 ### Library documentation
 

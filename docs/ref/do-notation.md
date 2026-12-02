@@ -271,6 +271,10 @@ height is 4
 
 `note(...)?` has type `Unit`, so it can stand alone as a statement.
 
+A monad's `Applicative` instance also defines `map2(a, b, f)`, which combines two
+values with `f` and runs the effects of `a` before those of `b`. For `Logged`,
+that applies `f` to both values and appends the second log to the first.
+
 ## Do-contexts
 
 A `?` belongs to the nearest enclosing **do-context**, and splits the block of

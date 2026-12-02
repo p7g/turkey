@@ -426,8 +426,8 @@ require("conform").setup({
 `turkey lsp` is a language server: it speaks the Language Server Protocol on
 standard input and output, and an editor that starts it shows the compiler's
 errors and the checks' warnings as you type, formats a buffer as
-`turkey format` does, and jumps from a name to its declaration. It takes no arguments, and finds the library as every
-other command does.
+`turkey format` does, and jumps from a name to its declaration. It takes no
+arguments, and finds the library as every other command does.
 
 In Neovim, with the `turkey` filetype the plugin above sets:
 
@@ -472,9 +472,10 @@ the files it applies to, `*.gob`.
   it is written: a variable, parameter or pattern variable, a function, a
   type, a constructor, a class and its methods, a record field's label in
   a record expression or pattern, an operator (its `infix` declaration), a
-  module's name or alias (the module's file), and a name in an import or
-  export list. The target may be in the same buffer, another open buffer,
-  a file on disk or the library.
+  module's name in an import or as a qualifier (the module's file), an
+  alias used as a qualifier, as `M` is in `M.new` (the `as M` of its
+  import), and a name in an import or export list. The target may be in
+  the same buffer, another open buffer, a file on disk or the library.
 * Two constructs do not resolve yet, because which declaration they mean
   depends on a type, and names are resolved before types are checked: the
   field of a read, `x.f`, and the function of a method call, `x.f()`.
@@ -486,8 +487,13 @@ the files it applies to, `*.gob`.
   to about a second and a half for the compiler itself.
   Go to definition is answered from the last check, in about a
   millisecond. Asked before an edit has been checked, it does not wait out
-  the tenth of a second: the buffer is checked at once, and the answer
-  takes as long as that check.
+  the tenth of a second: the buffer is checked as soon as the request is
+  read, and the answer takes as long as that check. A request that arrives
+  while another check is running is read when that check ends, so it waits
+  for that one too.
+* The server is not told when a file that is not open changes on disk. Its
+  errors, and a definition that points into it, are as the last check read
+  it until an edit or a save in an open buffer has it checked again.
 
 ### Library documentation
 

@@ -852,8 +852,51 @@ fun expr(r : Reducer, e : Core) -> Core {
 	-- A rewrite's result is walked again below, and without this every
 	-- subterm it kept would be reduced again at every rewrite above it.
 	if e.settledIn == r.run { return e }
+	if let CLet(_, _, _, _, _, _) = e.kind { return lets(r, e) }
 	let declined = r.inlining.declined
-	var out = children(r, e)
+	settle(r, children(r, e), declined)
+}
+
+-- `e`, a `let`, and each `let` that is the body of the one before it,
+-- reduced in a loop.
+--
+-- A function's statements are a chain of `let`s, each the body of the one
+-- before, and this runs on a coroutine's stack, of a fixed size, so recursing
+-- once per `let` would overflow it on a long function. The loop does what
+-- `expr` would, in the same order: on the way down each binding's value is
+-- reduced, then the innermost body, then on the way back up each `let` is
+-- rebuilt and reduced at its root.
+fun lets(r : Reducer, e : Core) -> Core {
+	let entered = Vec.new(4)
+	var at = e
+	while at.settledIn != r.run {
+		match at.kind {
+			CLet(_, _, _, value, body, _) -> {
+				let declined = r.inlining.declined
+				Vec.push(entered, (at, expr(r, value), declined))
+				at = body
+			}
+			_ -> break
+		}
+	}
+	var out = expr(r, at)
+	for var i = len(entered) - 1; i >= 0; i = i - 1 {
+		let (node, value, declined) = entered[i]
+		match node.kind {
+			CLet(name, id, ty, _, _, binders) -> {
+				let rebuilt = mkCore(node.ty, node.span, CLet(name, id, ty, value, out, binders))
+				out = settle(r, rebuilt, declined)
+			}
+			_ -> oops("a let chain holds something other than a let")
+		}
+	}
+	out
+}
+
+-- `e`, whose subterms are reduced, reduced at its root until no rule
+-- applies, and marked settled if nothing was declined since `declined`.
+fun settle(r : Reducer, e : Core, declined : Int) -> Core {
+	var out = e
 	var settled = False
 	while !settled {
 		match step(r, out) {

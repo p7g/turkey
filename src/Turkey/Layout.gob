@@ -676,7 +676,12 @@ fun indexLayout(n : Int) -> Layout =
 
 -- Every type a term mentions: each node's own, a parameter's, a `let`'s, a type
 -- application's arguments, and a local binding's.
-fun eachType(e : Core, visit : fun(Ty.Type) -> Unit) -> Unit {
+fun eachType(whole : Core, visit : fun(Ty.Type) -> Unit) -> Unit {
+	let e = letSpine(whole, fun(l, bound, value) {
+		visit(l.ty)
+		visit(bound)
+		eachType(value, visit)
+	})
 	visit(e.ty)
 	discard(
 		mapKind(e.kind, Mapper {
@@ -791,7 +796,8 @@ fun atomsOf(
 }
 
 -- Every `CTyApp` of a top-level name anywhere inside a term.
-fun applications(e : Core, out : Vec (String, Array Ty.Type)) -> Unit {
+fun applications(whole : Core, out : Vec (String, Array Ty.Type)) -> Unit {
+	let e = letSpine(whole, fun(_, _, value) = applications(value, out))
 	if let CTyApp(fn, args) = e.kind {
 		if let CVar(BySpelling(n)) = fn.kind {
 			Vec.push(out, (n, args))
@@ -933,11 +939,15 @@ fun defaultsInto(b : CBind, layouts : Map String Layout, own : Bool) -> Unit {
 }
 
 -- Every variable a term binds: a generalized local's, and a type abstraction's.
-fun bindersInto(e : Core, out : Set.Set Int) -> Unit {
-	match e.kind {
-		CTyLam(vs, _)           -> for v in vs { Set.add(out, v.id) }
-		CLet(_, _, _, _, _, vs) -> for v in vs { Set.add(out, v.id) }
-		_                       -> {}
+fun bindersInto(whole : Core, out : Set.Set Int) -> Unit {
+	let e = letSpine(whole, fun(l, _, value) {
+		if let CLet(_, _, _, _, _, vs) = l.kind {
+			for v in vs { Set.add(out, v.id) }
+		}
+		bindersInto(value, out)
+	})
+	if let CTyLam(vs, _) = e.kind {
+		for v in vs { Set.add(out, v.id) }
 	}
 	discard(
 		mapKind(e.kind, Mapper {
@@ -1227,7 +1237,8 @@ fun openedConstructors(program : CProgram) -> Set.Set String {
 	found
 }
 
-fun opensInto(e : Core, found : Set.Set String) -> Unit {
+fun opensInto(whole : Core, found : Set.Set String) -> Unit {
+	let e = letSpine(whole, fun(_, _, value) = opensInto(value, found))
 	if let CMatch(_, alts) = e.kind {
 		for alt in alts {
 			if let ACon(name, _, Some(_)) = alt.alt {
@@ -2340,11 +2351,16 @@ fun unknownUncached(
 }
 
 fun unknownInto(
-	e : Core,
+	whole : Core,
 	layouts : Map String Layout,
 	known : Map String (Option Ty.Type),
 	report : fun(Ty.Type, Map String Layout, Map String (Option Ty.Type)) -> Unit,
 ) -> Unit {
+	let e = letSpine(whole, fun(l, bound, value) {
+		report(l.ty, layouts, known)
+		report(bound, layouts, known)
+		unknownInto(value, layouts, known, report)
+	})
 	report(e.ty, layouts, known)
 	if let CMatch(scrutinee, alts) = e.kind {
 		unknownInto(scrutinee, layouts, known, report)
@@ -2576,10 +2592,11 @@ fun packedLayouts(program : CProgram, decls : DeclTable, tables : Packed) -> Pac
 -- Add each packing in `e` of a constructor `out` has a table for.
 fun packingsInto(
 	decls : DeclTable,
-	e : Core,
+	whole : Core,
 	abstracted : Map String Layout,
 	out : Packed,
 ) -> Unit {
+	let e = letSpine(whole, fun(_, _, value) = packingsInto(decls, value, abstracted, out))
 	match e.kind {
 		CMatch(scrutinee, alts) -> {
 			packingsInto(decls, scrutinee, abstracted, out)

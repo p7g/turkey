@@ -1318,6 +1318,39 @@ def test_a_document_with_a_type_error_still_has_definitions(
         "uri": uri, "range": name(TYPE_ERROR, "let |n|")}
 
 
+def test_a_document_with_an_undefined_name_still_has_definitions(
+        server: Server, tmp_path: Path) -> None:
+    server.initialize()
+    uri = (tmp_path / "main.gob").as_uri()
+    text = ("fun area(r : Int) -> Int = r * r\n\n"
+            "fun main() {\n\tprint(area(2) + missing)\n}\n")
+    server.open(uri, text)
+    [diagnostic] = server.diagnostics(uri)["diagnostics"]
+    assert diagnostic["message"] == "'missing' is not defined"
+    assert server.definition(uri, inside(text, "area(2)")) == {
+        "uri": uri, "range": name(text, "fun |area|")}
+    assert server.definition(uri, inside(text, "r * r")) == {
+        "uri": uri, "range": name(text, "(|r| :")}
+    # The name that did not resolve has no declaration to answer with.
+    assert server.definition(uri, inside(text, "missing")) is None
+
+
+def test_an_undefined_name_in_an_imported_file_leaves_the_document_its_definitions(
+        server: Server, tmp_path: Path) -> None:
+    helper = tmp_path / "Helper.gob"
+    helper.write_text("export (twice)\n\nfun twice(n : Int) -> Int = n * missing\n")
+    server.initialize()
+    uri = (tmp_path / "main.gob").as_uri()
+    text = "import Helper (twice)\n\nfun main() {\n\tprint(twice(2))\n}\n"
+    server.open(uri, text)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    [diagnostic] = server.diagnostics(helper.as_uri())["diagnostics"]
+    assert diagnostic["message"] == "'missing' is not defined"
+    assert server.definition(uri, inside(text, "twice(2)")) == {
+        "uri": helper.as_uri(), "range": name(helper.read_text(), "fun |twice|")}
+    assert server.definition(uri, inside(text, "print")) is not None
+
+
 def test_a_document_that_does_not_parse_has_no_definitions(
         server: Server, tmp_path: Path) -> None:
     server.initialize()

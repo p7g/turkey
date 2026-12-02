@@ -53,7 +53,8 @@ export (Config(..), serve)
 --- is read only once the check running when it arrives has ended, so it
 --- waits for that check, if there is one, and then for its own, if its
 --- document needs one. A document whose check stopped before every module
---- was resolved has nothing to answer from, and the answer is `null`.
+--- was resolved has nothing to answer from, and the answer is `null`. One
+--- with a name that does not resolve is answered for every name that does.
 ---
 --- **Input that is not the protocol.** A message whose header gives its
 --- length and is wrong in some other way, or whose content is not JSON, is
@@ -142,7 +143,8 @@ type Server = Server {
 	-- URI, as its latest check resolved them. A document has an entry only
 	-- while that check is of the text every document has now: `schedule`
 	-- drops the entry of each document it asks a check of, and a check that
-	-- stopped before every module was resolved leaves none.
+	-- stopped before every module was resolved leaves none. A name that did
+	-- not resolve is not among them.
 	definitions : Map String (Vec Definition)
 	-- The open documents to check, by URI, the next one first.
 	var pending : Vec String
@@ -653,18 +655,18 @@ fun record(server : Server, document : Document, checking : Checking) -> Unit {
 			None       -> Map.put(lists, uri, [made])
 		}
 	}
-	if let Some(loaded) = checking.loaded {
+	if let Some(resolved) = checking.resolved {
 		let modules = []
-		for group in loaded.groups {
+		for group in resolved.groups {
 			for m in group { Vec.push(modules, m) }
 		}
 		Map.put(
 			server.definitions,
 			document.uri,
-			Resolve.definitionsIn(loaded.binders, modules, loaded.entry.file),
+			Resolve.definitionsIn(resolved.binders, modules, resolved.entry.file),
 		)
 	}
-	let depends = dependencies(checking.loaded)
+	let depends = dependencies(checking.resolved)
 	for (uri, list) in Map.entries(lists) {
 		-- An open document is its own check's to report on.
 		if uri != document.uri && Option.isSome(Documents.find(server.documents, uri)) { continue }
@@ -703,10 +705,10 @@ fun record(server : Server, document : Document, checking : Checking) -> Unit {
 	Map.put(
 		server.reads,
 		document.uri,
-		match checking.loaded {
-			Some(loaded) -> {
+		match checking.resolved {
+			Some(resolved) -> {
 				let files = Set.new()
-				for group in loaded.groups {
+				for group in resolved.groups {
 					for m in group {
 						if let Some(path) = Documents.pathOf(m.file) { Set.add(files, path) }
 					}
@@ -721,9 +723,9 @@ fun record(server : Server, document : Document, checking : Checking) -> Unit {
 -- The absolute path of each file of a loaded program, with the paths of the
 -- file and of every file it imports, directly or through another. Empty for
 -- a program that did not load.
-fun dependencies(loaded : Option Frontend.Loaded) -> Map String (Set.Set String) {
+fun dependencies(resolved : Option Frontend.Resolved) -> Map String (Set.Set String) {
 	let out = Map.new()
-	let Some(program) = loaded else { return out }
+	let Some(program) = resolved else { return out }
 	let byName : Map String (Set.Set String) = Map.new()
 	-- A component comes after every component it imports from, so each
 	-- import outside the component already has its paths. The modules of

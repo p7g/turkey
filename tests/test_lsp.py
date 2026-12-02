@@ -149,7 +149,10 @@ class Server:
             assert asked["method"] == "client/registerCapability", asked
             assert asked["params"] == {"registrations": [{
                 "id": "watched-files", "method": "workspace/didChangeWatchedFiles",
-                "registerOptions": {"watchers": [{"globPattern": "**/*.gob"}]}}]}
+                "registerOptions": {"watchers": [
+                    {"globPattern": "**/*.gob"},
+                    # Created and deleted, for the directories among them.
+                    {"globPattern": "**/*", "kind": 1 + 4}]}}]}
             self.send({"jsonrpc": "2.0", "id": asked["id"], "result": None})
         return result
 
@@ -1580,18 +1583,59 @@ def test_a_file_that_appears_may_come_before_the_module_a_program_read(
 def test_a_change_on_disk_to_an_open_document_is_ignored(server: Server, tmp_path: Path) -> None:
     file = tmp_path / "B.gob"
     file.write_text(GOOD_B)
+    other = tmp_path / "C.gob"
+    other.write_text("export (c)\n\nfun c() -> Int = 1\n")
     server.initialize(watching=True)
     uri = (tmp_path / "A.gob").as_uri()
-    server.open(uri, USES_B)
+    text = "import B (b)\nimport C (c)\n\nfun main() {\n\tprint(b() + c())\n}\n"
+    server.open(uri, text)
     assert server.diagnostics(uri)["diagnostics"] == []
     server.open(file.as_uri(), GOOD_B)
     assert server.diagnostics(file.as_uri())["diagnostics"] == []
-    # The document's text is what is read, whatever the file holds, so
-    # nothing is published and the declaration is where the document has it.
+    # Opening `B` has `A` checked again, which this waits for.
+    settled(server, uri)
+    # `C` breaks on disk and nothing says so, which a check of `A` would
+    # find and publish. The change that is reported is to the file of an
+    # open document, whose text is what is read, so no check follows it:
+    # `A` is answered from the check it has, with nothing published first.
+    other.write_text('export (c)\n\nfun c() -> Int = "one"\n')
     file.write_text("this is not a program\n")
     server.watched((file, CHANGED))
-    assert server.definition(uri, inside(USES_B, "b()")) == {
+    assert server.definition(uri, inside(text, "b()")) == {
         "uri": file.as_uri(), "range": name(GOOD_B, "fun |b|")}
+    # The same report of `C` has `A` checked.
+    server.watched((other, CHANGED))
+    assert len(server.diagnostics(other.as_uri())["diagnostics"]) == 1
+
+
+def test_a_directory_that_goes_or_appears_is_noticed(server: Server, tmp_path: Path) -> None:
+    directory = tmp_path / "Lib"
+    directory.mkdir()
+    (directory / "B.gob").write_text(GOOD_B)
+    server.initialize(watching=True)
+    uri = (tmp_path / "A.gob").as_uri()
+    text = "import Lib.B (b)\n\nfun main() {\n\tprint(b())\n}\n"
+    server.open(uri, text)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    # A client may report a directory alone, and none of the files in it.
+    moved = tmp_path / "Old"
+    directory.rename(moved)
+    server.watched((directory, DELETED), (moved, CREATED))
+    [diagnostic] = server.diagnostics(uri)["diagnostics"]
+    assert "cannot find module 'Lib.B'" in diagnostic["message"]
+    moved.rename(directory)
+    server.watched((moved, DELETED), (directory, CREATED))
+    assert server.diagnostics(uri)["diagnostics"] == []
+    # A file that is no module's, and a directory no file was read from,
+    # have nothing checked again: `A` would be found broken if it were.
+    (directory / "B.gob").write_text("this is not a program\n")
+    (tmp_path / "notes.txt").write_text("notes\n")
+    (tmp_path / "Other").mkdir()
+    (tmp_path / "Other").rmdir()
+    server.watched((tmp_path / "notes.txt", CREATED), (tmp_path / "notes.txt", CHANGED),
+                   (tmp_path / "Other", DELETED))
+    assert server.definition(uri, inside(text, "b()")) == {
+        "uri": (directory / "B.gob").as_uri(), "range": name(GOOD_B, "fun |b|")}
 
 
 def test_a_client_that_does_not_watch_is_asked_nothing(server: Server, tmp_path: Path) -> None:

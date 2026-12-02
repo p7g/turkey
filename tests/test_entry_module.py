@@ -92,9 +92,12 @@ def test_a_programs_own_prelude_has_no_implicit_prelude(tmp_path: Path) -> None:
         1, "Prelude.gob:3:17: type error: unknown type 'Int'\n")
 
 
-def test_a_file_named_prelude_below_a_root_is_not_the_programs_prelude(tmp_path: Path) -> None:
-    # `App/Prelude.gob` checked on its own has `App` as its root, and is that
-    # root's `Prelude`. Imported as `App.Prelude` it is an ordinary module.
+def test_a_file_named_prelude_below_a_root_is_an_ordinary_module_to_its_importers(
+        tmp_path: Path) -> None:
+    # Only a `Prelude.gob` directly in a root is that root's Prelude. With
+    # `Main.gob` as the entry the root is its directory, so `App/Prelude.gob`
+    # is the module `App.Prelude`: it has the implicit Prelude, and `Main`
+    # does not get it in place of the library's.
     (tmp_path / "App").mkdir()
     (tmp_path / "App" / "Prelude.gob").write_text("export (one)\n\nfun one() -> Int = 1\n")
     (tmp_path / "Main.gob").write_text(

@@ -494,7 +494,8 @@ the files it applies to, `*.gob`.
   for that one too.
 * A file that is not open and changes on disk, after a `git checkout`
   say, is checked again when the editor says so: the server asks the
-  client to watch every `.gob` file under the workspace folders
+  client to watch every `.gob` file under the workspace folders, and
+  every directory that appears or goes
   (`workspace/didChangeWatchedFiles`). Neovim watches on macOS and Windows
   and not, unless it is set to, on Linux. With a client that does not
   watch, the file's errors, and a definition that points into it, are as

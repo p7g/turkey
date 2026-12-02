@@ -963,9 +963,6 @@ the qualifier `Turkey` that `module Turkey (..)` names. Write the import
 without a list as well, as below, so that the qualifier does not depend on
 the list.
 
-A program's `Prelude.gob` is the module `Prelude` when it is the file the
-compiler is given, too, and not `Main`.
-
 <!-- module: Prelude.gob -->
 ```kotlin
 export (.., module Turkey (..), module Set)

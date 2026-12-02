@@ -591,6 +591,35 @@ def test_a_file_under_a_source_root_imports_by_full_names(tmp_path: Path) -> Non
         server.process.kill()
 
 
+def test_a_library_file_is_checked_as_the_library_module_it_is(server: Server) -> None:
+    server.initialize()
+    # The Prelude, which every module imports, and a module that imports what
+    # only the library may.
+    for file in [ROOT / "lib" / "Prelude.gob", ROOT / "lib" / "JSON.gob"]:
+        server.open(file.as_uri(), file.read_text(encoding="utf-8"))
+        assert server.diagnostics(file.as_uri())["diagnostics"] == []
+
+
+def test_a_programs_own_prelude_is_checked_as_its_prelude(server: Server, tmp_path: Path) -> None:
+    server.initialize()
+    prelude = (tmp_path / "Prelude.gob").as_uri()
+    main = (tmp_path / "Main.gob").as_uri()
+    text = ("export (.., module Turkey (..))\n\nimport Turkey\nimport Turkey (..)\n\n"
+            "fun helper() -> Int = 1\n")
+    # Alone, and with no file on disk.
+    server.open(prelude, text)
+    assert server.diagnostics(prelude)["diagnostics"] == []
+    # Beside a document that uses it, which reads it as its Prelude.
+    server.open(main, "fun main() {\n\tprint(helper())\n}\n")
+    assert server.diagnostics(main)["diagnostics"] == []
+    assert server.definition(main, inside("fun main() {\n\tprint(helper())\n}\n", "helper")) == {
+        "uri": prelude, "range": name(text, "helper")}
+    # It has no implicit Prelude of its own.
+    server.change(prelude, "export (..)\n\nfun helper() -> Int = 1\n", 2)
+    [diagnostic] = server.diagnostics(prelude)["diagnostics"]
+    assert diagnostic["message"] == "unknown type 'Int'"
+
+
 def test_changes_that_arrive_together_are_checked_once(server: Server, tmp_path: Path) -> None:
     server.initialize()
     uri = (tmp_path / "main.gob").as_uri()

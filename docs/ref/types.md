@@ -794,10 +794,13 @@ constructor named `C`. The compiler decides as follows:
    type.
 2. Otherwise, if `C` is the name of the type being declared, it is a data type:
    `type Meters = Meters(Float)` is always one.
-3. Otherwise, if `C` is a type in scope under that bare name, it is an alias.
-   The types in scope are the primitive types, the types declared anywhere in
-   the same module, the types the Prelude provides, and the types an import
-   brings as bare names with a list such as `(Box)` or `(..)`.
+3. Otherwise, if `C` is one of `Int`, `Float`, `Char`, `Byte`, `Unit`,
+   `String`, `Bool` or `Array`, or a type in scope under that bare name, it is
+   an alias. Those eight names always read as types here, even in a module
+   that has none of them in scope, as after `import Prelude ()`. The types in
+   scope are the types declared anywhere in the same module, the types the
+   Prelude provides, and the types an import brings as bare names with a list
+   such as `(Box)` or `(..)`.
 4. Otherwise it is a data type with one constructor named `C`.
 
 Only what is in scope counts. A type that some module of the program declares

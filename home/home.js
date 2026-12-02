@@ -1,9 +1,8 @@
 // The site's home page: a program in an editor with a Run button. It is the
 // playground's session, as a tour lesson starts it, without Format or the
 // Types tab: the compiler loads on the first focus, edit or Run, not with the
-// page, so the home page costs no download, and until then the output shows
-// what the program printed when the page was built. Edits are not kept
-// across visits.
+// page, so the home page costs no download. The output takes no room until
+// the first Run fills it. Edits are not kept across visits.
 
 import { startSession } from "./playground/session.js";
 

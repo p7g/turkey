@@ -39,6 +39,22 @@ export (Config(..), serve)
 --- that leaves a document's diagnostics as they were, the client keeps the
 --- ones it has, under the earlier version.
 ---
+--- **A request about a position** is answered from what the latest check of
+--- its document recorded, and no check runs for it when that check read the
+--- text the document has now. When the document, or a document its program
+--- reads, has changed since, the request does not wait out the pause: the
+--- document is checked at once, as it stands when the request is read, and
+--- the answer comes from that check. So an answer is about the open
+--- documents as they stand when the request is read, and never about an
+--- earlier text of one. A file that is not open is another matter: the
+--- server is not told when one changes on disk, so an answer that points
+--- into one is where the latest check read the declaration, until a change
+--- or a save in an open document has the program checked again. A request
+--- is read only once the check running when it arrives has ended, so it
+--- waits for that check, if there is one, and then for its own, if its
+--- document needs one. A document whose check stopped before every module
+--- was resolved has nothing to answer from, and the answer is `null`.
+---
 --- **Input that is not the protocol.** A message whose header gives its
 --- length and is wrong in some other way, or whose content is not JSON, is
 --- answered with an error and skipped. A header that gives no length, two
@@ -68,6 +84,8 @@ import Turkey.LSP.Positions (Encoding(..), Lines)
 import Turkey.LSP.Transport as Transport
 import Turkey.LSP.Transport (Incoming(..))
 import Turkey.Modules (Module(..))
+import Turkey.Resolve as Resolve
+import Turkey.Resolve (Definition(..))
 import Turkey.Source as Source
 import Turkey.Source (Source(..), Span(..))
 
@@ -108,6 +126,8 @@ type Server = Server {
 	var encoding : Encoding
 	-- Whether the client shows a diagnostic's related information.
 	var related : Bool
+	-- Whether the client takes a definition as a `LocationLink`.
+	var links : Bool
 	-- What is known to be wrong in each file, by the file's URI.
 	findings : Map String Finding
 	-- The absolute path of every file the latest check of each open
@@ -118,6 +138,12 @@ type Server = Server {
 	-- The diagnostics last published for each file, by URI. An open document
 	-- that has been checked has an entry even when it has none.
 	published : Map String (Vec JSON)
+	-- What each name written in an open document means, by the document's
+	-- URI, as its latest check resolved them. A document has an entry only
+	-- while that check is of the text every document has now: `schedule`
+	-- drops the entry of each document it asks a check of, and a check that
+	-- stopped before every module was resolved leaves none.
+	definitions : Map String (Vec Definition)
 	-- The open documents to check, by URI, the next one first.
 	var pending : Vec String
 	-- When the first of the checks waiting may start: `quiet` after the
@@ -161,15 +187,17 @@ fun serve(config : Config) -> Unit {
 			folder      = config.directory
 			sourceRoots = []
 		}
-		documents = Documents.store()
-		phase     = Starting
-		encoding  = UTF16
-		related   = False
-		findings  = Map.new()
-		reads     = Map.new()
-		published = Map.new()
-		pending   = []
-		due       = None
+		documents   = Documents.store()
+		phase       = Starting
+		encoding    = UTF16
+		related     = False
+		links       = False
+		findings    = Map.new()
+		reads       = Map.new()
+		published   = Map.new()
+		definitions = Map.new()
+		pending     = []
+		due         = None
 	}
 	let inbox : Sync.Mutex (Vec Incoming) = Sync.mutex([])
 	let arrived = Sync.condition(inbox)
@@ -300,6 +328,7 @@ fun request(server : Server, id : JSON, method : String, params : JSON) -> Unit 
 				respond(id, JNull)
 			}
 			"textDocument/formatting" -> formatting(server, id, params)
+			"textDocument/definition" -> definition(server, id, params)
 			_ -> fail(id, methodNotFound, "the server has no method '${method}'")
 		}
 	}
@@ -394,6 +423,14 @@ fun initialize(server : Server, id : JSON, params : JSON) -> Unit {
 		Some(JBool(supported)) -> supported
 		_                      -> False
 	}
+	server.links =
+		match member(
+			params,
+			["capabilities", "textDocument", "definition", "linkSupport"],
+		) {
+			Some(JBool(supported)) -> supported
+			_                      -> False
+		}
 	if let Some(folder) = workspaceFolder(params) { server.workspace.folder = folder }
 	for root in stringsAt(params, ["initializationOptions", "sourceRoots"]) {
 		let named =
@@ -424,6 +461,7 @@ fun initialize(server : Server, id : JSON, params : JSON) -> Unit {
 						]),
 					),
 					("documentFormattingProvider", JBool(True)),
+					("definitionProvider", JBool(True)),
 				]),
 			),
 			("serverInfo", JSON.object([("name", JString("turkey"))])),
@@ -503,6 +541,7 @@ fun didClose(server : Server, params : JSON) -> Unit {
 	}
 	let Some(document) = Documents.close(server.documents, uri) else { return }
 	let _ = Map.delete(server.reads, uri)
+	let _ = Map.delete(server.definitions, uri)
 	for (file, finding) in Map.entries(server.findings) {
 		if finding.entry == uri { let _ = Map.delete(server.findings, file) }
 	}
@@ -553,12 +592,15 @@ fun touch(server : Server, document : Document) -> Unit {
 
 -- Puts `first`, if there is one, at the head of the documents to check, and
 -- `others` behind those already waiting. A document that changed goes first:
--- its own check is the one that says most about it.
+-- its own check is the one that says most about it. What the latest check of
+-- each recorded is of a text that no longer stands, so it is dropped.
 fun schedule(server : Server, first : Option String, others : Vec String) -> Unit {
 	let pending = match first {
 		Some(uri) -> [uri]
 		None      -> []
 	}
+	for uri in pending { let _ = Map.delete(server.definitions, uri) }
+	for uri in others { let _ = Map.delete(server.definitions, uri) }
 	for uri in server.pending {
 		if !Vec.contains(pending, uri) { Vec.push(pending, uri) }
 	}
@@ -577,6 +619,11 @@ fun checkNext(server : Server) -> Unit {
 	let uri = server.pending[0]
 	server.pending = Vec.slice(server.pending, 1, len(server.pending))
 	let Some(document) = Documents.find(server.documents, uri) else { return }
+	check(server, document)
+}
+
+-- Checks `document` as it stands, and publishes what changed.
+fun check(server : Server, document : Document) -> Unit {
 	let checking = Frontend.checkDocuments(Request {
 		settings = server.config.settings
 		roots    = Documents.roots(server.workspace, document)
@@ -605,6 +652,17 @@ fun record(server : Server, document : Document, checking : Checking) -> Unit {
 			Some(list) -> Vec.push(list, made)
 			None       -> Map.put(lists, uri, [made])
 		}
+	}
+	if let Some(loaded) = checking.loaded {
+		let modules = []
+		for group in loaded.groups {
+			for m in group { Vec.push(modules, m) }
+		}
+		Map.put(
+			server.definitions,
+			document.uri,
+			Resolve.definitionsIn(loaded.binders, modules, loaded.entry.file),
+		)
 	}
 	let depends = dependencies(checking.loaded)
 	for (uri, list) in Map.entries(lists) {
@@ -712,10 +770,10 @@ fun placeOf(printed : Printed, entry : String) -> (String, Option Span) = match 
 
 fun fileOr(file : String, entry : String) -> String = if file == "" { entry } else { file }
 
--- The lines of the file `uri`, read once for each check: an open document's
--- from its text and any other file's from disk. Only UTF-16 positions need
--- them, and a file that cannot be read converts as if it held no character
--- above U+FFFF.
+-- The lines of the file `uri`, read once for each check or request, which
+-- `texts` lasts for and may already hold: an open document's from its text
+-- and any other file's from disk. Only UTF-16 positions need them, and a file
+-- that cannot be read converts as if it held no character above U+FFFF.
 fun linesOf(server : Server, texts : Map String Lines, uri : String) -> Lines {
 	if let Some(known) = Map.get(texts, uri) { return known }
 	let text = match server.encoding {
@@ -874,4 +932,95 @@ fun formatting(server : Server, id : JSON, params : JSON) -> Unit {
 			respond(id, JArray([JSON.object([("range", whole), ("newText", JString(text))])]))
 		}
 	}
+}
+
+-- -- definitions ---------------------------------------------------------------------
+
+-- Answers with where the name at a position is declared: `null` when the
+-- position is on no name, or on one whose declaration is not known, or the
+-- document is not open. A request may be read after the `didClose` it was
+-- sent before, and an error would be shown to a user who did nothing wrong.
+--
+-- A name with one declaration is answered with it alone, and a name that
+-- means two things, as a punned field does, with both. A client that takes
+-- links is answered with links, which also say how far the name reaches: the
+-- client would otherwise guess that from the text, and guesses an operator or
+-- a qualified name wrong. A link's whole target is the declared name, since
+-- that is the only part of a declaration whose place is recorded.
+fun definition(server : Server, id : JSON, params : JSON) -> Unit {
+	let asked = do {
+		let uri = textAt(params, ["textDocument", "uri"])?
+		let line = intAt(params, ["position", "line"])?
+		let character = intAt(params, ["position", "character"])?
+		Some((uri, line, character))
+	}
+	let Some((uri, line, character)) = asked else {
+		return fail(
+			id,
+			invalidParams,
+			"'textDocument/definition' needs the document's URI and a position",
+		)
+	}
+	let Some(document) = Documents.find(server.documents, uri) else { return respond(id, JNull) }
+	-- A document that waits to be checked has changed, or something its
+	-- program reads has, since the check its definitions came from.
+	if Vec.contains(server.pending, uri) {
+		server.pending = Vec.filter(server.pending, fun(other) = other != uri)
+		check(server, document)
+	}
+	let Some(known) = Map.get(server.definitions, uri) else { return respond(id, JNull) }
+	-- The end of a line bounds a position in either encoding, so the
+	-- document's lines are needed even when no character is converted.
+	let lines = Positions.lines(document.text)
+	let texts = Map.new()
+	Map.put(texts, uri, lines)
+	let (atLine, atCol) = Positions.column(server.encoding, lines, line, character)
+	let found = definitionsAt(known, atLine, atCol)
+	if len(found) == 0 { return respond(id, JNull) }
+	let targets = []
+	for d in found {
+		let file = Documents.uriOf(server.documents, d.declared.file)
+		let range = rangeOf(server, texts, file, Some(d.declared))
+		let target = if server.links {
+			JSON.object([
+				("originSelectionRange", rangeOf(server, texts, uri, Some(d.span))),
+				("targetUri", JString(file)),
+				("targetRange", range),
+				("targetSelectionRange", range),
+			])
+		} else {
+			JSON.object([("uri", JString(file)), ("range", range)])
+		}
+		if !Vec.contains(targets, target) { Vec.push(targets, target) }
+	}
+	respond(id, if server.links || len(targets) > 1 { JArray(targets) } else { targets[0] })
+}
+
+-- The definitions of the name at line `line`, column `col`, both counted as
+-- the compiler counts them: every definition of `known` at the span of the
+-- name the position is on. A position between two names that touch, as in
+-- `a+b`, is on the one that starts there, and a position at the end of a
+-- name with nothing after it is on that name.
+fun definitionsAt(known : Vec Definition, line : Int, col : Int) -> Vec Definition {
+	var best : Option Span = None
+	for d in known {
+		let s = d.span
+		if Source.before(line, col, s.line, s.col)
+				|| Source.before(s.endLine, s.endCol, line, col) {
+			continue
+		}
+		let better = match best {
+			Some(b) -> Source.before(b.line, b.col, s.line, s.col)
+			None    -> True
+		}
+		if better { best = Some(s) }
+	}
+	let Some(at) = best else { return [] }
+	Vec.filter(
+		known,
+		fun(d) = d.span.line == at.line
+			&& d.span.col == at.col
+			&& d.span.endLine == at.endLine
+			&& d.span.endCol == at.endCol,
+	)
 }

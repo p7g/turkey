@@ -128,12 +128,15 @@ class Server:
         return message
 
     def initialize(self, encodings: list[str] | None = None, folder: Path | None = None,
-                   options: Any = None) -> Any:
+                   options: Any = None, links: bool = False) -> Any:
         general = {} if encodings is None else {"positionEncodings": encodings}
         result = self.request("initialize", {
             "processId": None,
             "rootUri": None if folder is None else folder.as_uri(),
-            "capabilities": {"general": general},
+            "capabilities": {
+                "general": general,
+                "textDocument": {"definition": {"linkSupport": links}},
+            },
             "initializationOptions": options,
         })["result"]
         self.notify("initialized", {})
@@ -155,6 +158,12 @@ class Server:
         assert message.get("method") == "textDocument/publishDiagnostics", message
         assert message["params"]["uri"] == uri, message
         return message["params"]
+
+    def definition(self, uri: str, at: dict[str, int]) -> Any:
+        """The answer to a `textDocument/definition` at the position `at` of
+        `uri`, which must be the next message."""
+        return self.request("textDocument/definition", {
+            "textDocument": {"uri": uri}, "position": at})["result"]
 
     def finish(self) -> int:
         """Shuts the server down and returns its exit status."""
@@ -201,6 +210,7 @@ def test_initialize_answers_the_capabilities(server: Server) -> None:
             "positionEncoding": "utf-16",
             "textDocumentSync": {"openClose": True, "change": 1, "save": {"includeText": False}},
             "documentFormattingProvider": True,
+            "definitionProvider": True,
         },
         "serverInfo": {"name": "turkey"},
     }
@@ -938,3 +948,408 @@ def test_the_server_works_on_one_worker_and_on_several(tmp_path: Path, workers: 
         assert server.finish() == 0
     finally:
         server.process.kill()
+
+
+def name(text: str, written: str, nth: int = 0) -> dict[str, Any]:
+    """The range of the `nth` place `text` writes `written`, counted in code
+    points: what a client that agreed on `utf-32` sends, and what any client
+    sends for a line with no character above U+FFFF before the place. A
+    `written` with two bars in it, `let |n|`, is looked for without them, and
+    the range is of what is between them."""
+    before, bar, rest = written.partition("|")
+    if bar:
+        written = rest.partition("|")[0]
+        context = before + written + rest.partition("|")[2]
+    else:
+        before, context = "", written
+    offset = -1
+    for _ in range(nth + 1):
+        offset = text.index(context, offset + 1)
+    offset += len(before)
+    line = text.count("\n", 0, offset)
+    character = offset - (text.rfind("\n", 0, offset) + 1)
+    return {"start": position(line, character), "end": position(line, character + len(written))}
+
+
+def inside(text: str, written: str, nth: int = 0) -> dict[str, int]:
+    """A position inside the `nth` place `text` writes `written`: after its
+    first character, or at its start when it has one."""
+    start = name(text, written, nth)["start"]
+    return position(start["line"], start["character"] + (1 if len(written) > 1 else 0))
+
+
+SHAPES = """\
+import Data.Set as Set
+
+type Shape = Circle(Int) | Square { side : Int }
+
+infix Combine (<+>) = join
+
+fun join(a : Shape, b : Shape) -> Int = area(a) + area(b)
+
+fun area(shape : Shape) -> Int = match shape {
+	Circle(radius) -> radius * radius
+	Square { side = s } -> s * s
+}
+
+fun grow(side : Int) -> Shape = Square { side }
+
+fun main() {
+	let total = Circle(1) <+> grow(2)
+	-- total is what a comment says
+	print(total)
+	print(Set.contains(Set.new(), "total"))
+}
+"""
+
+# Each name of `SHAPES` a test asks about, as the place it is written and the
+# place its declaration's name is written, each a text and which one of them.
+SHAPES_NAMES = {
+    "local variable": (("total", 2), ("total", 0)),
+    "parameter": (("shape", 1), ("shape", 0)),
+    "top-level function": (("area", 0), ("area", 2)),
+    "type": (("Shape", 3), ("Shape", 0)),
+    "constructor": (("Circle", 2), ("Circle", 0)),
+    "pattern variable": (("radius", 1), ("radius", 0)),
+    "operator": (("<+>", 1), ("<+>", 0)),
+    "operator's function": (("join", 0), ("join", 1)),
+    "field label": (("side", 1), ("side", 0)),
+    "qualifier": (("Set", 2), ("Set", 1)),
+}
+
+
+@pytest.mark.parametrize("kind", SHAPES_NAMES)
+def test_a_definition_is_where_the_name_is_declared(
+        server: Server, tmp_path: Path, kind: str) -> None:
+    (written, nth), (declared, which) = SHAPES_NAMES[kind]
+    server.initialize()
+    uri = (tmp_path / "main.gob").as_uri()
+    server.open(uri, SHAPES)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    use = name(SHAPES, written, nth)
+    expected = {"uri": uri, "range": name(SHAPES, declared, which)}
+    assert server.definition(uri, inside(SHAPES, written, nth)) == expected
+    # A cursor before the name's first character and one after its last are
+    # both on the name.
+    assert server.definition(uri, use["start"]) == expected
+    assert server.definition(uri, use["end"]) == expected
+
+
+def test_a_position_on_no_name_has_no_definition(server: Server, tmp_path: Path) -> None:
+    server.initialize()
+    uri = (tmp_path / "main.gob").as_uri()
+    server.open(uri, SHAPES)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    in_comment = inside(SHAPES, "total", 1)
+    in_string = inside(SHAPES, "total", 3)
+    indentation = position(in_comment["line"], 0)
+    for at in [in_comment, in_string, indentation, position(1, 0), position(3, 11),
+               inside(SHAPES, "fun"), inside(SHAPES, "match"),
+               # Past the end of an empty line, and past the end of the text.
+               position(1, 40), position(400, 0)]:
+        assert server.definition(uri, at) is None, at
+    # A number and a declaration's own name mean nothing else either.
+    assert server.definition(uri, inside(SHAPES, "(1)")) is None
+    assert server.definition(uri, inside(SHAPES, "main")) is None
+
+
+def test_a_punned_field_is_defined_twice(server: Server, tmp_path: Path) -> None:
+    server.initialize()
+    uri = (tmp_path / "main.gob").as_uri()
+    server.open(uri, SHAPES)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    found = server.definition(uri, inside(SHAPES, "side", 3))
+    assert sorted(found, key=lambda location: location["range"]["start"]["line"]) == [
+        {"uri": uri, "range": name(SHAPES, "side", 0)},
+        {"uri": uri, "range": name(SHAPES, "side", 2)},
+    ]
+
+
+def test_names_that_touch_are_told_apart(server: Server) -> None:
+    server.initialize()
+    uri = "untitled:Untitled-1"
+    text = "fun main() {\n\tlet a = 1\n\tlet b = 2\n\tprint(a+b)\n}\n"
+    server.open(uri, text)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    a, b = name(text, "a+b")["start"], name(text, "b)")["start"]
+    plus = position(a["line"], a["character"] + 1)
+    assert server.definition(uri, a) == {"uri": uri, "range": name(text, "a", 1)}
+    # Between `a` and `+` is the start of `+`, which the library declares.
+    assert server.definition(uri, plus)["uri"].endswith("/lib/Data/Num.gob")
+    assert server.definition(uri, b) == {"uri": uri, "range": name(text, "b", 0)}
+
+
+def test_a_client_that_takes_links_is_answered_with_links(server: Server, tmp_path: Path) -> None:
+    server.initialize(links=True)
+    uri = (tmp_path / "main.gob").as_uri()
+    server.open(uri, SHAPES)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    declared = name(SHAPES, "<+>", 0)
+    assert server.definition(uri, inside(SHAPES, "<+>", 1)) == [{
+        "originSelectionRange": name(SHAPES, "<+>", 1),
+        "targetUri": uri,
+        "targetRange": declared,
+        "targetSelectionRange": declared,
+    }]
+    assert len(server.definition(uri, inside(SHAPES, "side", 3))) == 2
+    assert server.definition(uri, position(1, 0)) is None
+
+
+def text_at(location: dict[str, Any]) -> str:
+    """The text of the file a location names at its range, which is on one
+    line with no character above U+FFFF before its end."""
+    assert location["uri"].startswith("file://")
+    lines = Path(location["uri"][len("file://"):]).read_text(encoding="utf-8").split("\n")
+    start, end = location["range"]["start"], location["range"]["end"]
+    assert start["line"] == end["line"]
+    return lines[start["line"]][start["character"]:end["character"]]
+
+
+def test_a_name_from_the_library_is_defined_in_the_library_file(
+        server: Server, tmp_path: Path) -> None:
+    server.initialize()
+    uri = (tmp_path / "main.gob").as_uri()
+    server.open(uri, SHAPES)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    library = (ROOT / "lib").as_uri()
+    contains = server.definition(uri, inside(SHAPES, "contains"))
+    assert contains["uri"] == library + "/Data/Set.gob"
+    assert text_at(contains) == "contains"
+    # A name the Prelude brings, an operator the library declares, and a
+    # type.
+    shown = server.definition(uri, inside(SHAPES, "print"))
+    assert shown["uri"].startswith(library + "/") and text_at(shown) == "print"
+    times = server.definition(uri, inside(SHAPES, "* radius"))
+    assert times["uri"] == library + "/Data/Num.gob" and text_at(times) == "*"
+    integer = server.definition(uri, inside(SHAPES, "Int"))
+    assert integer["uri"].startswith(library + "/") and text_at(integer) == "Int"
+    # An import's module name is the module's file, at its start.
+    module = server.definition(uri, inside(SHAPES, "Data.Set"))
+    assert module == {"uri": library + "/Data/Set.gob",
+                      "range": {"start": position(0, 0), "end": position(0, 0)}}
+
+
+HELPER = "export (twice)\n\nfun twice(count : Int) -> Int = count * 2\n"
+USES_HELPER = "import Helper (twice)\n\nfun main() {\n\tprint(twice(2))\n}\n"
+
+
+def test_a_name_from_a_file_on_disk_is_defined_in_the_file(
+        server: Server, tmp_path: Path) -> None:
+    helper = tmp_path / "Helper.gob"
+    helper.write_text(HELPER)
+    server.initialize()
+    uri = (tmp_path / "main.gob").as_uri()
+    server.open(uri, USES_HELPER)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    expected = {"uri": helper.as_uri(), "range": name(HELPER, "twice", 1)}
+    assert server.definition(uri, inside(USES_HELPER, "twice", 1)) == expected
+    # The name in the import list means the same declaration.
+    assert server.definition(uri, inside(USES_HELPER, "twice", 0)) == expected
+    assert server.definition(uri, inside(USES_HELPER, "Helper")) == {
+        "uri": helper.as_uri(), "range": {"start": position(0, 0), "end": position(0, 0)}}
+
+
+def test_a_name_from_an_open_document_is_defined_in_its_text(
+        server: Server, tmp_path: Path) -> None:
+    # The file on disk declares nothing: the open document is what is read.
+    (tmp_path / "Helper.gob").write_text("export ()\n")
+    server.initialize()
+    main = (tmp_path / "main.gob").as_uri()
+    helper = (tmp_path / "Helper.gob").as_uri()
+    moved = "-- \U0001F983\n" + HELPER
+    server.open(helper, moved)
+    assert server.diagnostics(helper)["diagnostics"] == []
+    server.open(main, USES_HELPER)
+    assert server.diagnostics(main)["diagnostics"] == []
+    assert server.definition(main, inside(USES_HELPER, "twice", 1)) == {
+        "uri": helper, "range": name(moved, "twice", 1)}
+    # And within the helper itself.
+    assert server.definition(helper, inside(moved, "count", 1)) == {
+        "uri": helper, "range": name(moved, "count", 0)}
+
+
+def test_definitions_in_an_untitled_document(tmp_path: Path) -> None:
+    folder = tmp_path / "project"
+    folder.mkdir()
+    (folder / "Helper.gob").write_text(HELPER)
+    server = Server()
+    try:
+        server.initialize(folder=folder)
+        uri = "untitled:Untitled-1"
+        text = USES_HELPER + "\nfun again(count : Int) -> Int = twice(twice(count))\n"
+        server.open(uri, text)
+        assert server.diagnostics(uri)["diagnostics"] == []
+        # A declaration in the document itself is at the document's URI.
+        assert server.definition(uri, inside(text, "count", 1)) == {
+            "uri": uri, "range": name(text, "count", 0)}
+        assert server.definition(uri, inside(text, "twice", 2)) == {
+            "uri": (folder / "Helper.gob").as_uri(), "range": name(HELPER, "twice", 1)}
+        assert server.finish() == 0
+    finally:
+        server.process.kill()
+
+
+ASTRAL_NAMES = 'fun main() {\n\tlet s = "\U0001F983\U0001F983"; let n = 1\n\tprint("\U0001F983"); print(n)\n\tprint(s)\n}\n'
+
+
+@pytest.mark.parametrize("encoding, use, declared", [("utf-16", 20, 21), ("utf-32", 19, 19)])
+def test_a_definition_after_an_astral_character_is_in_the_agreed_encoding(
+        server: Server, tmp_path: Path, encoding: str, use: int, declared: int) -> None:
+    server.initialize([encoding])
+    uri = (tmp_path / "main.gob").as_uri()
+    server.open(uri, ASTRAL_NAMES)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    expected = {"uri": uri, "range": {"start": position(1, declared), "end": position(1, declared + 1)}}
+    assert server.definition(uri, position(2, use)) == expected
+    assert server.definition(uri, position(2, use + 1)) == expected
+    # One character earlier is the parenthesis, and not the name.
+    assert server.definition(uri, position(2, use - 2)) == print_declaration(server, uri)
+    if encoding == "utf-16":
+        # A position between the two units of a character is at the character:
+        # inside the string, where no name is.
+        assert server.definition(uri, position(2, 9)) is None
+
+
+def print_declaration(server: Server, uri: str) -> Any:
+    return server.definition(uri, position(3, 2))
+
+
+@pytest.mark.parametrize("encoding, declared", [("utf-16", 24), ("utf-32", 22)])
+def test_a_definition_in_a_file_that_is_not_open_is_in_the_agreed_encoding(
+        server: Server, tmp_path: Path, encoding: str, declared: int) -> None:
+    helper = tmp_path / "Helper.gob"
+    helper.write_text(
+        'export (flock, count)\n\nlet flock = "\U0001F983\U0001F983"; let count = 2\n',
+        encoding="utf-8")
+    server.initialize([encoding])
+    uri = (tmp_path / "main.gob").as_uri()
+    text = "import Helper (flock, count)\n\nfun main() {\n\tprint(flock)\n\tprint(count)\n}\n"
+    server.open(uri, text)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    assert server.definition(uri, inside(text, "count", 1)) == {
+        "uri": helper.as_uri(),
+        "range": {"start": position(2, declared), "end": position(2, declared + 5)}}
+
+
+def test_a_request_after_an_edit_is_answered_for_the_edited_text(
+        server: Server, tmp_path: Path) -> None:
+    server.initialize()
+    uri = (tmp_path / "main.gob").as_uri()
+    server.open(uri, USES_HELPER.replace("import Helper (twice)\n", HELPER.split("\n\n")[1]))
+    assert server.diagnostics(uri)["diagnostics"] == []
+    # The edit and the request arrive together, so no check of the edited
+    # text has run when the request is read. The edit moves every name down
+    # two lines and adds a type error: the answer is for the text as edited,
+    # and what its check found is published first.
+    edited = 'let wrong : Int = "no"\n\n' + HELPER.split("\n\n")[1] + USES_HELPER.split("\n", 1)[1]
+    with server.together():
+        server.change(uri, edited, 2)
+        server.send({"jsonrpc": "2.0", "id": "after", "method": "textDocument/definition",
+                     "params": {"textDocument": {"uri": uri},
+                                "position": inside(edited, "twice", 1)}})
+    published = server.diagnostics(uri)
+    assert published["version"] == 2 and len(published["diagnostics"]) == 1
+    assert server.receive() == {"jsonrpc": "2.0", "id": "after", "result": {
+        "uri": uri, "range": name(edited, "twice", 0)}}
+    # The check the edit asked for has run: nothing more is published.
+    assert server.definition(uri, inside(edited, "count", 1)) == {
+        "uri": uri, "range": name(edited, "count", 0)}
+
+
+def test_a_request_after_an_edit_to_an_imported_document(server: Server, tmp_path: Path) -> None:
+    server.initialize()
+    main = (tmp_path / "main.gob").as_uri()
+    helper = (tmp_path / "Helper.gob").as_uri()
+    server.open(helper, HELPER)
+    assert server.diagnostics(helper)["diagnostics"] == []
+    server.open(main, USES_HELPER)
+    assert server.diagnostics(main)["diagnostics"] == []
+    asked = inside(USES_HELPER, "twice", 1)
+    assert server.definition(main, asked) == {"uri": helper, "range": name(HELPER, "twice", 1)}
+    # The declaration moves in the other document, and the request names
+    # this one, whose text is as it was: the answer is where the declaration
+    # is now.
+    moved = HELPER.replace("fun", "-- Doubles.\nfun")
+    with server.together():
+        server.change(helper, moved, 2)
+        server.send({"jsonrpc": "2.0", "id": "after", "method": "textDocument/definition",
+                     "params": {"textDocument": {"uri": main}, "position": asked}})
+    assert server.receive() == {"jsonrpc": "2.0", "id": "after", "result": {
+        "uri": helper, "range": name(moved, "twice", 1)}}
+
+
+def test_a_document_with_a_type_error_still_has_definitions(
+        server: Server, tmp_path: Path) -> None:
+    server.initialize()
+    uri = (tmp_path / "main.gob").as_uri()
+    server.open(uri, TYPE_ERROR)
+    assert len(server.diagnostics(uri)["diagnostics"]) == 1
+    assert server.definition(uri, name(TYPE_ERROR, "(n)")["end"]) is None
+    assert server.definition(uri, inside(TYPE_ERROR, "(n)")) == {
+        "uri": uri, "range": name(TYPE_ERROR, "let |n|")}
+
+
+def test_a_document_that_does_not_parse_has_no_definitions(
+        server: Server, tmp_path: Path) -> None:
+    server.initialize()
+    uri = (tmp_path / "main.gob").as_uri()
+    broken = "fun main() {\n\tlet n = 1\n\tprint(n\n}\n"
+    server.open(uri, broken)
+    assert len(server.diagnostics(uri)["diagnostics"]) == 1
+    assert server.definition(uri, inside(broken, "(n")) is None
+    # Nothing of the text that parsed before it is answered from either.
+    server.change(uri, FIXED, 2)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    assert server.definition(uri, inside(FIXED, "(n)")) == {
+        "uri": uri, "range": name(FIXED, "let |n|")}
+    with server.together():
+        server.change(uri, "\n" + broken, 3)
+        server.send({"jsonrpc": "2.0", "id": "after", "method": "textDocument/definition",
+                     "params": {"textDocument": {"uri": uri},
+                                "position": inside(FIXED, "(n)")}})
+    assert len(server.diagnostics(uri)["diagnostics"]) == 1
+    assert server.receive() == {"jsonrpc": "2.0", "id": "after", "result": None}
+
+
+def test_a_malformed_definition_request_is_an_error(server: Server) -> None:
+    server.initialize()
+    for params in [None, [1, 2], {"textDocument": {"uri": "untitled:None"}},
+                   {"textDocument": {"uri": "untitled:None"}, "position": {"line": 0}},
+                   {"position": position(0, 0)}]:
+        assert server.request("textDocument/definition", params)["error"]["code"] == -32602
+
+
+def test_a_definition_in_a_document_that_is_not_open_is_none(server: Server) -> None:
+    server.initialize()
+    uri = "untitled:Untitled-1"
+    assert server.definition(uri, position(0, 0)) is None
+    # A request sent before the document closed and read after it.
+    server.open(uri, FIXED)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    at = inside(FIXED, "(n)")
+    assert server.definition(uri, at) is not None
+    with server.together():
+        server.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+        server.send({"jsonrpc": "2.0", "id": "late", "method": "textDocument/definition",
+                     "params": {"textDocument": {"uri": uri}, "position": at}})
+    assert server.receive() == {"jsonrpc": "2.0", "id": "late", "result": None}
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])
+@pytest.mark.parametrize("ending", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_a_position_past_the_end_of_a_line_is_at_its_end(
+        server: Server, encoding: str, ending: str) -> None:
+    server.initialize([encoding])
+    uri = "untitled:Untitled-1"
+    text = "export (same)\n\nfun same(count : Int) -> Int = count\n".replace("\n", ending)
+    server.open(uri, text)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    declared = name(text, "count", 0)
+    end = name(text, "count", 1)["end"]
+    # The end of the line, the character after it, which a line that ends in
+    # CRLF has and is no part of the line, and one far past both.
+    for character in [end["character"], end["character"] + 1, 200]:
+        assert server.definition(uri, position(end["line"], character)) == {
+            "uri": uri, "range": declared}, character
+    # The same past the end of a line that ends in no name.
+    assert server.definition(uri, position(0, 200)) is None

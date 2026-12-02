@@ -22,11 +22,12 @@ export (Config(..), serve)
 --- open document reported about it, so a file that is not open has
 --- diagnostics too, under its `file:` URI. A check that stopped at an error
 --- says nothing about the files it did not reach, and what an earlier check
---- of the same document reported about those is kept until a check finishes
---- or the file changes.
+--- of the same document reported about those is kept until a check
+--- finishes. Of what the checks found in an open document, only what was
+--- found in its latest text that a check has read is published.
 ---
 --- A file is published only when its diagnostics change, and an open
---- document's carry the version its check read. So after an edit that
+--- document's carry the version of the text they were found in. So after an edit that
 --- leaves a document's diagnostics as they were, the client keeps the ones it
 --- has, under the earlier version.
 ---
@@ -42,6 +43,8 @@ import System.File as File
 import System.IO as IO
 import System.Sync as Sync
 import System.Task as Task
+import Time.Deadline as Deadline
+import Time.Deadline (Deadline)
 import Time.Duration as Duration
 import Turkey.Diag as Diag
 import Turkey.Diag (Diag(..), Note(..), Printed(..), Severity(..))
@@ -71,10 +74,11 @@ type Config = Config {
 	settings : Settings
 }
 
--- How long the server waits after a document changes for another message
--- before it starts a check, in milliseconds. A check started on every
--- keystroke would report on text the next keystroke replaces, and holds up
--- everything behind it until it ends.
+-- How long after a document last opened, changed, closed or was saved the
+-- server starts a check, in milliseconds. Another such message in that time
+-- starts the wait again, and a message of any other kind does not. A check
+-- started on every keystroke would report on text the next keystroke
+-- replaces, and holds up everything behind it until it ends.
 let quiet = 100
 
 type Phase
@@ -101,29 +105,37 @@ type Server = Server {
 	published : Map String (Vec JSON)
 	-- The open documents to check, by URI, the next one first.
 	var pending : Vec String
-	-- Whether the queue has been found empty since a document last changed.
-	var settled : Bool
+	-- When the first of the checks waiting may start: `quiet` after the
+	-- last message that asked for one. `None` once that time has come with
+	-- nothing queued, and until another such message.
+	var due : Option Deadline
 }
 
 -- What checks of one open document, as an entry, have reported.
 type Report = Report {
-	-- The diagnostics, by the URI of the file each is in, in the order the
-	-- check printed them.
-	var found : Map String (Vec JSON)
+	-- What was found in each file, by the file's URI, in the order the check
+	-- printed it. The document itself is always among them, first.
+	var found : Map String Finding
 	-- The absolute path of every file the program was loaded from, or `None`
 	-- when the latest check did not load the whole program, and what it
 	-- would read is not known.
 	var reads : Option (Set.Set String)
-	-- The version of the document the latest check read.
-	var version : Int
+}
+
+-- What one check found in one file, and which text of the file it read.
+type Finding = Finding {
+	-- The revision and the version of the open document the check read as
+	-- this file (`Document.revision`, `Document.version`), or `None` when it
+	-- read the file from disk.
+	read        : Option (Int, Int)
+	diagnostics : Vec JSON
 }
 
 --- Serves one client on the standard input and output, and ends the
 --- process when the client asks it to, the input ends, or a header gives
 --- no length: with status 0 when it ends after a `shutdown` request, and 1
---- otherwise. Writes only protocol messages to
---- the standard output, and what it cannot tell the client to the standard
---- error.
+--- otherwise. Writes only protocol messages to the standard output, and
+--- what it cannot tell the client to the standard error.
 ---
 --- Must run inside a `Diag.withSession` and a `Lint.withRun`, which the tasks
 --- it starts share; each check runs in a session and a run of its own.
@@ -142,7 +154,7 @@ fun serve(config : Config) -> Unit {
 		reports   = Map.new()
 		published = Map.new()
 		pending   = []
-		settled   = True
+		due       = None
 	}
 	let inbox : Sync.Mutex (Vec Incoming) = Sync.mutex([])
 	let arrived = Sync.condition(inbox)
@@ -173,18 +185,25 @@ fun run(
 		let batch = if len(server.pending) == 0 {
 			Sync.waitForUnbounded(arrived, take)
 		} else {
-			-- Once the queue has been quiet since the last change, the checks
-			-- still pending follow each other without waiting again.
-			let wait = if server.settled { 0 } else { quiet }
-			-- With one worker the reading task runs only while this one
-			-- waits, and a wait that is over at once is no wait: let it
-			-- queue what arrived during the last check.
-			if server.settled { Task.yield() }
-			Option.unwrapOr(Sync.waitFor(arrived, Duration.millis(wait), take), [])
+			match server.due {
+				-- Only a message that asks for a check moves the time the
+				-- wait ends at, so no stream of other messages postpones
+				-- one: once the time has come, the wait takes what is
+				-- queued and ends at once when nothing is.
+				Some(due) -> Option.unwrapOr(Sync.waitFor(arrived, due, take), [])
+				-- The checks still waiting follow each other without
+				-- another wait. With one worker the reading task runs only
+				-- while this one waits, so let it queue what arrived
+				-- during the last check.
+				None -> {
+					Task.yield()
+					Option.unwrapOr(Sync.waitFor(arrived, Duration.millis(0), take), [])
+				}
+			}
 		}
 		for incoming in batch { handle(server, incoming) }
 		if len(batch) == 0 {
-			server.settled = True
+			server.due = None
 			checkNext(server)
 		}
 	}
@@ -432,10 +451,9 @@ fun didOpen(server : Server, params : JSON) -> Unit {
 	let version = Option.unwrapOr(intAt(params, ["textDocument", "version"]), 0)
 	let _ = Documents.open(server.documents, uri, text, version)
 	let _ = Map.delete(server.reports, uri)
-	forget(server, uri)
 	-- A document that opens may stand in for a file any program reads, or one
 	-- it looked for and did not find.
-	schedule(server, uri, Vec.map(Documents.all(server.documents), _.uri))
+	schedule(server, Some(uri), Vec.map(Documents.all(server.documents), _.uri))
 }
 
 fun didChange(server : Server, params : JSON) -> Unit {
@@ -457,8 +475,7 @@ fun didChange(server : Server, params : JSON) -> Unit {
 	let Some(document) = Documents.change(server.documents, uri, whole, version) else {
 		return log("ignored a change to '${uri}', which is not open")
 	}
-	forget(server, uri)
-	schedule(server, uri, readers(server, document))
+	schedule(server, Some(uri), readers(server, document))
 }
 
 fun didClose(server : Server, params : JSON) -> Unit {
@@ -467,12 +484,13 @@ fun didClose(server : Server, params : JSON) -> Unit {
 	}
 	let Some(_) = Documents.close(server.documents, uri) else { return }
 	let _ = Map.delete(server.reports, uri)
-	forget(server, uri)
+	-- What other documents' checks found in it was found in a text that is
+	-- gone.
+	for report in Map.values(server.reports) { let _ = Map.delete(report.found, uri) }
 	server.pending = Vec.filter(server.pending, fun(other) = other != uri)
 	publish(server)
 	-- The file, if there is one, is read where the document was.
-	let rest = Vec.map(Documents.all(server.documents), _.uri)
-	if len(rest) > 0 { schedule(server, rest[0], rest) }
+	schedule(server, None, Vec.map(Documents.all(server.documents), _.uri))
 }
 
 fun didSave(server : Server, params : JSON) -> Unit {
@@ -482,15 +500,7 @@ fun didSave(server : Server, params : JSON) -> Unit {
 	let Some(_) = Documents.find(server.documents, uri) else { return }
 	-- A save is when files that are not open change too, written by whatever
 	-- the client runs on it, so every open document is checked again.
-	schedule(server, uri, Vec.map(Documents.all(server.documents), _.uri))
-}
-
--- Drops what the checks of other documents reported about the file `uri`:
--- its text is no longer the text they read.
-fun forget(server : Server, uri : String) -> Unit {
-	for (entry, report) in Map.entries(server.reports) {
-		if entry != uri { let _ = Map.delete(report.found, uri) }
-	}
+	schedule(server, Some(uri), Vec.map(Documents.all(server.documents), _.uri))
 }
 
 -- The open documents whose programs read `changed`, or may: one whose latest
@@ -512,10 +522,14 @@ fun readers(server : Server, changed : Document) -> Vec String {
 	out
 }
 
--- Puts `first` at the head of the documents to check, and `others` behind
--- those already waiting.
-fun schedule(server : Server, first : String, others : Vec String) -> Unit {
-	let pending = [first]
+-- Puts `first`, if there is one, at the head of the documents to check, and
+-- `others` behind those already waiting. A document that changed goes first:
+-- its own check is the one that says most about it.
+fun schedule(server : Server, first : Option String, others : Vec String) -> Unit {
+	let pending = match first {
+		Some(uri) -> [uri]
+		None      -> []
+	}
 	for uri in server.pending {
 		if !Vec.contains(pending, uri) { Vec.push(pending, uri) }
 	}
@@ -523,7 +537,7 @@ fun schedule(server : Server, first : String, others : Vec String) -> Unit {
 		if !Vec.contains(pending, uri) { Vec.push(pending, uri) }
 	}
 	server.pending = pending
-	server.settled = False
+	server.due = Some(Deadline.after(Duration.millis(quiet)))
 }
 
 -- -- diagnostics ---------------------------------------------------------------------
@@ -552,33 +566,44 @@ fun checkNext(server : Server) -> Unit {
 -- Makes `checking` the latest check of `document`.
 fun record(server : Server, document : Document, checking : Checking) -> Unit {
 	let texts = Map.new()
-	let found : Map String (Vec JSON) = Map.new()
+	let lists : Map String (Vec JSON) = Map.new()
+	Map.put(lists, document.uri, [])
 	for printed in checking.diagnostics {
 		let (file, span) = placeOf(printed, document.uri)
 		let uri = Documents.uriOf(server.documents, file)
 		let made = diagnostic(server, texts, printed.diag, uri, span)
-		match Map.get(found, uri) {
+		match Map.get(lists, uri) {
 			Some(list) -> Vec.push(list, made)
-			None       -> Map.put(found, uri, [made])
+			None       -> Map.put(lists, uri, [made])
 		}
+	}
+	-- Every open document is read as it is now, this check being the only
+	-- thing running.
+	let found = Map.new()
+	for (uri, list) in Map.entries(lists) {
+		Map.put(found, uri, Finding {
+			read = match Documents.find(server.documents, uri) {
+				Some(read) -> Some((read.revision, read.version))
+				None       -> None
+			}
+			diagnostics = list
+		})
 	}
 	let report = match Map.get(server.reports, document.uri) {
 		Some(report) -> report
 		None -> {
-			let report = Report { found = Map.new(), reads = None, version = document.version }
+			let report = Report { found = Map.new(), reads = None }
 			Map.put(server.reports, document.uri, report)
 			report
 		}
 	}
-	report.version = document.version
-	if Option.isSome(checking.checked) {
+	if Option.isSome(checking.checked) || len(report.found) == 0 {
 		report.found = found
 	} else {
 		-- The check stopped at an error, and says nothing about the files it
-		-- did not reach: what is known about those stands. The document itself
-		-- it always reads.
-		let _ = Map.delete(report.found, document.uri)
-		for (uri, list) in Map.entries(found) { Map.put(report.found, uri, list) }
+		-- did not reach: what is known about those stands, each with the
+		-- text it was found in.
+		for (uri, finding) in Map.entries(found) { Map.put(report.found, uri, finding) }
 	}
 	report.reads = match checking.loaded {
 		Some(loaded) -> {
@@ -703,57 +728,73 @@ fun diagnostic(
 -- Publishes the diagnostics of every file whose diagnostics are not the ones
 -- last published for it. An open document that has been checked is
 -- published once even with none, so that its client hears the check ended.
+--
+-- What is published for an open document is what was found in the latest
+-- of its texts that any check has read, under that text's version. A
+-- finding in an earlier text, or in the file on disk the document stands in
+-- for, is left out, so no diagnostic is published under a version it was
+-- not found in.
 fun publish(server : Server) -> Unit {
-	let now : Map String (Vec JSON) = Map.new()
+	let now : Map String Finding = Map.new()
 	for document in Documents.all(server.documents) {
 		let Some(report) = Map.get(server.reports, document.uri) else { continue }
-		if !Map.contains(now, document.uri) { Map.put(now, document.uri, []) }
-		for (uri, found) in Map.entries(report.found) {
-			let list = match Map.get(now, uri) {
-				Some(list) -> list
-				None -> {
-					let list = []
-					Map.put(now, uri, list)
-					list
-				}
+		for (uri, finding) in Map.entries(report.found) {
+			let open = Option.isSome(Documents.find(server.documents, uri))
+			if open && Option.isNone(finding.read) { continue }
+			let fresh = fun() = Finding {
+				read        = finding.read
+				diagnostics = Vec.slice(finding.diagnostics, 0, len(finding.diagnostics))
 			}
-			-- Two documents whose programs share a file both report what is
-			-- wrong in it.
-			for d in found {
-				if !Vec.contains(list, d) { Vec.push(list, d) }
+			match Map.get(now, uri) {
+				None -> Map.put(now, uri, fresh())
+				Some(best) -> {
+					let (given, held) = (revisionOf(finding), revisionOf(best))
+					if given > held {
+						Map.put(now, uri, fresh())
+					} else if given == held {
+						-- Two documents whose programs share a file both report
+						-- what is wrong in it.
+						for d in finding.diagnostics {
+							if !Vec.contains(best.diagnostics, d) { Vec.push(best.diagnostics, d) }
+						}
+					}
+				}
 			}
 		}
 	}
 	for uri in Map.keys(server.published) {
 		if !Map.contains(now, uri) {
-			if len(Map.getOr(server.published, uri, [])) > 0 { announce(server, uri, []) }
+			if len(Map.getOr(server.published, uri, [])) > 0 { announce(uri, None, []) }
 			let _ = Map.delete(server.published, uri)
 		}
 	}
-	for (uri, list) in Map.entries(now) {
+	for (uri, finding) in Map.entries(now) {
 		let open = Option.isSome(Documents.find(server.documents, uri))
-		match Map.get(server.published, uri) {
-			Some(before) -> if before != list {
-				announce(server, uri, list)
-				Map.put(server.published, uri, list)
+		let changed = match Map.get(server.published, uri) {
+			Some(before) -> before != finding.diagnostics
+			None         -> open || len(finding.diagnostics) > 0
+		}
+		if changed {
+			let version = match finding.read {
+				Some((_, version)) -> Some(version)
+				None               -> None
 			}
-			None -> if open || len(list) > 0 {
-				announce(server, uri, list)
-				Map.put(server.published, uri, list)
-			}
+			announce(uri, version, finding.diagnostics)
+			Map.put(server.published, uri, finding.diagnostics)
 		}
 	}
 }
 
-fun announce(server : Server, uri : String, diagnostics : Vec JSON) -> Unit {
+-- Which of a document's texts `finding` was found in, with the file on disk
+-- before them all.
+fun revisionOf(finding : Finding) -> Int = match finding.read {
+	Some((revision, _)) -> revision
+	None                -> 0
+}
+
+fun announce(uri : String, version : Option Int, diagnostics : Vec JSON) -> Unit {
 	let members = [("uri", JString(uri))]
-	-- The version the document's own check read, which a change not yet
-	-- checked has left behind.
-	if Option.isSome(Documents.find(server.documents, uri)) {
-		if let Some(report) = Map.get(server.reports, uri) {
-			Vec.push(members, ("version", JInt(report.version)))
-		}
-	}
+	if let Some(version) = version { Vec.push(members, ("version", JInt(version))) }
 	Vec.push(members, ("diagnostics", JArray(diagnostics)))
 	notify("textDocument/publishDiagnostics", JSON.object(members))
 }

@@ -2387,9 +2387,9 @@ fun jumpOnSpinePasses(e : Core, id : Int) -> Bool = match e.kind {
 -- The value is a value, so binding it before the join moves no effect. It is
 -- bound outside the join, so every variable it reads must be in scope there:
 -- none may be one `rest` binds before its jump. It is bound as a call binds
--- its arguments (`applyNames`), so a lambda is substituted only where the
--- parameter is read at most once, and is otherwise named; whether its body
--- is then copied into a call is the inliner's size limit to decide.
+-- its arguments (`applyNames`), except a lambda the body does not read
+-- exactly once as a callee (`closureShared`), which is bound with a `let`
+-- around the join, so that its closure is made once.
 fun invariantParams(r : Reducer, e : Core) -> Option Core = match e.kind {
 	CJoin(name, id, params, body, rest, True) -> {
 		let entries = joinJumps(rest, id)
@@ -2422,31 +2422,66 @@ fun invariantParams(r : Reducer, e : Core) -> Option Core = match e.kind {
 		}
 		let dropped = fun(j : Core) = Some(mkCore(j.ty, j.span, CJump(ById(id), kept(jumpArgs(j)))))
 		let ps = Vec.new(len(params))
+		-- With the jumps no longer passing them, what reads the dropped
+		-- parameters is the body's own code.
+		let looped = replaceJumps(body, id, dropped)
 		let names = Vec.new(len(params))
 		let values = Vec.new(len(params))
+		let closures = Vec.new(len(params))
 		for var i = 0; i < len(params); i = i + 1 {
 			if keep[i] {
 				Vec.push(ps, params[i])
+			} else if closureShared(entry[i], looped, params[i].id) {
+				Vec.push(closures, (params[i], entry[i]))
 			} else {
 				Vec.push(names, (params[i].name, params[i].id))
 				Vec.push(values, entry[i])
 			}
 		}
-		let out = mkCore(
+		var out = mkCore(
 			e.ty,
 			e.span,
 			CJoin(
 				name,
 				id,
 				Vec.toArray(ps),
-				replaceJumps(body, id, dropped),
+				looped,
 				replaceJumps(rest, id, dropped),
 				True,
 			),
 		)
+		for (p, value) in closures {
+			out = mkCore(e.ty, value.span, CLet(p.name, p.id, p.ty, value, out, []))
+		}
 		Some(applyNames(r, names, values, out, e.ty, Moving))
 	}
 	_ -> None
+}
+
+-- Returns whether the lambda `value`, hoisted out of a loop as the parameter
+-- `id`, is to be bound by a `let` rather than substituted into `body`.
+--
+-- Substitute it only into one call, where `beta` reduces it and no closure is
+-- made. `applyNames` substitutes a lambda at every read, which would copy its
+-- body once per call, and at a read that is not a call would make a closure
+-- on every iteration of the loop.
+fun closureShared(value : Core, body : Core, id : Int) -> Bool = match value.kind {
+	CLam(_, _, _) -> !(atMostOnce(usesOf(body, id).reads) && onlyCalled(body, id))
+	_             -> False
+}
+
+-- Returns whether every read of the binder `id` in `e` is the function of a
+-- call.
+fun onlyCalled(e : Core, id : Int) -> Bool = match e.kind {
+	CVar(ById(read)) -> read != id
+	CApp(fn, args) -> {
+		let fnOk = match fn.kind {
+			CVar(ById(_)) -> True
+			_             -> onlyCalled(fn, id)
+		}
+		fnOk && Iter.all(args, onlyCalled(_, id))
+	}
+	_ -> !anyKid(e.kind, fun(k) = !onlyCalled(k, id))
 }
 
 -- Returns whether a jump to `id` is on the spine of `e`, through `let`s and

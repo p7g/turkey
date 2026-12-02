@@ -1,0 +1,115 @@
+export (
+	Stream(..),
+	toStream,
+)
+
+--- A lazy sequence of values, built from a start state and a step function
+--- whose state type is hidden. Building a stream, or mapping over it, pulls
+--- nothing; each walk with `for` or an `Iter` function starts again from the
+--- start state, so a stream can be walked any number of times.
+---
+---     let evens = Stream(0, fun(i) = if i >= 10 { Done } else { Yield(i, i + 2) })
+---     for x in evens <&> \_ * 3 { print(x) }
+---
+--- **Cost.** A stream is fast when its consumer sees the code that built it:
+--- when the builder and the loop that walks the stream end up in one function,
+--- after inlining, the layers collapse into one loop that allocates nothing per
+--- element and runs as fast as a hand-written loop. A stream that crosses a
+--- boundary the optimizer cannot see through costs one indirect call per
+--- element for the whole pipeline and one boxed `Yield` per element yielded,
+--- about twice a hand-written loop. Such boundaries are a function too large
+--- to inline or a recursive one, a field of a record, or an element of an
+--- array.
+
+import Iter (Iterator(..), Step(..))
+
+--- Returns `Yield` with the next element and the state after it, or `Done`.
+--- The step function is called with each state it returned, and never twice
+--- with the same state within one walk.
+type Stream a = Stream[s](s, fun(s) -> Step a s)
+
+-- The stream is its own cursor: `next` opens it, steps it, and packs the state
+-- after the step back up with the same step function. A saved cursor is
+-- therefore the rest of the stream, and resuming it walks on from there. When
+-- the loop sees the stream being built, the optimizer reduces the opening of
+-- that known build, so neither the stream nor the repack survives.
+instance Iterator (Stream a) {
+	type Item = a
+	type Cursor = Stream a
+
+	fun iter(st) = st
+
+	fun next(_, cur) = match cur {
+		Stream(s, step) -> match step(s) {
+			Done        -> Done
+			Yield(x, t) -> Yield(x, Stream(t, step))
+		}
+	}
+}
+
+--- Returns a stream of `f` applied to each element, lazily: `f` runs once per
+--- element pulled, each time the element is pulled.
+instance Functor Stream {
+	fun map(st, f) = match st {
+		Stream(s0, step) -> Stream(s0, fun(s) = match step(s) {
+			Done        -> Done
+			Yield(x, t) -> Yield(f(x), t)
+		})
+	}
+}
+
+--- `pure(x)` is the stream of `x` alone. `map2(xs, ys, f)` is `f` applied to
+--- every pair, with `xs` varying slowest: `ys` is walked again from its start
+--- for each element of `xs`, as `bind` does.
+instance Applicative Stream {
+	fun pure(x) = Stream(True, fun(more) = if more { Yield(x, False) } else { Done })
+
+	fun map2(xs, ys, f) = bind(xs, fun(x) = map(ys, fun(y) = f(x, y)))
+}
+
+--- `bind(xs, f)` is the elements of `f(x)` for each `x` of `xs` in turn, each
+--- inner stream walked to its end before the next element of `xs` is pulled.
+---
+--- **Cost.** The inner stream lives in the state, where the optimizer cannot
+--- see its builder, so each element costs a call through the inner step
+--- function and an allocation for the state that holds the inner stream.
+instance Monad Stream {
+	fun bind(st, f) = match st {
+		Stream(s0, step) -> Stream((s0, None), fun(state) = flatStep(step, f, state))
+	}
+}
+
+-- Steps the outer stream until an inner stream yields. The state is the outer
+-- state with the inner stream being walked, which is `None` between inner
+-- streams.
+fun flatStep(
+	step : fun(s) -> Step a s,
+	f : fun(a) -> Stream b,
+	state : (s, Option (Stream b)),
+) -> Step b (s, Option (Stream b)) {
+	var (outer, current) = state
+	loop {
+		match current {
+			Some(inner) -> match next(inner, inner) {
+				Yield(y, rest) -> return Yield(y, (outer, Some(rest)))
+				Done           -> { current = None }
+			}
+			None -> match step(outer) {
+				Done -> return Done
+				Yield(x, t) -> {
+					outer = t
+					current = Some(f(x))
+				}
+			}
+		}
+	}
+}
+
+--- Returns the elements of `it` as a stream, which walks `it` afresh each time
+--- it is walked. Any `Iterator` converts, including one that is not a
+--- `Functor`, such as a `Range`.
+---
+--- **Cost.** The stream's state is the cursor of `it` and its step function
+--- calls `next`, so walking it costs what walking `it` costs when the consumer
+--- sees this call, and an indirect call per element when it does not.
+fun toStream[Iterator c](it : c) -> Stream (Item c) = Stream(iter(it), fun(k) = next(it, k))

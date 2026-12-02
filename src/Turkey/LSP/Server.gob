@@ -66,11 +66,12 @@ export (Config(..), serve)
 --- server registers for, on every `.gob` file and on every directory that
 --- appears or goes, with a client that takes registrations). The open
 --- documents whose programs read the file, or a file under the directory,
---- are then checked again, as after a change to an open document, and
---- every open document when a file or a directory appears, since any
---- program may find a module there. With a client that does not watch, a file's change on disk is
---- noticed when a change or a save in an open document has its program
---- checked again.
+--- are then checked again, as after a change to an open document. When a
+--- file appears every open document is, since any program may find a
+--- module there, and when a directory appears, each whose program could
+--- have modules in it. With a client that does not watch, a file's change
+--- on disk is noticed when a change or a save in an open document has its
+--- program checked again.
 ---
 --- **Input that is not the protocol.** A message whose header gives its
 --- length and is wrong in some other way, or whose content is not JSON, is
@@ -648,10 +649,11 @@ fun didChangeWatchedFiles(server : Server, params : JSON) -> Unit {
 	let Some(JArray(changes)) = JSON.get(params, "changes") else {
 		return log("ignored a malformed 'workspace/didChangeWatchedFiles'")
 	}
-	-- The files that changed or went, and the directories that went, each
-	-- ending in `/`.
+	-- The files that changed or went, the directories that went and the
+	-- directories that appeared.
 	let paths = Set.new()
 	let gone : Vec String = []
+	let risen : Vec String = []
 	var appeared = False
 	for change in changes {
 		let Some(uri) = textAt(change, ["uri"]) else { continue }
@@ -659,13 +661,12 @@ fun didChangeWatchedFiles(server : Server, params : JSON) -> Unit {
 		let kind = intAt(change, ["type"])
 		if !String.endsWith(path, ".gob") {
 			-- Not a module, but it may be a directory of them. One that went
-			-- cannot be asked what it was, so it is taken for one wherever a
-			-- file that was read is under it. Any other change to a path
-			-- that is no module's is nothing to a program.
+			-- cannot be asked what it was, so it is taken for one. Any other
+			-- change to a path that is no module's is nothing to a program.
 			if kind == Some(fileDeleted) {
-				Vec.push(gone, path + "/")
+				Vec.push(gone, path)
 			} else if kind == Some(fileCreated) && Either.isRight(File.listPath(path)) {
-				appeared = True
+				Vec.push(risen, path)
 			}
 			continue
 		}
@@ -678,27 +679,59 @@ fun didChangeWatchedFiles(server : Server, params : JSON) -> Unit {
 		Set.add(paths, path)
 		if kind == Some(fileCreated) { appeared = True }
 	}
-	for directory in gone { touchUnder(server, directory) }
-	if len(paths) == 0 && len(gone) == 0 && !appeared { return }
+	for directory in gone { touchUnder(server, directory + "/") }
 	let waiting = []
 	for document in Documents.all(server.documents) {
 		-- A file that appears may be a module an import looked for and did
 		-- not find, or one that comes before the file an import found, in a
-		-- program that read no file at its path. A file that changed or went
-		-- matters to the programs that read it, and to one whose latest
-		-- check did not load its whole program, which may read any file.
+		-- program that read no file at its path, and so may a file of a
+		-- directory that appears. A file that changed or went matters to the
+		-- programs that read it, and so does a directory that went, to the
+		-- programs that read a file under it.
+		--
+		-- A program whose latest check did not load all of it may read any
+		-- file, but of the directories only one that could hold its modules:
+		-- an editor makes and removes files of its own beside each file it
+		-- writes, and every one of those is reported as a path that went.
+		let could = holdsModules(server, document, _)
 		let reads = appeared
+			|| Iter.any(risen, could)
 			|| match Map.get(server.reads, document.uri) {
 				Some(Some(files)) -> Iter.any(
 					Set.elements(files),
 					fun(file : String) = Set.contains(paths, file)
-						|| Iter.any(gone, String.startsWith(file, _)),
+						|| Iter.any(
+							gone,
+							fun(directory : String) = String.startsWith(file, directory + "/"),
+						),
 				)
-				_ -> True
+				_ -> len(paths) > 0 || Iter.any(gone, could)
 			}
 		if reads { Vec.push(waiting, document.uri) }
 	}
 	if len(waiting) > 0 { schedule(server, None, waiting) }
+}
+
+-- Whether the directory at the absolute path `directory` could hold modules
+-- of the program whose entry is `document`: it is inside one of the
+-- program's roots or the library, and every directory from there down to it
+-- is named as a part of a module's name is, with a capital letter first.
+fun holdsModules(server : Server, document : Document, directory : String) -> Bool {
+	let roots = Array.append(
+		Documents.roots(server.workspace, document),
+		[server.workspace.library],
+	)
+	for root in roots {
+		if let Some(below) = String.stripPrefix(directory, root + "/") {
+			if Iter.all(String.split(below, "/"), startsCapital) { return True }
+		}
+	}
+	False
+}
+
+fun startsCapital(name : String) -> Bool {
+	for c in String.codePoints(name) { return Char.toInt(c) >= 65 && Char.toInt(c) <= 90 }
+	False
 }
 
 -- The open documents whose programs read `changed`, or may: one whose latest

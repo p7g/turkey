@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import shutil
 import subprocess
 import threading
 import time
@@ -1618,13 +1619,15 @@ def test_a_directory_that_goes_or_appears_is_noticed(server: Server, tmp_path: P
     server.open(uri, text)
     assert server.diagnostics(uri)["diagnostics"] == []
     # A client may report a directory alone, and none of the files in it.
-    moved = tmp_path / "Old"
-    directory.rename(moved)
-    server.watched((directory, DELETED), (moved, CREATED))
+    # One that goes has the documents checked that read a file under it.
+    shutil.rmtree(directory)
+    server.watched((directory, DELETED))
     [diagnostic] = server.diagnostics(uri)["diagnostics"]
     assert "cannot find module 'Lib.B'" in diagnostic["message"]
-    moved.rename(directory)
-    server.watched((moved, DELETED), (directory, CREATED))
+    # One that appears, where modules of the program could be.
+    directory.mkdir()
+    (directory / "B.gob").write_text(GOOD_B)
+    server.watched((directory, CREATED))
     assert server.diagnostics(uri)["diagnostics"] == []
     # A file that is no module's, and a directory no file was read from,
     # have nothing checked again: `A` would be found broken if it were.
@@ -1662,3 +1665,24 @@ def test_a_client_may_refuse_to_watch(server: Server, tmp_path: Path) -> None:
             break
         time.sleep(0.05)
     assert b"the client refused a request" in server.errors
+
+
+def test_an_editors_own_files_have_nothing_checked_again(server: Server, tmp_path: Path) -> None:
+    server.initialize(watching=True)
+    uri = (tmp_path / "A.gob").as_uri()
+    server.open(uri, USES_B)
+    [diagnostic] = server.diagnostics(uri)["diagnostics"]
+    assert "cannot find module 'B'" in diagnostic["message"]
+    # The module is there now and nothing says so, which a check of `A`
+    # would find and publish. What is reported is what an editor leaves
+    # around a write: a probe file and a swap file, made and removed, and a
+    # directory where no module of the program could be.
+    (tmp_path / "B.gob").write_text(GOOD_B)
+    (tmp_path / ".cache").mkdir()
+    server.watched((tmp_path / "4913", CREATED), (tmp_path / "4913", DELETED),
+                   (tmp_path / ".A.gob.swp", DELETED), (tmp_path / ".cache", CREATED),
+                   (tmp_path / ".cache", DELETED), (tmp_path / "build" / "Out", DELETED))
+    assert server.definition(uri, position(0, 0)) is None
+    # A directory that goes where its modules could be has it checked.
+    server.watched((tmp_path / "Lib", DELETED))
+    assert server.diagnostics(uri)["diagnostics"] == []

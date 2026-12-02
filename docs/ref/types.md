@@ -794,8 +794,9 @@ constructor named `C`. The compiler decides as follows:
    type.
 2. Otherwise, if `C` is the name of the type being declared, it is a data type:
    `type Meters = Meters(Float)` is always one.
-3. Otherwise, if `C` names a type that is already known (a primitive, a type
-   declared anywhere in the same module, or an imported type), it is an alias.
+3. Otherwise, if `C` is the name of a primitive type, of a type declared
+   anywhere in the same module, or of a type declared in a module this one
+   imports, directly or through another import, it is an alias.
 4. Otherwise it is a data type with one constructor named `C`.
 
 Any other right-hand side, such as `Option e` or `Either Int e`, is an alias,

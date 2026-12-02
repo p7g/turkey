@@ -1,0 +1,212 @@
+export (
+	Document(..),
+	Store,
+	store,
+	open,
+	change,
+	close,
+	find,
+	all,
+	sources,
+	Workspace(..),
+	roots,
+	buildsLibrary,
+	fileURI,
+	uriOf,
+	pathOf,
+	directoryOf,
+	within,
+)
+
+--- The documents a client has open, and where the modules of a program whose
+--- entry is one of them are looked for.
+---
+--- A document is known by the URI the client opened it with, spelled as the
+--- client spelled it, and its text is the client's: the server never reads an
+--- open document from disk.
+
+import Turkey.Modules as Modules
+import Turkey.Source (Source(..))
+
+--- An open document.
+type Document = Document {
+	--- The URI the client names it by.
+	uri : String
+	--- The absolute path of the file the URI names, or `None` for a URI that
+	--- names no file, such as `untitled:Untitled-1`
+	--- (`Modules.documentPath`).
+	path : Option String
+	--- The text, as the client last sent it.
+	var text : String
+	--- The version the client gave that text.
+	var version : Int
+}
+
+--- The open documents, by URI, in the order they were opened.
+type Store = Store { documents : Map String Document }
+
+--- Returns a store with no document open.
+fun store() -> Store = Store { documents = Map.new() }
+
+--- Opens the document `uri` with `text` at `version`, and returns it. A
+--- document already open under `uri` is replaced.
+fun open(s : Store, uri : String, text : String, version : Int) -> Document {
+	let document = Document {
+		uri     = uri
+		path    = Modules.documentPath(uri)
+		text    = text
+		version = version
+	}
+	Map.put(s.documents, uri, document)
+	document
+}
+
+--- Replaces the text of the open document `uri`, and returns the document,
+--- or `None` if no document is open under `uri`.
+fun change(s : Store, uri : String, text : String, version : Int) -> Option Document {
+	let document = Map.get(s.documents, uri)?
+	document.text = text
+	document.version = version
+	Some(document)
+}
+
+--- Closes the document `uri`, and returns it, or `None` if no document is
+--- open under `uri`.
+fun close(s : Store, uri : String) -> Option Document {
+	let document = Map.get(s.documents, uri)?
+	let _ = Map.delete(s.documents, uri)
+	Some(document)
+}
+
+--- Returns the open document `uri`.
+fun find(s : Store, uri : String) -> Option Document = Map.get(s.documents, uri)
+
+--- Returns every open document, in the order they were opened.
+fun all(s : Store) -> Array Document = Map.values(s.documents)
+
+--- Returns every open document as a source named by its URI, which is what a
+--- check reads in place of the disk (`Turkey.Frontend.Request.documents`).
+fun sources(s : Store) -> Vec Source =
+	Vec.map(all(s), fun(d) = Source { name = d.uri, text = d.text })
+
+--- Where the server looks for modules.
+type Workspace = Workspace {
+	--- The absolute path of the shipped library.
+	library : String
+	--- The absolute path of the directory a document with no file of its own
+	--- is taken to be in: the client's first workspace folder, or the
+	--- server's working directory when the client named none.
+	var folder : String
+	--- The absolute paths of the source roots the client configured: each is
+	--- a directory that module names are taken against, for every file
+	--- under it.
+	var sourceRoots : Vec String
+}
+
+--- Returns the directories the modules of the program whose entry is
+--- `document` are looked for in, before the library, as absolute paths.
+---
+--- * A document with no file is taken to be in `workspace.folder`.
+--- * A file under a configured source root has that root, the innermost if
+---   several hold it: a file in a directory below the root then imports its
+---   neighbours by their full names, as the program's other modules do.
+--- * A file under the library has the library.
+--- * Any other file has its own directory, as `turkey check FILE` has.
+fun roots(workspace : Workspace, document : Document) -> Array String {
+	let path = match document.path {
+		Some(path) -> path
+		None       -> return [workspace.folder]
+	}
+	var best = None
+	for root in workspace.sourceRoots {
+		if within(root, path) {
+			let longer = match best {
+				Some(b) -> String.byteLength(root) > String.byteLength(b)
+				None    -> True
+			}
+			if longer { best = Some(root) }
+		}
+	}
+	match best {
+		Some(root) -> [root]
+		None -> if within(workspace.library, path) {
+			[workspace.library]
+		} else {
+			[directoryOf(path)]
+		}
+	}
+}
+
+--- Returns whether the library is own code for a check of the file at the
+--- absolute path `path`, with its checks run and its findings reported: when
+--- the file is inside the library, or inside the `src` directory beside it,
+--- as the compiler's own source is in a checkout. For any other program the
+--- library is a dependency, and nothing is reported inside it.
+fun buildsLibrary(workspace : Workspace, path : String) -> Bool =
+	within(workspace.library, path) || within(directoryOf(workspace.library) + "/src", path)
+
+--- Returns whether the absolute path `path` is inside the directory
+--- `directory`, at any depth. The comparison is of the paths' text.
+fun within(directory : String, path : String) -> Bool =
+	String.startsWith(
+		path,
+		if String.endsWith(directory, "/") { directory } else { directory + "/" },
+	)
+
+--- Returns the directory the absolute path `path` is in.
+fun directoryOf(path : String) -> String = match String.rsplitOnce(path, "/") {
+	Some(("", _))  -> "/"
+	Some((dir, _)) -> dir
+	None           -> "/"
+}
+
+--- Returns the absolute path `name` names, whether it is a path or a `file:`
+--- URI, or `None` if it names no file (`Modules.documentPath`).
+fun pathOf(name : String) -> Option String = Modules.documentPath(name)
+
+--- Returns the URI of the file a diagnostic names as `name`: `name` itself
+--- when it is an open document's URI, as the name of a module read from a
+--- document is, and otherwise the `file:` URI of the path `name`.
+fun uriOf(s : Store, name : String) -> String =
+	if Map.contains(s.documents, name) {
+		name
+	} else {
+		match Modules.documentPath(name) {
+			Some(path) -> fileURI(path)
+			None       -> fileURI(name)
+		}
+	}
+
+--- Returns the `file:` URI of the absolute path `path`, with every byte
+--- percent-encoded that RFC 3986 does not allow in a path segment as it
+--- stands. `Modules.documentPath` of the result is `path`.
+fun fileURI(path : String) -> String {
+	let out = String.builder()
+	String.push(out, "file://")
+	for b in String.bytes(path) {
+		let n = Byte.toInt(b)
+		if isPathByte(n) {
+			String.push(out, String.fromBytesLossy([b]))
+		} else {
+			String.push(out, "%")
+			String.push(out, hexDigits[n / 16])
+			String.push(out, hexDigits[n % 16])
+		}
+	}
+	String.build(out)
+}
+
+let hexDigits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+
+-- The bytes a path keeps as they are: `/`, and what RFC 3986 calls
+-- unreserved. Every other byte a segment may hold is encoded too, which a
+-- reader decodes to the same path.
+fun isPathByte(n : Int) -> Bool =
+	n == 0x2F
+		|| (n >= 0x30 && n <= 0x39)
+		|| (n >= 0x41 && n <= 0x5A)
+		|| (n >= 0x61 && n <= 0x7A)
+		|| n == 0x2D
+		|| n == 0x2E
+		|| n == 0x5F
+		|| n == 0x7E

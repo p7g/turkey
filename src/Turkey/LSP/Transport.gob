@@ -1,0 +1,162 @@
+export (Incoming(..), receive, send, maxContentLength)
+
+--- The base protocol of the Language Server Protocol: JSON-RPC messages, each
+--- after a header that gives its length, read from the standard input and
+--- written to the standard output.
+---
+--- A message is a header part and a content part. The header part is lines
+--- `Name: value`, each ended by CRLF, then an empty line; `Content-Length`
+--- gives the content's length in bytes, and every other header is ignored.
+--- The content is one JSON value in UTF-8.
+
+import JSON (JSON)
+import System.IO as IO
+import System.IO (Line(..))
+
+--- What `receive` read.
+type Incoming
+	--- A message's content, which is JSON but need not be a JSON-RPC message.
+	= Message(JSON)
+	--- A message that cannot be read, and why. Its bytes are consumed: the
+	--- next `receive` reads what follows it.
+	| Malformed(String)
+	--- The input has ended, or cannot be read, and holds no further message.
+	| Closed
+
+--- The longest content `receive` holds in memory. A longer one is read and
+--- dropped, and comes to `Malformed`.
+let maxContentLength = 268435456
+
+-- The longest header line kept. A longer one is no header this reads, and
+-- makes its message malformed.
+let maxHeaderLine = 4096
+
+--- Reads the next message from the standard input, waiting for it. Never
+--- panics on what it reads: input that is not a message comes to `Malformed`
+--- or `Closed`.
+---
+--- Header lines are read up to the next empty line. Without a
+--- `Content-Length` among them that is a decimal number, the lines are
+--- dropped and the result is `Malformed`, so text that is no message at all
+--- is skipped an empty line at a time. A line may end in LF alone.
+fun receive() -> Incoming {
+	let input = IO.stdin()
+	let line = IO.buffer(maxHeaderLine)
+	var length = None
+	var problem = None
+	var headers = 0
+	loop {
+		IO.clear(line)
+		match IO.readLineInto(input, line) {
+			End | Failed(_) -> return Closed
+			Partial -> {
+				-- The rest of the line is read as lines of its own, which are
+				-- part of the same malformed header.
+				problem = Some("a header line is longer than ${maxHeaderLine} bytes")
+				headers = headers + 1
+			}
+			Got -> {
+				let text = match String.fromBytes(line) {
+					Some(text) -> String.trim(text)
+					None -> {
+						problem = Some("a header line is not UTF-8")
+						headers = headers + 1
+						continue
+					}
+				}
+				if text == "" {
+					-- An empty line before any header separates nothing.
+					if headers == 0 { continue }
+					break
+				}
+				headers = headers + 1
+				match String.splitOnce(text, ":") {
+					Some((name, value)) -> if isContentLength(name) {
+						match decimal(String.trim(value)) {
+							Some(n) -> { length = Some(n) }
+							None -> {
+								problem = Some("the Content-Length '${String.trim(value)}' is not a number")
+							}
+						}
+					}
+					None -> { problem = Some("the header line '${text}' has no ':'") }
+				}
+			}
+		}
+	}
+	let n = match (problem, length) {
+		(Some(why), _)  -> return Malformed(why)
+		(None, None)    -> return Malformed("the header has no Content-Length")
+		(None, Some(n)) -> n
+	}
+	if n > maxContentLength {
+		if !skip(input, n) { return Closed }
+		return Malformed("the content is longer than ${maxContentLength} bytes")
+	}
+	let content = IO.buffer(n)
+	if let Left(_) = IO.readExact(input, content, n) { return Closed }
+	let text = match String.fromBytes(content) {
+		Some(text) -> text
+		None       -> return Malformed("the content is not UTF-8")
+	}
+	match JSON.parse(text) {
+		Right(value) -> Message(value)
+		Left(e)      -> Malformed("the content is not JSON: ${show(e)}")
+	}
+}
+
+-- Header names are compared without regard to case, as HTTP's are.
+fun isContentLength(name : String) -> Bool {
+	let wanted = "content-length"
+	let given = String.trim(name)
+	if String.byteLength(given) != String.byteLength(wanted) { return False }
+	let lower = String.builder()
+	for c in String.codePoints(given) {
+		let n = Char.toInt(c)
+		let folded = if n >= 65 && n <= 90 { n + 32 } else { n }
+		match Char.fromInt(folded) {
+			Some(l) -> String.push(lower, Char.toString(l))
+			None    -> return False
+		}
+	}
+	String.build(lower) == wanted
+}
+
+-- The number `text` writes in decimal digits alone, if it is one that fits
+-- well inside an `Int`.
+fun decimal(text : String) -> Option Int {
+	if text == "" || String.byteLength(text) > 15 { return None }
+	var n = 0
+	for c in String.codePoints(text) {
+		if !Char.isDigit(c) { return None }
+		n = n * 10 + (Char.toInt(c) - 48)
+	}
+	Some(n)
+}
+
+-- Reads and drops `n` bytes. Returns whether the input held them all.
+fun skip[IO.Read r](input : r, n : Int) -> Bool {
+	let chunk = IO.buffer(65536)
+	var left = n
+	while left > 0 {
+		IO.clear(chunk)
+		let wanted = if left < 65536 { left } else { 65536 }
+		if let Left(_) = IO.readExact(input, chunk, wanted) { return False }
+		left = left - wanted
+	}
+	True
+}
+
+--- Writes `message` to the standard output as one message, and writes the
+--- standard output out. Returns whether it was written: `False` when the
+--- output is closed or cannot be written.
+fun send(message : JSON) -> Bool {
+	let content = String.builder()
+	JSON.compact(message, content)
+	let body = String.build(content)
+	let out = IO.stdout()
+	let framed = "Content-Length: ${String.byteLength(body)}\r\n\r\n" + body
+	if let Left(_) = IO.writeText(out, framed) { return False }
+	if let Left(_) = IO.flush(out) { return False }
+	True
+}

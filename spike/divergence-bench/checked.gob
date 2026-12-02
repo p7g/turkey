@@ -1,0 +1,302 @@
+-- TIX-855: what the proposal costs at run time.
+--
+--   a  today's library: `Iter.resumable`, `System.IO.Lines`, `toStream`.
+--   k  the proposal: a single-pass source whose cursor is a ticket, the count
+--      of elements it has handed out, checked on every `next`. A stale ticket
+--      (a fork, a saved cursor stepped twice, `zip(xs, xs)`) panics instead of
+--      giving a different answer.
+--   m  a consumer that also requires the `MultiPass` marker class.
+--
+-- Usage: checked CASE VARIANT PASSES. Prints the best time per pass, to 0.1
+-- ms, and a checksum. LINES names the lines file.
+
+import Iter (Step(..))
+import Stream (Stream(..), toStream)
+import System.Env as Env
+import System.File as File
+import System.IO as IO
+import Time.Stopwatch as Stopwatch
+import Time.Duration as Duration
+
+-- -- the marker -------------------------------------------------------------------
+
+--- A source every walk of which starts over, and whose cursors are positions.
+class MultiPass c : Iterator c {}
+
+instance MultiPass (Array a) {}
+
+fun sumI[Iterator c, Item c ~ Int](xs : c) -> Int {
+	var t = 0
+	for x in xs { t = t + x }
+	t
+}
+
+fun sumM[MultiPass c, Item c ~ Int](xs : c) -> Int {
+	var t = 0
+	for x in xs { t = t + x }
+	t
+}
+
+-- -- a resumable whose cursor is a ticket ---------------------------------------------
+
+type Shared c k = Shared { source : c, var at : k, var live : Bool, var taken : Int }
+
+fun stale(what : String, k : Int, taken : Int) -> a =
+	error(what + ": cursor " + show(k) + " stepped after the source moved on to " + show(taken))
+
+instance Iterator (Shared c k) : Iterator c, Cursor c ~ k {
+	type Item = Item c
+	type Cursor = Int
+	fun iter(r) = r.taken
+	fun next(r, k) = if k != r.taken {
+		stale("Shared", k, r.taken)
+	} else if !r.live {
+		Done
+	} else {
+		match next(r.source, r.at) {
+			Done -> {
+				r.live = False
+				Done
+			}
+			Yield(x, after) -> {
+				r.at = after
+				r.taken = k + 1
+				Yield(x, k + 1)
+			}
+		}
+	}
+}
+
+fun shared[Iterator c](xs : c) -> Shared c (Cursor c) =
+	Shared { source = xs, at = iter(xs), live = True, taken = 0 }
+
+fun pullShared[Iterator c](r : Shared c (Cursor c)) -> Option (Item c) = match next(r, r.taken) {
+	Done        -> None
+	Yield(x, _) -> Some(x)
+}
+
+fun resumedA(xs : Array Int, stop : Int) -> Int {
+	let r = Iter.resumable(xs)
+	var t = 0
+	for x in r {
+		if x >= stop { break }
+		t = t + x
+	}
+	for x in r {
+		if x >= 2 * stop { break }
+		t = t + 2 * x
+	}
+	while let Some(x) = Iter.pull(r) { t = t + 3 * x }
+	t
+}
+
+fun resumedK(xs : Array Int, stop : Int) -> Int {
+	let r = shared(xs)
+	var t = 0
+	for x in r {
+		if x >= stop { break }
+		t = t + x
+	}
+	for x in r {
+		if x >= 2 * stop { break }
+		t = t + 2 * x
+	}
+	while let Some(x) = pullShared(r) { t = t + 3 * x }
+	t
+}
+
+-- -- lines whose cursor is a ticket -------------------------------------------------
+
+type CheckedLines r = CheckedLines { reader : IO.Buffered r, var finished : Bool, var taken : Int }
+
+instance Iterator (CheckedLines r) : IO.Read r {
+	type Item = Either (IO.DecodeError (IO.ReadError r)) String
+	type Cursor = Int
+	fun iter(ls) = ls.taken
+	fun next(ls, k) = if k != ls.taken {
+		stale("Lines", k, ls.taken)
+	} else if ls.finished {
+		Done
+	} else {
+		match IO.readLine(ls.reader) {
+			Left(e) -> {
+				ls.finished = True
+				ls.taken = k + 1
+				Yield(Left(e), k + 1)
+			}
+			Right(None) -> {
+				ls.finished = True
+				Done
+			}
+			Right(Some(line)) -> {
+				ls.taken = k + 1
+				Yield(Right(line), k + 1)
+			}
+		}
+	}
+}
+
+fun openOrDie(path : String) -> File.File File.ReadOnly = match File.openRead(path) {
+	Right(f) -> f
+	Left(_)  -> error("cannot open " + path)
+}
+
+fun linesA(path : String) -> IO.Lines (File.File File.ReadOnly) =
+	IO.lines(IO.buffered(openOrDie(path), IO.defaultCapacity))
+
+fun linesK(path : String) -> CheckedLines (File.File File.ReadOnly) =
+	CheckedLines { reader = IO.buffered(openOrDie(path), IO.defaultCapacity), finished = False, taken = 0 }
+
+fun lineSize(l : Either e String) -> Int = match l {
+	Right(s) -> String.byteLength(s)
+	Left(_)  -> 0
+}
+
+-- Monomorphic consumers that call `lineSize` directly. A consumer that took
+-- `size` as a parameter (as TIX-846's harness did) measured an extra
+-- allocation per line under the checked cursor: the larger `next` left the
+-- call to `size` indirect, and an indirect call boxes its `Either` argument.
+-- That measures inlining, not the check. Generic over `Item c ~ Either e
+-- String` it would hit TIX-847.
+fun sumLinesA(xs : IO.Lines (File.File File.ReadOnly)) -> Int {
+	var t = 0
+	for line in xs { t = t + lineSize(line) }
+	t
+}
+
+fun sumLinesK(xs : CheckedLines (File.File File.ReadOnly)) -> Int {
+	var t = 0
+	for line in xs { t = t + lineSize(line) }
+	t
+}
+
+fun sumLinesS(xs : Stream (Either (IO.DecodeError (IO.ReadError (File.File File.ReadOnly))) String)) -> Int {
+	var t = 0
+	for line in xs { t = t + lineSize(line) }
+	t
+}
+
+-- -- Stream.once: a stream over any source, checked ----------------------------------
+
+type Ticket k = Ticket { var at : k, var live : Bool, var taken : Int }
+
+--- Returns the elements of `xs` as a stream that may be walked once. A second
+--- walk, or stepping a cursor the walk has moved past, panics.
+fun once[Iterator c](xs : c) -> Stream (Item c) {
+	let t = Ticket { at = iter(xs), live = True, taken = 0 }
+	Stream(0, fun(k) = if k != t.taken {
+		stale("Stream.once", k, t.taken)
+	} else if !t.live {
+		Done
+	} else {
+		match next(xs, t.at) {
+			Done -> {
+				t.live = False
+				Done
+			}
+			Yield(x, after) -> {
+				t.at = after
+				t.taken = k + 1
+				Yield(x, k + 1)
+			}
+		}
+	})
+}
+
+-- The same as `once`, with the check and the step in a top-level function, so
+-- that the closure is small enough to inline into the consumer and the step
+-- stays a direct call.
+fun onceStep[Iterator c](xs : c, t : Ticket (Cursor c), k : Int) -> Step (Item c) Int =
+	if k != t.taken {
+		stale("Stream.once", k, t.taken)
+	} else if !t.live {
+		Done
+	} else {
+		match next(xs, t.at) {
+			Done -> {
+				t.live = False
+				Done
+			}
+			Yield(x, after) -> {
+				t.at = after
+				t.taken = k + 1
+				Yield(x, k + 1)
+			}
+		}
+	}
+
+fun once2[Iterator c](xs : c) -> Stream (Item c) {
+	let t = Ticket { at = iter(xs), live = True, taken = 0 }
+	Stream(0, fun(k) = onceStep(xs, t, k))
+}
+
+fun streamSumA(xs : Array Int) -> Int = sumI(toStream(xs))
+
+fun streamSumR(xs : Array Int) -> Int = sumI(toStream(Iter.resumable(xs)))
+
+fun streamSumK(xs : Array Int) -> Int = sumI(once(xs))
+
+fun streamLinesA(path : String) -> Int = sumLinesS(toStream(linesA(path)))
+
+fun streamLinesK(path : String) -> Int = sumLinesS(once(linesA(path)))
+
+fun streamLinesJ(path : String) -> Int = sumLinesS(once2(linesA(path)))
+
+fun streamSumJ(xs : Array Int) -> Int = sumI(once2(xs))
+
+fun forked[Iterator c](xs : c) -> Array () = do {
+	for _ in xs {
+		let _ = [10, 20]?
+	}
+	[()]
+}
+
+fun main() {
+	let argv = Env.args()
+	let which = argv[0]
+	let variant = argv[1]
+	let passes = Option.unwrapOr(Int.parse(argv[2]), 5)
+	let n = 10000000
+	let xs = Array.init(n, fun(i) = i % 1000)
+	let path = Option.unwrapOr(Env.get("LINES"), "/tmp/lines.txt")
+	var best = 1000000000000
+	var check = 0
+	var p = 0
+	while p < passes {
+		let sw = Stopwatch.start()
+		check = match (which, variant) {
+			("marker", "a")  -> sumI(xs)
+			("marker", "m")  -> sumM(xs)
+			("resume", "a")  -> resumedA(xs, n / 3)
+			("resume", "k")  -> resumedK(xs, n / 3)
+			("lines", "a")   -> sumLinesA(linesA(path))
+			("lines", "k")   -> sumLinesK(linesK(path))
+			("sarray", "a")  -> streamSumA(xs)
+			("sarray", "r")  -> streamSumR(xs)
+			("sarray", "k")  -> streamSumK(xs)
+			("slines", "a")  -> streamLinesA(path)
+			("slines", "k")  -> streamLinesK(path)
+			("slines", "j")  -> streamLinesJ(path)
+			("sarray", "j")  -> streamSumJ(xs)
+			("misuse", "zip")    -> len(Iter.collect(Iter.zip(shared([1, 2, 3, 4]), shared([1, 2, 3, 4]))))
+			("misuse", "zipself") -> {
+				let r = shared([1, 2, 3, 4])
+				len(Iter.collect(Iter.zip(r, r)))
+			}
+			("misuse", "twice")  -> {
+				let r = shared([1, 2, 3])
+				sumI(r) * 100 + sumI(r)
+			}
+			("misuse", "fork")   -> len(forked(shared([1, 2, 3])))
+			("misuse", "once2")  -> {
+				let s = once([1, 2, 3])
+				sumI(s) * 100 + sumI(s)
+			}
+			_                -> error("unknown case " + which + " " + variant)
+		}
+		let us = Duration.toNanos(Stopwatch.elapsed(sw)) / 1000
+		if us < best { best = us }
+		p = p + 1
+	}
+	print(which + " " + variant + " " + show(best / 1000) + "." + show(best % 1000 / 100) + " ms  check " + show(check))
+}

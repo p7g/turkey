@@ -2015,13 +2015,16 @@ fun specialized(d : DeclTable, groups : Map String Variant, j : Core) -> Option 
 -- would gain nothing.
 --
 -- A constructor that hides types is split only where every jump hides the
--- same ones (`hidesAlike`), since the fields' parameters get one type each,
--- and only where every `match` that opens the parameter is then decided.
+-- same ones, and they are in scope at the join (`hidesAlike`), since the
+-- fields' parameters get one type each; and only where every `match` that
+-- opens the parameter is then decided.
 fun flattenJoin(r : Reducer, e : Core) -> Option Core = match e.kind {
 	CJoin(name, id, params, body, rest, recursive) -> {
+		-- `first` is a jump from `rest`, which builds what the join is
+		-- entered with: `hidesAlike` reads a jump from the body in its terms.
 		let jumps = joinJumps(rest, id)
-		if recursive { collectJumps(body, id, jumps) }
 		if len(jumps) == 0 { return None }
+		if recursive { collectJumps(body, id, jumps) }
 		let first = jumpArgs(jumps[0])
 		let flat = Vec.new(len(params))
 		var found = False
@@ -2034,7 +2037,7 @@ fun flattenJoin(r : Reducer, e : Core) -> Option Core = match e.kind {
 			Vec.push(flat, same)
 		}
 		for var i = 0; i < len(params); i = i + 1 {
-			if flat[i] && !hidesAlike(r, i, params[i], first[i], jumps, body) {
+			if flat[i] && !hidesAlike(r, i, params[i], first[i], jumps, body, rest) {
 				flat[i] = False
 			}
 			found = found || flat[i]
@@ -2062,9 +2065,11 @@ fun flattenJoin(r : Reducer, e : Core) -> Option Core = match e.kind {
 		-- constants it opened to jumps whose parameters now have `first`'s
 		-- types, so the body is well typed only once the opening is gone.
 		for (p, value) in lets {
-			made = match openedAt(r, made, p.id, value) {
-				Some(m) -> m
-				None    -> return None
+			if hidesTypes(r, value) {
+				made = match openedAt(r, made, p.id, value) {
+					Some(m) -> m
+					None    -> return None
+				}
 			}
 		}
 		for var i = len(lets) - 1; i >= 0; i = i - 1 {
@@ -2092,6 +2097,11 @@ fun flattenJoin(r : Reducer, e : Core) -> Option Core = match e.kind {
 -- jumps. So compare each jump's hidden types with the constants opened from
 -- `p` replaced by `first`'s. A constant opened from anything else, a copy of
 -- `p` included, is not replaced, and the jump that passes it disagrees.
+--
+-- The fields' parameters are typed at the types `first` hides, so those must
+-- be in scope at the join. `first` is a jump from `rest`, and the only
+-- constants in scope there and not at the join are ones an arm in `rest`
+-- opens. So no type `first` hides may mention one of those.
 fun hidesAlike(
 	r : Reducer,
 	at : Int,
@@ -2099,6 +2109,7 @@ fun hidesAlike(
 	first : Core,
 	jumps : Vec Core,
 	body : Core,
+	rest : Core,
 ) -> Bool {
 	let name = match constructorName(r.decls, first) {
 		Some(n) -> n
@@ -2112,6 +2123,11 @@ fun hidesAlike(
 	let hidden = match hiddenOf(r.decls, name, first) {
 		Some(h) -> h
 		None    -> return False
+	}
+	let local = Set.new()
+	opensInto(rest, local)
+	for t in hidden {
+		if mentionsSkolem(t, local) { return False }
 	}
 	let fromP = Map.new()
 	let openings = Vec.new(2)
@@ -2132,6 +2148,37 @@ fun hidesAlike(
 		}
 	}
 	True
+}
+
+-- Returns whether the build `e` is of a constructor that hides types.
+fun hidesTypes(r : Reducer, e : Core) -> Bool = match constructorName(r.decls, e) {
+	Some(con) -> match Decls.con(r.decls, con) {
+		Some(info) -> len(info.exists) > 0
+		None       -> False
+	}
+	None -> False
+}
+
+-- Adds to `out` the uid of every constant an arm in `e` opens.
+fun opensInto(e : Core, out : Set.Set Int) -> Unit {
+	if let CMatch(_, alts) = e.kind {
+		for a in alts {
+			if let ACon(_, _, Some(o)) = a.alt {
+				for c in o.skolems { Set.add(out, c.uid) }
+			}
+		}
+	}
+	eachKid(e.kind, opensInto(_, out))
+}
+
+-- Returns whether `t` mentions a constant whose uid is in `uids`.
+fun mentionsSkolem(t : Ty.Type, uids : Set.Set Int) -> Bool = match Ty.prune(t) {
+	TCon(cell)        -> cell.uid != 0 && Set.contains(uids, cell.uid)
+	TApp(fn, arg, _)  -> mentionsSkolem(fn, uids) || mentionsSkolem(arg, uids)
+	TFam(_, arg, _)   -> mentionsSkolem(arg, uids)
+	TFun(params, ret) -> Iter.any(params, mentionsSkolem(_, uids)) || mentionsSkolem(ret, uids)
+	TTuple(elems)     -> Iter.any(elems, mentionsSkolem(_, uids))
+	_                 -> False
 }
 
 -- Adds to `out` what each arm of each `match` on the binder `id` in `e` opens.

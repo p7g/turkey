@@ -13,7 +13,6 @@ import hashlib
 import os
 import shutil
 import subprocess
-from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -159,8 +158,9 @@ def test_a_target_match_is_decided_before_lowering() -> None:
 
 # Each target's arm calls the errno accessor only that target's libc defines.
 # A `foreign` declaration may appear only in a module of the library the
-# compiler lists, so this one is written into `lib/` for the test's duration
-# and named through `TURKEY_TEST_FOREIGN`.
+# compiler lists, so this one is written into the test's own copy of the
+# library (`probe_library` in `conftest.py`) and named through
+# `TURKEY_TEST_FOREIGN`.
 ERRNO = """\
 export (found)
 
@@ -182,27 +182,24 @@ fun found() -> Bool = !Prim.ptrIsNull(location())
 
 
 @pytest.fixture
-def errno(request: pytest.FixtureRequest,
-          monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
-    """A program that asks for errno's address through `ERRNO`, whose module
-    is named for the test so that parallel tests do not share it."""
+def errno(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch,
+          probe_library: Path) -> Path:
+    """A program that asks for errno's address through `ERRNO`, from a module
+    in the test's own copy of the library."""
     digest = hashlib.sha1(request.node.name.encode()).hexdigest()[:10]
     stem = f"Probe_target_{digest}"
-    path = lang.LIB / f"{stem}.gob"
+    path = probe_library / f"{stem}.gob"
     path.write_text(ERRNO.replace("PROBE", stem), encoding="utf-8")
     monkeypatch.setenv("TURKEY_TEST_FOREIGN", stem)
-    try:
-        yield lang.program(f"import {stem} as Errno\n\n"
-                           "fun main() {\n    print(Errno.found())\n}\n")
-    finally:
-        path.unlink(missing_ok=True)
+    return lang.program(f"import {stem} as Errno\n\n"
+                        "fun main() {\n    print(Errno.found())\n}\n")
 
 
 def _native(entry: Path, target: str) -> str:
     result = subprocess.run(
         toolchain.command(bootc.binary(), *bootc.argv("asm"), "--target", target,
                           entry.name),
-        cwd=entry.parent, env=dict(os.environ, TURKEY_LIB=str(lang.LIB)),
+        cwd=entry.parent, env=dict(os.environ, TURKEY_LIB=str(lang.library())),
         capture_output=True)
     assert result.returncode == 0, result.stderr.decode()
     return result.stdout.decode()

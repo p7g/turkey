@@ -26,7 +26,6 @@ the native `turkey` checks a small program in a fraction of a second.
 
 from __future__ import annotations
 
-import contextlib
 import fcntl
 import hashlib
 import json
@@ -160,14 +159,22 @@ def _key(output: str, entry: Path, flags: tuple[str, ...] = ()) -> str:
     for path in sources:
         h.update(str(path.relative_to(entry.parent)).encode() + b"\0")
         h.update(path.read_bytes())
-    # A test's throwaway module in `lib/` (`test_foreign`, `test_giblets`),
-    # which `build_key` leaves out so that writing one is not a rebuild. It is
-    # still an input to whatever imports it.
-    for path in sorted(LIB.rglob("Probe_*.gob")):
-        h.update(str(path.relative_to(LIB)).encode() + b"\0")
-        with contextlib.suppress(FileNotFoundError):
+    # A test's own copy of the library (`probe_library` in `conftest.py`) is
+    # an input of its own, since a module the test added may be imported. Its
+    # path is part of the key because diagnostics name files by it; the copy
+    # sits at the same path on every run of the test, so the key is stable.
+    if (lib := library()) != LIB:
+        h.update(str(lib).encode() + b"\0")
+        for path in sorted(lib.rglob("*.gob")):
+            h.update(str(path.relative_to(lib)).encode() + b"\0")
             h.update(path.read_bytes())
     return h.hexdigest()[:24]
+
+
+def library() -> Path:
+    """The library `$TURKEY_LIB` names, relative to the repository root:
+    `lib/`, or a test's own copy of it."""
+    return REPO_ROOT / os.environ.get("TURKEY_LIB", "lib")
 
 
 def _boot(argv: list[str], entry: Path,
@@ -175,7 +182,7 @@ def _boot(argv: list[str], entry: Path,
     return subprocess.run(
         toolchain.command(bootc.binary(), *argv, *flags, entry.name),
         cwd=entry.parent,
-        env=dict(os.environ, TURKEY_LIB=str(LIB)),
+        env=dict(os.environ, TURKEY_LIB=str(library())),
         capture_output=True,
         timeout=600,
     )

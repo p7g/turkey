@@ -2,8 +2,8 @@
 at any depth of ordinary calls and resumed later.
 
 Only the library may import `Turkey.*`, so, as in `test_giblets`, each test
-writes its probe into the shipped `lib/` under a name carrying the test's own
-and removes it afterwards, and a program outside imports it.
+writes its probe into its own copy of `lib/` (`probe_library` in
+`conftest.py`), and a program outside imports it.
 
 Every program that should succeed is also run with a collection at every
 allocation and the heap verified around each: a root held only in a parked
@@ -23,12 +23,11 @@ import pytest
 from tests import bootc, lang, toolchain
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-LIB = REPO_ROOT / "lib"
 STRESS = {"TURKEY_GC_STRESS": "1"}
 
 
 @pytest.fixture
-def coroutines(request, tmp_path):
+def coroutines(request, tmp_path, probe_library):
     """Compile `body` as a library module with `Turkey.Coroutine` imported,
     and a program that calls its `run`; answer a function that runs the
     program, compiled plainly or with `--gc-verify`."""
@@ -36,7 +35,7 @@ def coroutines(request, tmp_path):
         pytest.skip("C compiler unavailable")
     digest = hashlib.sha1(request.node.name.encode()).hexdigest()[:10]
     module = f"Probe_coroutine_{digest}"
-    probe = LIB / f"{module}.gob"
+    probe = probe_library / f"{module}.gob"
 
     def build(body: str, *flags: str) -> Path:
         probe.write_text(f"export (run)\n\n"
@@ -57,10 +56,7 @@ def coroutines(request, tmp_path):
                               env=dict(os.environ, **(env or {})),
                               capture_output=True, text=True, timeout=120)
 
-    try:
-        yield run
-    finally:
-        probe.unlink(missing_ok=True)
+    return run
 
 
 def agrees(run, body: str) -> str:

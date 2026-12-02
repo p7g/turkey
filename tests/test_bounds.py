@@ -10,13 +10,11 @@ program made, never an invariant one object keeps about another.
 
 import hashlib
 import re
-from pathlib import Path
 
 import pytest
 
 from tests import bootc, lang
 
-LIB = Path(__file__).resolve().parent.parent / "lib"
 
 
 def _body(ssa: str, name: str) -> str:
@@ -38,11 +36,11 @@ def _proven(line: str) -> bool:
 
 
 @pytest.fixture
-def library_ssa(request, tmp_path):
+def library_ssa(request, tmp_path, probe_library):
     """The low IR of a library module, which may use `Prim`."""
     digest = hashlib.sha1(request.node.name.encode()).hexdigest()[:10]
     module = f"Probe_bounds_{digest}"
-    path = LIB / f"{module}.gob"
+    path = probe_library / f"{module}.gob"
 
     def build(body: str) -> tuple[str, str]:
         path.write_text(f"export (run)\n\n" + body, encoding="utf-8")
@@ -51,10 +49,7 @@ def library_ssa(request, tmp_path):
                          encoding="utf-8")
         return bootc.boot(*bootc.argv("ssa"), str(entry)), module
 
-    try:
-        yield build
-    finally:
-        path.unlink(missing_ok=True)
+    return build
 
 
 # Each function below starts by calling itself on a case that never happens:

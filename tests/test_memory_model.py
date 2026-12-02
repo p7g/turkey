@@ -17,7 +17,6 @@ import pytest
 from tests import bootc, lang, toolchain
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-LIB = REPO_ROOT / "lib"
 
 
 def assembly(tmp_path: Path, src: str) -> str:
@@ -71,20 +70,17 @@ fun main() { print(make(3).y) }
 
 
 @pytest.fixture
-def library_asm(request, tmp_path):
+def library_asm(request, tmp_path, probe_library):
     """The assembly of a library module, which may use `Prim`."""
     digest = hashlib.sha1(request.node.name.encode()).hexdigest()[:10]
     module = f"Probe_fences_{digest}"
-    path = LIB / f"{module}.gob"
+    path = probe_library / f"{module}.gob"
 
     def build(body: str) -> tuple[str, str]:
         path.write_text(f"export (run)\n\n" + body, encoding="utf-8")
         return assembly(tmp_path, f"import {module} as P\nfun main() {{ P.run() }}\n"), module
 
-    try:
-        yield build
-    finally:
-        path.unlink(missing_ok=True)
+    return build
 
 
 def fences(asm: str, name: str) -> int:
@@ -157,13 +153,13 @@ fun run() -> Unit { print(Prim.arrayGet(fill(2), 0)) }
 
 
 @pytest.fixture
-def probe(request, tmp_path):
+def probe(request, tmp_path, probe_library):
     """A library module, since only the library may use `Prim`."""
     if toolchain.missing():
         pytest.skip("C compiler unavailable")
     digest = hashlib.sha1(request.node.name.encode()).hexdigest()[:10]
     module = f"Probe_memory_{digest}"
-    path = LIB / f"{module}.gob"
+    path = probe_library / f"{module}.gob"
 
     def run(body: str) -> subprocess.CompletedProcess:
         path.write_text(f"export (run)\n\n" + body, encoding="utf-8")
@@ -175,10 +171,7 @@ def probe(request, tmp_path):
         return subprocess.run(toolchain.command(binary), capture_output=True,
                               text=True, timeout=60)
 
-    try:
-        yield run
-    finally:
-        path.unlink(missing_ok=True)
+    return run
 
 
 @pytest.mark.parametrize("access", [

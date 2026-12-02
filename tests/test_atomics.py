@@ -16,7 +16,6 @@ from tests import bootc, toolchain
 from tests.test_encode import _compare
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-LIB = REPO_ROOT / "lib"
 
 PROGRAM = """
 fun run() -> Unit {
@@ -36,20 +35,17 @@ fun run() -> Unit {
 
 
 @pytest.fixture
-def module(request, tmp_path):
+def module(request, tmp_path, probe_library):
     """A library module, since only the library may use `Prim`, and the
     program that runs it."""
     digest = hashlib.sha1(request.node.name.encode()).hexdigest()[:10]
     name = f"Probe_atomics_{digest}"
-    path = LIB / f"{name}.gob"
+    path = probe_library / f"{name}.gob"
     path.write_text(f"export (run)\n\nimport Turkey.Libc as Libc\n" + PROGRAM,
                     encoding="utf-8")
     entry = tmp_path / "main.gob"
     entry.write_text(f"import {name} as P\nfun main() {{ P.run() }}\n", encoding="utf-8")
-    try:
-        yield entry
-    finally:
-        path.unlink(missing_ok=True)
+    return entry
 
 
 @pytest.mark.skipif(toolchain.missing(), reason="no C compiler")

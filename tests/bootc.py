@@ -63,12 +63,6 @@ def _fingerprint(root: Path = REPO_ROOT) -> str:
         for path in sorted((root / directory).rglob(pattern)):
             if not path.is_file():
                 continue
-            # A test's throwaway module in `lib/` (`test_foreign`,
-            # `test_giblets`): not an input to the build, and hashing it made
-            # every probe a three-minute rebuild -- and, under `-n auto`, a
-            # different key for whichever worker looked while one existed.
-            if path.name.startswith("Probe_"):
-                continue
             h.update(str(path.relative_to(root)).encode())
             h.update(path.read_bytes())
     # `build.sh` builds for the host, or for the target `$TURKEY_CC` links for
@@ -203,8 +197,6 @@ def build_key() -> str:
         return _fingerprint()
     h = hashlib.sha256(binary().read_bytes())
     for path in sorted((REPO_ROOT / "lib").rglob("*.gob")):
-        if path.name.startswith("Probe_"):
-            continue
         h.update(str(path.relative_to(REPO_ROOT)).encode())
         h.update(path.read_bytes())
     return h.hexdigest()[:16]

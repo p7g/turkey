@@ -394,13 +394,14 @@ def test_a_program_that_never_calls_openssl_loads_neither_library(tmp_path):
 
 
 @pytest.fixture
-def probe(monkeypatch, tmp_path):
-    """Writes a throwaway module into the real `lib/`, which
-    `TURKEY_TEST_FOREIGN` lets declare foreign functions, and an entry that
-    imports it as `P` and runs `body`. Answers the entry."""
+def probe(monkeypatch, tmp_path, probe_library):
+    """Writes a throwaway module into the test's own copy of the library,
+    which `TURKEY_TEST_FOREIGN` lets declare foreign functions, and an entry
+    that imports it as `P` and runs `body`. Answers the entry."""
     stem = "Probe_executable_" + secrets.token_hex(4)
-    module = REPO_ROOT / "lib" / f"{stem}.gob"
+    module = probe_library / f"{stem}.gob"
     monkeypatch.setitem(ENV, "TURKEY_TEST_FOREIGN", stem)
+    monkeypatch.setitem(ENV, "TURKEY_LIB", str(probe_library))
 
     def write(declarations: str, body: str) -> Path:
         module.write_text(declarations, encoding="utf-8")
@@ -409,10 +410,7 @@ def probe(monkeypatch, tmp_path):
                          encoding="utf-8")
         return entry
 
-    try:
-        yield write
-    finally:
-        module.unlink(missing_ok=True)
+    return write
 
 
 @pytest.fixture

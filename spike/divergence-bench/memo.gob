@@ -1,0 +1,173 @@
+-- TIX-855, revised: what a compile-time answer costs.
+--
+--   a  today: `for` over `System.IO.Lines`, whose cursor is `()`.
+--   p  a pull loop: `while let Some(l) = pull(ls)`, what `for` would compile
+--      to over a single-pass `Source` class with `pull(s) -> Option (Item s)`.
+--   m  `MemoLines`: lines whose cursor is a node of the lines read so far, so
+--      the source is multi-pass by construction. A cursor stepped twice, a
+--      fork, `zip(xs, xs)` and a second walk all see the same lines.
+--
+-- Also `for` over an `Array` and a `Range`, which neither design changes.
+--
+-- Usage: memo CASE VARIANT PASSES. LINES names the lines file.
+
+import Iter (Step(..))
+import System.Env as Env
+import System.File as File
+import System.IO as IO
+import Time.Stopwatch as Stopwatch
+import Time.Duration as Duration
+
+-- -- lines, memoized ---------------------------------------------------------------
+
+type Src r = Src { reader : IO.Buffered r }
+
+-- `state` is 0 before the line at this position is read, 1 once `item` and
+-- `after` hold it, and 2 at the end. `after` is set together with state 1.
+-- The error type is a parameter `e`, tied to `r` by the instance context,
+-- because a record whose field is declared with an associated type cannot be
+-- built (TIX-390).
+type Node r e = Node {
+	src : Src r
+	var state : Int
+	var item : Either (IO.DecodeError e) String
+	var after : Option (Node r e)
+}
+
+type MemoLines r e = MemoLines { head : Node r e }
+
+fun fresh(src : Src r) -> Node r e = Node { src = src, state = 0, item = Right(""), after = None }
+
+fun fill[IO.Read r, IO.ReadError r ~ e](n : Node r e) -> Unit = match IO.readLine(n.src.reader) {
+	Right(Some(line)) -> {
+		n.item = Right(line)
+		n.after = Some(fresh(n.src))
+		n.state = 1
+	}
+	Right(None) -> { n.state = 2 }
+	Left(e) -> {
+		n.item = Left(e)
+		let end = fresh(n.src)
+		end.state = 2
+		n.after = Some(end)
+		n.state = 1
+	}
+}
+
+instance Iterator (MemoLines r e) : IO.Read r, IO.ReadError r ~ e {
+	type Item = Either (IO.DecodeError e) String
+	type Cursor = Node r e
+	fun iter(ls) = ls.head
+	fun next(_, n) {
+		if n.state == 0 { fill(n) }
+		if n.state == 2 {
+			Done
+		} else {
+			match n.after {
+				Some(a) -> Yield(n.item, a)
+				None    -> Done
+			}
+		}
+	}
+}
+
+fun openOrDie(path : String) -> File.File File.ReadOnly = match File.openRead(path) {
+	Right(f) -> f
+	Left(_)  -> error("cannot open " + path)
+}
+
+fun linesA(path : String) -> IO.Lines (File.File File.ReadOnly) =
+	IO.lines(IO.buffered(openOrDie(path), IO.defaultCapacity))
+
+type FileError = IO.ReadError (File.File File.ReadOnly)
+
+fun linesM(path : String) -> MemoLines (File.File File.ReadOnly) FileError =
+	MemoLines { head = fresh(Src { reader = IO.buffered(openOrDie(path), IO.defaultCapacity) }) }
+
+fun lineSize(l : Either e String) -> Int = match l {
+	Right(s) -> String.byteLength(s)
+	Left(_)  -> 0
+}
+
+fun sumLinesA(xs : IO.Lines (File.File File.ReadOnly)) -> Int {
+	var t = 0
+	for line in xs { t = t + lineSize(line) }
+	t
+}
+
+-- What `for` over a `Source` would be: pull until `None`.
+fun pull(ls : IO.Lines (File.File File.ReadOnly)) -> Option (Either (IO.DecodeError (IO.ReadError (File.File File.ReadOnly))) String) =
+	match next(ls, ()) {
+		Done        -> None
+		Yield(l, _) -> Some(l)
+	}
+
+fun sumLinesP(xs : IO.Lines (File.File File.ReadOnly)) -> Int {
+	var t = 0
+	while let Some(line) = pull(xs) { t = t + lineSize(line) }
+	t
+}
+
+fun sumLinesM(xs : MemoLines (File.File File.ReadOnly) FileError) -> Int {
+	var t = 0
+	for line in xs { t = t + lineSize(line) }
+	t
+}
+
+fun sumFor[Iterator c, Item c ~ Int](xs : c) -> Int {
+	var t = 0
+	for x in xs { t = t + x }
+	t
+}
+
+-- -- the misuses, which now agree with an array ------------------------------------
+
+fun twice[Iterator c](xs : c) -> (Int, Int) = (Iter.count(xs, fun(_) = True), Iter.count(xs, fun(_) = True))
+
+fun selfPairs[Iterator c](xs : c) -> Int = Iter.count(Iter.zip(xs, xs), fun(_) = True)
+
+fun endings[Iterator c](xs : c) -> Int {
+	let ends = do {
+		for _ in xs {
+			let _ = [10, 20]?
+		}
+		[()]
+	}
+	len(ends)
+}
+
+fun main() {
+	let argv = Env.args()
+	let which = argv[0]
+	let variant = argv[1]
+	let passes = Option.unwrapOr(Int.parse(argv[2]), 5)
+	let n = 10000000
+	let xs = if which == "array" { Array.init(n, fun(i) = i % 1000) } else { [] }
+	let path = Option.unwrapOr(Env.get("LINES"), "/tmp/lines.txt")
+	if which == "misuse" {
+		let small = Option.unwrapOr(Env.get("SMALL"), "/tmp/small.txt")
+		print(twice(linesM(small)))
+		print(selfPairs(linesM(small)))
+		print(endings(linesM(small)))
+		print(Iter.collect(Iter.take(Iter.cycle(linesM(small)), 6)))
+		return
+	}
+	var best = 1000000000000
+	var check = 0
+	var p = 0
+	while p < passes {
+		let sw = Stopwatch.start()
+		check = match (which, variant) {
+			("array", "a") -> sumFor(xs)
+			("range", "a") -> sumFor(Int.range(0, n))
+			("lines", "a") -> sumLinesA(linesA(path))
+			("lines", "p") -> sumLinesP(linesA(path))
+			("lines", "m") -> sumLinesM(linesM(path))
+			_              -> error("unknown case " + which + " " + variant)
+		}
+		let us = Duration.toNanos(Stopwatch.elapsed(sw)) / 1000
+		if us < best { best = us }
+		p = p + 1
+	}
+	print(which + " " + variant + " " + show(best / 1000) + "." + show(best % 1000 / 100) + " ms  check " + show(check))
+}

@@ -421,6 +421,52 @@ require("conform").setup({
 })
 ```
 
+#### The language server
+
+`turkey lsp` is a language server: it speaks the Language Server Protocol on
+standard input and output, and an editor that starts it shows the compiler's
+errors and the checks' warnings as you type, and formats a buffer as
+`turkey format` does. It takes no arguments, and finds the library as every
+other command does.
+
+In Neovim, with the `turkey` filetype the plugin above sets:
+
+```lua
+vim.api.nvim_create_autocmd("FileType", {
+  pattern = "turkey",
+  callback = function(args)
+    vim.lsp.start({
+      name = "turkey",
+      cmd = { "turkey", "lsp" },
+      root_dir = vim.fs.root(args.buf, { ".git" }),
+      -- Only for a project whose modules are under a directory of their
+      -- own, as this repository's compiler is under `src/`.
+      init_options = { sourceRoots = { "src" } },
+    })
+  end,
+})
+```
+
+Any other client needs the same two things: the command `turkey lsp`, and
+the files it applies to, `*.gob`.
+
+* Every open buffer is checked as a program of its own, as `turkey check
+  FILE` checks a file: the buffer is the entry, and its imports are looked
+  for in its own directory, then in the library. A buffer with no file
+  imports from the workspace folder.
+* `sourceRoots`, in the initialization options, lists directories that
+  module names are taken against instead, each absolute or relative to the
+  workspace folder. A file under one imports its neighbours by their full
+  names (`import Turkey.Source` from `src/Turkey/Diag.gob`), which a file
+  checked from its own directory cannot.
+* Unsaved text is what is checked, in every open buffer. A file that is not
+  open is read from disk, and its errors are shown too.
+* The first error stops a check, so a buffer shows its syntax error or its
+  type errors, and the checks' warnings only once it has neither.
+* The server waits for a tenth of a second without a change before it
+  checks, and a check takes from a sixth of a second for a small program
+  to about a second and a half for the compiler itself.
+
 ### Library documentation
 
 `turkey doc FILE...` checks the modules in the files and writes JSON describing

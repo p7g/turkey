@@ -2,7 +2,7 @@
 
 Links to [a heading](../ref/chapter.md#unwrapping-with-), to
 [a repeated heading](../ref/chapter.md#notes-1), to [a chapter](../ref/chapter.md),
-to [another lesson](02-second.md), to [a module](https://p7g.github.io/turkey/Data.Thing.html)
+to [another lesson](02-second.md), to [a module](https://p7g.github.io/turkey/library/Data.Thing.html)
 and [elsewhere](https://example.com/a?b=1&c=2).
 
 <!-- run -->

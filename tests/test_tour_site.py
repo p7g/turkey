@@ -67,7 +67,7 @@ def test_a_lesson_page_holds_its_program_examples_and_links(tmp_path):
         "https://github.com/p7g/turkey/blob/main/docs/ref/chapter.md#notes-1",
         "https://github.com/p7g/turkey/blob/main/docs/ref/chapter.md",
         "02-second.html",
-        "../Data.Thing.html",
+        "../library/Data.Thing.html",
         "https://example.com/a?b=1&amp;c=2",
         "https://github.com/p7g/turkey/blob/main/docs/ref/chapter.md#notes",
     ]

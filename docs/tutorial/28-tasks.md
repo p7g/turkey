@@ -65,6 +65,6 @@ give you a task to join.
 
 ## In the library
 
-* [`System.Task`](https://p7g.github.io/turkey/System.Task.html)
-* [`System.Parallel`](https://p7g.github.io/turkey/System.Parallel.html)
-* [`System.Sync`](https://p7g.github.io/turkey/System.Sync.html)
+* [`System.Task`](https://p7g.github.io/turkey/library/System.Task.html)
+* [`System.Parallel`](https://p7g.github.io/turkey/library/System.Parallel.html)
+* [`System.Sync`](https://p7g.github.io/turkey/library/System.Sync.html)

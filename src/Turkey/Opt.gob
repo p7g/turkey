@@ -101,6 +101,7 @@ import Data.Set as Set
 import Turkey.Ast (..)
 import Turkey.Ast as Ast
 import Turkey.Binders as Binders
+import Turkey.Classes as Classes
 import Turkey.Core (..)
 import Turkey.Decls as Decls
 import Turkey.Decls (DeclTable(..), substitute)
@@ -2129,13 +2130,29 @@ fun selectArm(
 	for alt in alts {
 		let names = []
 		let values = []
-		match decide(r, alt.alt, scrutinee, root, names, values) {
+		let witnesses = Map.new()
+		match decide(r, alt.alt, scrutinee, root, names, values, witnesses) {
 			Fails     -> {}
 			Undecided -> return None
-			Matches   -> return Some(applyNames(r, names, values, alt.body, e.ty, Moving))
+			Matches -> {
+				let body = if len(witnesses) == 0 {
+					alt.body
+				} else {
+					opened(r, alt.body, witnesses)
+				}
+				return Some(applyNames(r, names, values, body, e.ty, Moving))
+			}
 		}
 	}
 	None
+}
+
+-- Returns `body` with each rigid constant in `witnesses`, by uid, replaced by
+-- the type it stands for. The body moves, so its binders keep their ids.
+fun opened(r : Reducer, body : Core, witnesses : Map Int Ty.Type) -> Core {
+	let c = copier(fun() = mint(r), Map.new(), noScrutinees, Map.new(), False, None)
+	for (uid, t) in Map.entries(witnesses) { Map.put(c.skolems, uid, t) }
+	copyTerm(c, body)
 }
 
 -- `let x = C(e1, .., en) in body` with each argument that is not atomic named
@@ -2285,9 +2302,14 @@ type Decision = Matches | Fails | Undecided
 -- each part of `known` to the binder the arm gives it or to a name nothing
 -- reads.
 --
--- Selecting an opening arm would have to substitute the packed type for the
--- constants it opened, throughout its body. `Turkey.Layout` narrows that case
--- to the one layout instead.
+-- An arm that opens an existential binds its evidence, then its fields, to
+-- the constructor's arguments in that order, and records in `witnesses` the
+-- type each rigid constant it opened stands for, by uid (`hiddenTypes`).
+-- The witness is read off the constructor node's instantiated type, never
+-- off the arguments' types, and an arm whose witness that type does not
+-- determine is left undecided. Coretc refuses an arm whose result type
+-- mentions a constant it opened, so the arm's body with every constant
+-- replaced by its witness is well typed at the `match`'s own type.
 fun decide(
 	r : Reducer,
 	alt : Alt,
@@ -2295,6 +2317,7 @@ fun decide(
 	root : Core,
 	names : Vec (String, Int),
 	values : Vec Core,
+	witnesses : Map Int Ty.Type,
 ) -> Decision = match alt {
 	AAny(binder) -> {
 		Vec.push(names, nameOr(r, binder))
@@ -2317,7 +2340,17 @@ fun decide(
 		CTuple(parts) -> bindParts(r, binders, parts, names, values)
 		_             -> Undecided
 	}
-	ACon(_, _, Some(_)) -> Undecided
+	ACon(name, binders, Some(o)) -> match constructorName(r.decls, known) {
+		Some(con) -> if con != name {
+			Fails
+		} else if !hiddenTypes(r.decls, name, known, o, witnesses) {
+			Undecided
+		} else {
+			let evidence = Array.map(o.evidence, fun(d) = Some(d))
+			bindParts(r, Array.append(evidence, binders), constructorArgs(known), names, values)
+		}
+		None -> Undecided
+	}
 	ACon(name, binders, None) -> match constructorName(r.decls, known) {
 		Some(con) -> if con == name {
 			bindParts(r, binders, constructorArgs(known), names, values)
@@ -2326,6 +2359,64 @@ fun decide(
 		}
 		None -> Undecided
 	}
+}
+
+-- Records in `witnesses` the type each constant `o` opened stands for in the
+-- application `known` of the constructor `name`, and returns whether every
+-- one was found.
+--
+-- Match the constructor's declared field types against the ones `known`
+-- applies it at. Skip the evidence parameters before the fields: the type
+-- checker refuses a hidden type that a constraint mentions and no field
+-- does, so the fields determine every hidden type that has a dictionary.
+--
+-- Two cases leave a witness unfound, and the arm undecided:
+--
+-- * Any field type that applies an associated type, whether or not it
+--   mentions a hidden type. One-way matching fails on one outright, and
+--   could not do better: an associated type is not injective, so `Part s`
+--   at `String` does not say what `s` is.
+-- * A hidden type with no constraint that appears in no field, as in
+--   `type Q = Q[a](Int)`.
+--
+-- A witness that is itself a type variable, in a body that monomorphization
+-- left polymorphic, is found and substituted. It is the type the constructor
+-- was applied at, in the scope of the `match`, so the body stays well typed.
+fun hiddenTypes(
+	d : DeclTable,
+	name : String,
+	known : Core,
+	o : Opened,
+	witnesses : Map Int Ty.Type,
+) -> Bool {
+	let info = match Decls.con(d, name) {
+		Some(i) -> i
+		None    -> return False
+	}
+	if len(o.skolems) != len(info.exists) { return False }
+	let applied = match known.kind {
+		CApp(fn, _) -> Ty.prune(fn.ty)
+		_           -> return False
+	}
+	let (declared, at) = match (info.scheme.body, applied) {
+		(TFun(want, _), TFun(got, _)) -> {
+			let skip = len(info.scheme.preds)
+			if len(got) != skip + len(want) { return False }
+			(want, Array.slice(got, skip, len(got)))
+		}
+		_ -> return False
+	}
+	let mapping = match Classes.match_(TTuple(declared), TTuple(at)) {
+		Some(m) -> m
+		None    -> return False
+	}
+	for var i = 0; i < len(info.exists); i = i + 1 {
+		match Map.get(mapping, info.exists[i].id) {
+			Some(t) -> Map.put(witnesses, o.skolems[i].uid, t)
+			None    -> return False
+		}
+	}
+	True
 }
 
 fun bindParts(
@@ -3198,7 +3289,10 @@ fun usesOf(e : Core, id : Int) -> Uses = match e.kind {
 }
 
 -- Returns whether a `match` with `alts` can take apart a build substituted
--- for its scrutinee, which no arm that opens an existential can (`decide`).
+-- for its scrutinee. An arm that opens an existential is refused: `decide`
+-- opens one only when the build's type determines its hidden types, which
+-- this does not see, and a build it substituted and `decide` then refused
+-- would be a second object.
 fun takesApart(alts : Vec CAlt) -> Bool =
 	!Iter.any(alts, fun(a) = match a.alt {
 		ACon(_, _, Some(_)) -> True

@@ -116,8 +116,11 @@ def test_a_pattern_match_becomes_a_tag_test_and_a_branch():
     # Exhaustiveness has already decided this arm is unreachable. It is
     # emitted anyway so that a bug in an earlier pass stops with a name. A
     # switch naming every constructor has no such arm, and an opening is
-    # tested arm by arm, so an existential match is where one survives.
-    opened = lang.dump("ssa", (PROGRAMS / "existential_forms.gob").read_text())
+    # tested arm by arm, so an existential match is where one survives. It
+    # has to be a match on a value whose constructor Opt cannot see, as
+    # `paired`'s parameter is in `existential_flat.gob`: a match on a known
+    # build is reduced to its arm.
+    opened = lang.dump("ssa", (PROGRAMS / "existential_flat.gob").read_text())
     assert 'no match arm applied' in opened.stdout
 
 

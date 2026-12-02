@@ -1,0 +1,89 @@
+-- A `match` on an existential constructor whose application is in view.
+--
+-- The `.opt` golden shows each `match` reduced to the arm it selects, with the
+-- hidden type replaced by the type the constructor was applied at. In
+-- `described` the arm's `Show` dictionary is the instance for `Int`, so `show`
+-- is a known call. In `nested` an opening sits inside another one's arm, and
+-- both are reduced. `summed` is a lazy stream of map, filter and sum, with no
+-- `Stream` and no closure call left: each layer's step function is a known
+-- lambda, inlined into the one below it. Filter's own loop still hands each
+-- element it keeps to the sum's loop as a `Step`, which that loop takes apart.
+--
+-- `twice` and `describe` are left with a `match` of no arms. After the
+-- reductions no `Counter` or `Shown` is built anywhere, and an arm that opens
+-- an existential is kept once for each layout a build gives its hidden type.
+
+import Iter (Step(..))
+
+type Shown = Shown[Show a](a)
+
+fun describe(s : Shown) -> String = match s {
+    Shown(v) -> "<" + show(v) + ">"
+}
+
+fun described(n : Int) -> String = describe(Shown(n + 1))
+
+type Counter = Counter[s](s, fun(s) -> s, fun(s) -> Int)
+
+fun twice(c : Counter) -> Int = match c {
+    Counter(state, step, read) -> read(step(step(state)))
+}
+
+type Pair = Pair[a](Counter, a, fun(a) -> Int)
+
+fun nested(n : Int) -> Int {
+    let p = Pair(Counter(n, fun(x) = x * 2, fun(x) = x + 1), "ab", String.byteLength)
+    match p {
+        Pair(c, extra, measure) -> twice(c) + measure(extra)
+    }
+}
+
+type Stream a = Stream[s](s, fun(s) -> Step a s)
+
+fun counting(from : Int, to : Int) -> Stream Int =
+    Stream(from, fun(i) = if i >= to { Done } else { Yield(i, i + 1) })
+
+fun mapS(st : Stream a, f : fun(a) -> b) -> Stream b = match st {
+    Stream(s0, step) -> Stream(s0, fun(s) = match step(s) {
+        Done        -> Done
+        Yield(x, t) -> Yield(f(x), t)
+    })
+}
+
+fun filterS(st : Stream a, keep : fun(a) -> Bool) -> Stream a = match st {
+    Stream(s0, step) -> Stream(s0, fun(s) {
+        var at = s
+        loop {
+            match step(at) {
+                Done        -> return Done
+                Yield(x, t) -> if keep(x) { return Yield(x, t) } else { at = t }
+            }
+        }
+    })
+}
+
+fun sumS(st : Stream Int) -> Int = match st {
+    Stream(s0, step) -> {
+        var total = 0
+        var at = s0
+        loop {
+            match step(at) {
+                Done        -> return total
+                Yield(x, t) -> {
+                    total = total + x
+                    at = t
+                }
+            }
+        }
+    }
+}
+
+fun summed(n : Int) -> Int =
+    sumS(mapS(filterS(mapS(counting(0, n), fun(x) = x * 3), fun(x) = x % 2 == 0), fun(x) = x + 1))
+
+let cases = [nested, summed]
+
+fun main() {
+    print(described(41))
+    for case in cases { print(case(10)) }
+}

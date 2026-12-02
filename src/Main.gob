@@ -118,6 +118,7 @@ import Turkey.Ast (
 import Turkey.JSON as ScriptJSON
 import JSON (JSON(..))
 import Turkey.Libraries as Libraries
+import Turkey.LSP.Server as Server
 import Turkey.Lint as Lint
 import Turkey.Lint (Level(..))
 import Turkey.Checks as Checks
@@ -327,11 +328,12 @@ fun run() {
 		Right(Some(Value("doc")))       -> return doc(p)
 		Right(Some(Value("format")))    -> return format(p)
 		Right(Some(Value("highlight"))) -> return highlight(p)
+		Right(Some(Value("lsp")))       -> return lsp(p)
 		Right(Some(Value(other))) -> die(
 			"unknown command '"
 				+ other
 				+ "'; the commands are 'check', "
-				+ "'build', 'doc', 'format' and 'highlight'",
+				+ "'build', 'doc', 'format', 'highlight' and 'lsp'",
 		)
 		_ -> usage()
 	}
@@ -789,6 +791,43 @@ fun formatInput(name : String, checking : Bool) -> Unit {
 			}
 		}
 	}
+}
+
+-- `turkey lsp` serves the Language Server Protocol on standard input and
+-- output until the client ends the session (`Turkey.LSP.Server`). `--stdio`
+-- is accepted and changes nothing, since clients that can also speak over a
+-- socket pass it to say which they chose.
+fun lsp(p : Args.Parser) -> Unit {
+	loop {
+		match Args.next(p) {
+			Left(message)              -> die(message)
+			Right(None)                -> break
+			Right(Some(Long("stdio"))) -> {}
+			Right(Some(arg))           -> die(Args.unexpected(arg))
+		}
+	}
+	-- The server reads messages on a task of its own while it checks, and
+	-- WASI has one thread and no way to wait on two things.
+	if let Wasi = Platform.os { die("'turkey lsp' is not available on wasm32-wasi") }
+	let directory = match Env.currentDirectory() {
+		Some(directory) -> directory
+		None            -> die("cannot read the working directory")
+	}
+	Server.serve(Server.Config {
+		library   = lexicalPath(libRoot())
+		directory = directory
+		settings = Settings {
+			target               = Target.host()
+			build                = Build.plain
+			timings              = False
+			debug                = NoDebug
+			linting              = True
+			typesFormat          = None
+			levels               = Lint.defaultLevels()
+			recordingDefinitions = False
+			documenting          = False
+		}
+	})
 }
 
 -- `turkey highlight FILE` writes FILE as an HTML fragment that reads as FILE
@@ -3297,6 +3336,7 @@ fun usage() -> a =
 			+ "       turkey format [--check] [--stdin-name NAME] -\n"
 			+ "       turkey highlight FILE\n"
 			+ "       turkey highlight -\n"
+			+ "       turkey lsp\n"
 			+ "       turkey build [OPTIONS] [-o PATH] [-S] [-g] [--debug=lines|full]\n"
 			+ "                    FILE...\n"
 			+ "options: --target TARGET  --dump STAGE,...  --timings  --gc-verify"

@@ -1,0 +1,763 @@
+export (Config(..), serve, quiet)
+
+--- The language server: `turkey lsp`. Speaks the Language Server Protocol on
+--- the standard input and output, checks the documents the client has open,
+--- and publishes what the checks report.
+---
+--- **One task reads, one serves.** The reading task takes messages off the
+--- standard input as they arrive and queues them. The serving task takes
+--- everything queued, applies it, and only then checks a document, so that
+--- the changes that arrived during one check are all in the text the next
+--- check reads. A check cannot be interrupted, and nothing else is served
+--- while one runs.
+---
+--- **Each open document is checked as the entry of a program**, with every
+--- open document read in place of its file (`Turkey.Frontend.checkDocuments`).
+--- After a change the changed document is checked first, then every other
+--- open document whose program reads it. Checks run one at a time: part of
+--- the compiler's state belongs to the process, and is reset as each check
+--- starts.
+---
+--- **What is published for a file** is everything the latest check of each
+--- open document reported about it, so a file that is not open has
+--- diagnostics too, under its `file:` URI. A check that stopped at an error
+--- says nothing about the files it did not reach, and what an earlier check
+--- of the same document reported about those is kept until a check finishes
+--- or the file changes.
+
+import Data.Set as Set
+import JSON (JSON(..))
+import System.File as File
+import System.IO as IO
+import System.Sync as Sync
+import System.Task as Task
+import Time.Duration as Duration
+import Turkey.Diag as Diag
+import Turkey.Diag (Diag(..), Note(..), Printed(..), Severity(..))
+import Turkey.Format as Format
+import Turkey.Format (Outcome(..))
+import Turkey.Frontend as Frontend
+import Turkey.Frontend (Checking(..), Request(..), Settings(..))
+import Turkey.LSP.Documents as Documents
+import Turkey.LSP.Documents (Document(..), Workspace(..))
+import Turkey.LSP.Positions as Positions
+import Turkey.LSP.Positions (Encoding(..), Lines)
+import Turkey.LSP.Transport as Transport
+import Turkey.LSP.Transport (Incoming(..))
+import Turkey.Modules (Module(..))
+import Turkey.Source as Source
+import Turkey.Source (Source(..), Span(..))
+
+--- What the server is started with.
+type Config = Config {
+	--- The absolute path of the shipped library.
+	library : String
+	--- The absolute path of the working directory, which a document with no
+	--- file is taken to be in when the client names no workspace folder.
+	directory : String
+	--- How each check runs. Its `linting` decides whether the checks'
+	--- findings are among the diagnostics.
+	settings : Settings
+}
+
+--- How long the server waits after a document changes for another message
+--- before it starts a check, in milliseconds. A check started on every
+--- keystroke would report on text the next keystroke replaces, and holds up
+--- everything behind it until it ends.
+let quiet = 100
+
+type Phase
+	-- Before `initialize` has been answered.
+	= Starting
+	| Running
+	-- After `shutdown`: only `exit` is acted on.
+	| ShutDown
+
+type Server = Server {
+	config    : Config
+	workspace : Workspace
+	documents : Documents.Store
+	var phase : Phase
+	-- What a position's character counts, as agreed in `initialize`.
+	var encoding : Encoding
+	-- Whether the client shows a diagnostic's related information.
+	var related : Bool
+	-- What the latest check of each open document reported, by the
+	-- document's URI.
+	reports : Map String Report
+	-- The diagnostics last published for each file, by URI. An open document
+	-- that has been checked has an entry even when it has none.
+	published : Map String (Vec JSON)
+	-- The open documents to check, by URI, the next one first.
+	var pending : Vec String
+	-- Whether the queue has been found empty since a document last changed.
+	var settled : Bool
+}
+
+-- What checks of one open document, as an entry, have reported.
+type Report = Report {
+	-- The diagnostics, by the URI of the file each is in, in the order the
+	-- check printed them.
+	var found : Map String (Vec JSON)
+	-- The absolute path of every file the program was loaded from, or `None`
+	-- when the latest check did not load the whole program, and what it
+	-- would read is not known.
+	var reads : Option (Set.Set String)
+}
+
+--- Serves one client on the standard input and output, and ends the
+--- process when the client asks it to or the input ends: with status 0 after
+--- a `shutdown` request, and 1 otherwise. Writes only protocol messages to
+--- the standard output, and what it cannot tell the client to the standard
+--- error.
+---
+--- Must run inside a `Diag.withSession` and a `Lint.withRun`, which the tasks
+--- it starts share; each check runs in a session and a run of its own.
+fun serve(config : Config) -> Unit {
+	let server = Server {
+		config = config
+		workspace = Workspace {
+			library     = config.library
+			folder      = config.directory
+			sourceRoots = []
+		}
+		documents = Documents.store()
+		phase     = Starting
+		encoding  = UTF16
+		related   = False
+		reports   = Map.new()
+		published = Map.new()
+		pending   = []
+		settled   = True
+	}
+	let inbox : Sync.Mutex (Vec Incoming) = Sync.mutex([])
+	let arrived = Sync.condition(inbox)
+	Task.runScope(do {
+		let _ = Task.spawn(fun() = read(inbox, arrived))?
+		let _ = Task.spawn(fun() = run(server, inbox, arrived))?
+		pure(())
+	})
+}
+
+-- Queues every message of the standard input, until it ends.
+fun read(inbox : Sync.Mutex (Vec Incoming), arrived : Sync.Condition (Vec Incoming)) -> Unit {
+	loop {
+		let incoming = Transport.receive()
+		Sync.withLock(inbox, Vec.push(_, incoming))
+		Sync.notifyAll(arrived)
+		if let Closed = incoming { return }
+	}
+}
+
+-- Serves until a message ends the process.
+fun run(
+	server : Server,
+	inbox : Sync.Mutex (Vec Incoming),
+	arrived : Sync.Condition (Vec Incoming),
+) -> Unit {
+	loop {
+		let batch = if len(server.pending) == 0 {
+			Sync.waitForUnbounded(arrived, take)
+		} else {
+			-- Once the queue has been quiet since the last change, the checks
+			-- still pending follow each other without waiting again.
+			let wait = if server.settled { 0 } else { quiet }
+			Option.unwrapOr(Sync.waitFor(arrived, Duration.millis(wait), take), [])
+		}
+		for incoming in batch { handle(server, incoming) }
+		if len(batch) == 0 {
+			server.settled = True
+			checkNext(server)
+		}
+	}
+}
+
+-- Empties the queue, if it holds anything.
+fun take(queue : Vec Incoming) -> Option (Vec Incoming) {
+	if len(queue) == 0 { return None }
+	let taken = Vec.slice(queue, 0, len(queue))
+	Vec.clear(queue)
+	Some(taken)
+}
+
+-- -- messages ------------------------------------------------------------------------
+
+let parseError = -32700
+let invalidRequest = -32600
+let methodNotFound = -32601
+let invalidParams = -32602
+let serverNotInitialized = -32002
+let requestFailed = -32803
+
+fun handle(server : Server, incoming : Incoming) -> Unit = match incoming {
+	Closed -> Diag.exit(
+		match server.phase {
+			ShutDown -> 0
+			_        -> 1
+		},
+	)
+	Malformed(why)            -> fail(JNull, parseError, why)
+	Message(JObject(members)) -> dispatch(server, members)
+	Message(_)                -> fail(JNull, invalidRequest, "a message must be a JSON object")
+}
+
+fun dispatch(server : Server, members : Map String JSON) -> Unit {
+	let id = Map.get(members, "id")
+	let params = Map.getOr(members, "params", JNull)
+	match Map.get(members, "method") {
+		Some(JString(method)) -> match id {
+			Some(JInt(_)) | Some(JString(_)) -> request(
+				server,
+				Option.unwrapOr(id, JNull),
+				method,
+				params,
+			)
+			Some(_) -> fail(JNull, invalidRequest, "a request's id must be a number or a string")
+			None    -> notification(server, method, params)
+		}
+		Some(_) -> fail(
+			Option.unwrapOr(id, JNull),
+			invalidRequest,
+			"a message's method must be a string",
+		)
+		-- A response answers a request of the server's, and it makes none.
+		None -> if !(Map.contains(members, "result") || Map.contains(members, "error")) {
+			fail(Option.unwrapOr(id, JNull), invalidRequest, "a message must have a method")
+		}
+	}
+}
+
+fun request(server : Server, id : JSON, method : String, params : JSON) -> Unit =
+	match server.phase {
+		Starting -> if method == "initialize" {
+			initialize(server, id, params)
+		} else {
+			fail(id, serverNotInitialized, "the server has not been initialized")
+		}
+		ShutDown -> fail(id, invalidRequest, "the server has shut down")
+		Running -> match method {
+			"initialize" -> fail(id, invalidRequest, "the server is already initialized")
+			"shutdown" -> {
+				server.phase = ShutDown
+				server.pending = []
+				respond(id, JNull)
+			}
+			"textDocument/formatting" -> formatting(server, id, params)
+			_ -> fail(id, methodNotFound, "the server has no method '${method}'")
+		}
+	}
+
+fun notification(server : Server, method : String, params : JSON) -> Unit {
+	if method == "exit" {
+		Diag.exit(
+			match server.phase {
+				ShutDown -> 0
+				_        -> 1
+			},
+		)
+	}
+	-- A notification has no answer, so one that cannot be acted on is dropped:
+	-- before `initialize`, after `shutdown`, or of a method the server does
+	-- not have, `$/cancelRequest` among them, since no request outlives the
+	-- message after it.
+	let Running = server.phase else { return }
+	match method {
+		"textDocument/didOpen"   -> didOpen(server, params)
+		"textDocument/didChange" -> didChange(server, params)
+		"textDocument/didClose"  -> didClose(server, params)
+		"textDocument/didSave"   -> didSave(server, params)
+		_                        -> {}
+	}
+}
+
+fun respond(id : JSON, result : JSON) -> Unit =
+	send(JSON.object([("jsonrpc", JString("2.0")), ("id", id), ("result", result)]))
+
+fun fail(id : JSON, code : Int, message : String) -> Unit =
+	send(
+		JSON.object([
+			("jsonrpc", JString("2.0")),
+			("id", id),
+			("error", JSON.object([("code", JInt(code)), ("message", JString(message))])),
+		]),
+	)
+
+fun notify(method : String, params : JSON) -> Unit =
+	send(
+		JSON.object([("jsonrpc", JString("2.0")), ("method", JString(method)), ("params", params)]),
+	)
+
+-- A client that no longer reads has gone, and there is nobody to serve.
+fun send(message : JSON) -> Unit {
+	if !Transport.send(message) { Diag.exit(1) }
+}
+
+fun log(text : String) -> Unit { let _ = IO.writeText(IO.stderr(), "turkey lsp: ${text}\n") }
+
+-- The member of `j` each name of `path` leads to in turn.
+fun member(j : JSON, path : Array String) -> Option JSON {
+	var at = j
+	for name in path { at = JSON.get(at, name)? }
+	Some(at)
+}
+
+fun textAt(j : JSON, path : Array String) -> Option String = match member(j, path) {
+	Some(JString(text)) -> Some(text)
+	_                   -> None
+}
+
+fun intAt(j : JSON, path : Array String) -> Option Int = match member(j, path) {
+	Some(JInt(n)) -> Some(n)
+	_             -> None
+}
+
+fun stringsAt(j : JSON, path : Array String) -> Vec String {
+	let out = []
+	if let Some(JArray(items)) = member(j, path) {
+		for item in items {
+			if let JString(text) = item { Vec.push(out, text) }
+		}
+	}
+	out
+}
+
+-- -- lifecycle -----------------------------------------------------------------------
+
+fun initialize(server : Server, id : JSON, params : JSON) -> Unit {
+	let JObject(_) = params else {
+		return fail(id, invalidParams, "the parameters of 'initialize' must be an object")
+	}
+	server.encoding = Positions.negotiate(
+		stringsAt(params, ["capabilities", "general", "positionEncodings"]),
+	)
+	server.related = match member(
+		params,
+		["capabilities", "textDocument", "publishDiagnostics", "relatedInformation"],
+	) {
+		Some(JBool(supported)) -> supported
+		_                      -> False
+	}
+	if let Some(folder) = workspaceFolder(params) { server.workspace.folder = folder }
+	for root in stringsAt(params, ["initializationOptions", "sourceRoots"]) {
+		let named =
+			if String.startsWith(root, "/") || Option.isSome(String.splitOnce(root, "://")) {
+				root
+			} else {
+				server.workspace.folder + "/" + root
+			}
+		match Documents.pathOf(named) {
+			Some(path) -> Vec.push(server.workspace.sourceRoots, path)
+			None       -> log("the source root '${root}' names no directory, and is ignored")
+		}
+	}
+	server.phase = Running
+	respond(
+		id,
+		JSON.object([
+			(
+				"capabilities",
+				JSON.object([
+					("positionEncoding", JString(Positions.name(server.encoding))),
+					(
+						"textDocumentSync",
+						JSON.object([
+							("openClose", JBool(True)),
+							("change", JInt(fullSync)),
+							("save", JSON.object([("includeText", JBool(False))])),
+						]),
+					),
+					("documentFormattingProvider", JBool(True)),
+				]),
+			),
+			("serverInfo", JSON.object([("name", JString("turkey"))])),
+		]),
+	)
+}
+
+-- `TextDocumentSyncKind.Full`: every change carries the document's whole
+-- text. A check reads the whole text and takes far longer than receiving it
+-- does, and a server that applied ranges instead would hold a text that
+-- differs from the client's after any mistake in doing so.
+let fullSync = 1
+
+-- The directory the client works in: its first workspace folder that is a
+-- directory on this machine, or else its root.
+fun workspaceFolder(params : JSON) -> Option String {
+	if let Some(JArray(folders)) = JSON.get(params, "workspaceFolders") {
+		for folder in folders {
+			if let Some(uri) = textAt(folder, ["uri"]) {
+				if let Some(path) = Documents.pathOf(uri) { return Some(path) }
+			}
+		}
+	}
+	if let Some(uri) = textAt(params, ["rootUri"]) {
+		if let Some(path) = Documents.pathOf(uri) { return Some(path) }
+	}
+	let path = textAt(params, ["rootPath"])?
+	if String.startsWith(path, "/") { Documents.pathOf(path) } else { None }
+}
+
+-- -- documents -----------------------------------------------------------------------
+
+fun didOpen(server : Server, params : JSON) -> Unit {
+	let opened = do {
+		let uri = textAt(params, ["textDocument", "uri"])?
+		let text = textAt(params, ["textDocument", "text"])?
+		Some((uri, text))
+	}
+	let Some((uri, text)) = opened else { return log("ignored a malformed 'textDocument/didOpen'") }
+	let version = Option.unwrapOr(intAt(params, ["textDocument", "version"]), 0)
+	let _ = Documents.open(server.documents, uri, text, version)
+	let _ = Map.delete(server.reports, uri)
+	forget(server, uri)
+	-- A document that opens may stand in for a file any program reads, or one
+	-- it looked for and did not find.
+	schedule(server, uri, Vec.map(Documents.all(server.documents), _.uri))
+}
+
+fun didChange(server : Server, params : JSON) -> Unit {
+	let Some(uri) = textAt(params, ["textDocument", "uri"]) else {
+		return log("ignored a malformed 'textDocument/didChange'")
+	}
+	let version = Option.unwrapOr(intAt(params, ["textDocument", "version"]), 0)
+	-- Each change is the whole text, so only the last matters.
+	var text = None
+	if let Some(JArray(changes)) = JSON.get(params, "contentChanges") {
+		for change in changes {
+			if Option.isSome(JSON.get(change, "range")) {
+				return log("ignored a change to a range of '${uri}': the server takes whole texts")
+			}
+			if let Some(whole) = textAt(change, ["text"]) { text = Some(whole) }
+		}
+	}
+	let Some(whole) = text else { return log("ignored a 'textDocument/didChange' with no text") }
+	let Some(document) = Documents.change(server.documents, uri, whole, version) else {
+		return log("ignored a change to '${uri}', which is not open")
+	}
+	forget(server, uri)
+	schedule(server, uri, readers(server, document))
+}
+
+fun didClose(server : Server, params : JSON) -> Unit {
+	let Some(uri) = textAt(params, ["textDocument", "uri"]) else {
+		return log("ignored a malformed 'textDocument/didClose'")
+	}
+	let Some(_) = Documents.close(server.documents, uri) else { return }
+	let _ = Map.delete(server.reports, uri)
+	forget(server, uri)
+	server.pending = Vec.filter(server.pending, fun(other) = other != uri)
+	publish(server)
+	-- The file, if there is one, is read where the document was.
+	let rest = Vec.map(Documents.all(server.documents), _.uri)
+	if len(rest) > 0 { schedule(server, rest[0], rest) }
+}
+
+fun didSave(server : Server, params : JSON) -> Unit {
+	let Some(uri) = textAt(params, ["textDocument", "uri"]) else {
+		return log("ignored a malformed 'textDocument/didSave'")
+	}
+	let Some(_) = Documents.find(server.documents, uri) else { return }
+	-- A save is when files that are not open change too, written by whatever
+	-- the client runs on it, so every open document is checked again.
+	schedule(server, uri, Vec.map(Documents.all(server.documents), _.uri))
+}
+
+-- Drops what the checks of other documents reported about the file `uri`:
+-- its text is no longer the text they read.
+fun forget(server : Server, uri : String) -> Unit {
+	for (entry, report) in Map.entries(server.reports) {
+		if entry != uri { let _ = Map.delete(report.found, uri) }
+	}
+}
+
+-- The open documents whose programs read `changed`, or may: one whose latest
+-- check did not load its whole program may read any file.
+fun readers(server : Server, changed : Document) -> Vec String {
+	let out = []
+	for document in Documents.all(server.documents) {
+		if document.uri == changed.uri { continue }
+		let reads = match Map.get(server.reports, document.uri) {
+			Some(Report { reads = Some(files), .. }) -> match changed.path {
+				Some(path) -> Set.contains(files, path)
+				-- A document with no file is no module of any other program.
+				None -> False
+			}
+			_ -> True
+		}
+		if reads { Vec.push(out, document.uri) }
+	}
+	out
+}
+
+-- Puts `first` at the head of the documents to check, and `others` behind
+-- those already waiting.
+fun schedule(server : Server, first : String, others : Vec String) -> Unit {
+	let pending = [first]
+	for uri in server.pending {
+		if !Vec.contains(pending, uri) { Vec.push(pending, uri) }
+	}
+	for uri in others {
+		if !Vec.contains(pending, uri) { Vec.push(pending, uri) }
+	}
+	server.pending = pending
+	server.settled = False
+}
+
+-- -- diagnostics ---------------------------------------------------------------------
+
+-- Checks the next document waiting, and publishes what changed.
+fun checkNext(server : Server) -> Unit {
+	if len(server.pending) == 0 { return }
+	let uri = server.pending[0]
+	server.pending = Vec.slice(server.pending, 1, len(server.pending))
+	let Some(document) = Documents.find(server.documents, uri) else { return }
+	let checking = Frontend.checkDocuments(Request {
+		settings = server.config.settings
+		roots    = Documents.roots(server.workspace, document)
+		library  = server.workspace.library
+		libraryOwn = match document.path {
+			Some(path) -> Documents.buildsLibrary(server.workspace, path)
+			None       -> False
+		}
+		entry     = Source { name = document.uri, text = document.text }
+		documents = Documents.sources(server.documents)
+	})
+	record(server, document, checking)
+	publish(server)
+}
+
+-- Makes `checking` the latest check of `document`.
+fun record(server : Server, document : Document, checking : Checking) -> Unit {
+	let texts = Map.new()
+	let found : Map String (Vec JSON) = Map.new()
+	for printed in checking.diagnostics {
+		let (file, span) = placeOf(printed, document.uri)
+		let uri = Documents.uriOf(server.documents, file)
+		let made = diagnostic(server, texts, printed.diag, uri, span)
+		match Map.get(found, uri) {
+			Some(list) -> Vec.push(list, made)
+			None       -> Map.put(found, uri, [made])
+		}
+	}
+	let report = match Map.get(server.reports, document.uri) {
+		Some(report) -> report
+		None -> {
+			let report = Report { found = Map.new(), reads = None }
+			Map.put(server.reports, document.uri, report)
+			report
+		}
+	}
+	if Option.isSome(checking.checked) {
+		report.found = found
+	} else {
+		-- The check stopped at an error, and says nothing about the files it
+		-- did not reach: what is known about those stands. The document itself
+		-- it always reads.
+		let _ = Map.delete(report.found, document.uri)
+		for (uri, list) in Map.entries(found) { Map.put(report.found, uri, list) }
+	}
+	report.reads = match checking.loaded {
+		Some(loaded) -> {
+			let files = Set.new()
+			for group in loaded.groups {
+				for m in group {
+					if let Some(path) = Documents.pathOf(m.file) { Set.add(files, path) }
+				}
+			}
+			Some(files)
+		}
+		None -> None
+	}
+}
+
+-- The file a printed diagnostic is in, and where in it. One with no place in
+-- a file a reader can open is at the start of the file the check placed it
+-- in, or of the entry.
+fun placeOf(printed : Printed, entry : String) -> (String, Option Span) = match printed.diag.span {
+	Some(span) -> if Source.isGenerated(span) {
+		(fileOr(printed.file, entry), None)
+	} else {
+		(span.file, Some(span))
+	}
+	None -> (fileOr(printed.file, entry), None)
+}
+
+fun fileOr(file : String, entry : String) -> String = if file == "" { entry } else { file }
+
+-- The lines of the file `uri`, read once for each check: an open document's
+-- from its text and any other file's from disk. Only UTF-16 positions need
+-- them, and a file that cannot be read converts as if it held no character
+-- above U+FFFF.
+fun linesOf(server : Server, texts : Map String Lines, uri : String) -> Lines {
+	if let Some(known) = Map.get(texts, uri) { return known }
+	let text = match server.encoding {
+		UTF32 -> ""
+		UTF16 -> match Documents.find(server.documents, uri) {
+			Some(document) -> document.text
+			None -> match Documents.pathOf(uri) {
+				Some(path) -> match File.readText(path) {
+					Right(text) -> text
+					Left(_)     -> ""
+				}
+				None -> ""
+			}
+		}
+	}
+	let made = Positions.lines(text)
+	Map.put(texts, uri, made)
+	made
+}
+
+fun rangeOf(server : Server, texts : Map String Lines, uri : String, span : Option Span) -> JSON =
+	match span {
+		Some(span) -> Positions.range(server.encoding, linesOf(server, texts, uri), span)
+		None -> {
+			let start = JSON.object([("line", JInt(0)), ("character", JInt(0))])
+			JSON.object([("start", start), ("end", start)])
+		}
+	}
+
+-- The protocol's diagnostic for `d`, which is in the file `uri` at `span`.
+-- A note with a place is related information when the client shows that,
+-- and otherwise a line of the message, as `turkey check` prints it.
+fun diagnostic(
+	server : Server,
+	texts : Map String Lines,
+	d : Diag,
+	uri : String,
+	span : Option Span,
+) -> JSON {
+	let message = String.builder()
+	String.push(message, d.message)
+	let related = []
+	for note in d.notes {
+		let placed = match note.span {
+			Some(where) -> if Source.isGenerated(where) { None } else { Some(where) }
+			None        -> None
+		}
+		match placed {
+			Some(where) -> if server.related {
+				let file = Documents.uriOf(server.documents, where.file)
+				Vec.push(
+					related,
+					JSON.object([
+						(
+							"location",
+							JSON.object([
+								("uri", JString(file)),
+								("range", rangeOf(server, texts, file, Some(where))),
+							]),
+						),
+						("message", JString(note.message)),
+					]),
+				)
+			} else {
+				String.push(message, "\n${Source.showSpan(where)}: note: ${note.message}")
+			}
+			None -> String.push(message, "\nnote: ${note.message}")
+		}
+	}
+	let members = [
+		("range", rangeOf(server, texts, uri, span)),
+		(
+			"severity",
+			JInt(
+				match d.severity {
+					Error   -> 1
+					Warning -> 2
+				},
+			),
+		),
+	]
+	if let Some(code) = d.code { Vec.push(members, ("code", JString(code))) }
+	Vec.push(members, ("source", JString("turkey")))
+	Vec.push(members, ("message", JString(String.build(message))))
+	if len(related) > 0 { Vec.push(members, ("relatedInformation", JArray(related))) }
+	JSON.object(members)
+}
+
+-- Publishes the diagnostics of every file whose diagnostics are not the ones
+-- last published for it. An open document that has been checked is
+-- published once even with none, so that its client hears the check ended.
+fun publish(server : Server) -> Unit {
+	let now : Map String (Vec JSON) = Map.new()
+	for document in Documents.all(server.documents) {
+		let Some(report) = Map.get(server.reports, document.uri) else { continue }
+		if !Map.contains(now, document.uri) { Map.put(now, document.uri, []) }
+		for (uri, found) in Map.entries(report.found) {
+			let list = match Map.get(now, uri) {
+				Some(list) -> list
+				None -> {
+					let list = []
+					Map.put(now, uri, list)
+					list
+				}
+			}
+			-- Two documents whose programs share a file both report what is
+			-- wrong in it.
+			for d in found {
+				if !Vec.contains(list, d) { Vec.push(list, d) }
+			}
+		}
+	}
+	for uri in Map.keys(server.published) {
+		if !Map.contains(now, uri) {
+			if len(Map.getOr(server.published, uri, [])) > 0 { announce(server, uri, []) }
+			let _ = Map.delete(server.published, uri)
+		}
+	}
+	for (uri, list) in Map.entries(now) {
+		let open = Option.isSome(Documents.find(server.documents, uri))
+		match Map.get(server.published, uri) {
+			Some(before) -> if before != list {
+				announce(server, uri, list)
+				Map.put(server.published, uri, list)
+			}
+			None -> if open || len(list) > 0 {
+				announce(server, uri, list)
+				Map.put(server.published, uri, list)
+			}
+		}
+	}
+}
+
+fun announce(server : Server, uri : String, diagnostics : Vec JSON) -> Unit {
+	let members = [("uri", JString(uri))]
+	if let Some(document) = Documents.find(server.documents, uri) {
+		Vec.push(members, ("version", JInt(document.version)))
+	}
+	Vec.push(members, ("diagnostics", JArray(diagnostics)))
+	notify("textDocument/publishDiagnostics", JSON.object(members))
+}
+
+-- -- formatting ----------------------------------------------------------------------
+
+-- Answers with the edit that makes the document what `turkey format` would
+-- make of it: none when it is formatted already, and none when it does not
+-- parse, which its diagnostics already say.
+fun formatting(server : Server, id : JSON, params : JSON) -> Unit {
+	let Some(uri) = textAt(params, ["textDocument", "uri"]) else {
+		return fail(id, invalidParams, "'textDocument/formatting' needs the document's URI")
+	}
+	let Some(document) = Documents.find(server.documents, uri) else {
+		return fail(id, invalidParams, "the document '${uri}' is not open")
+	}
+	let formatted = Diag.withQuietSession(fun() {
+		Diag.compiling(uri)
+		Format.format(Source { name = uri, text = document.text }, 2)
+	})
+	match formatted.answer {
+		Unparsed     -> respond(id, JArray([]))
+		Refused(why) -> fail(id, requestFailed, "the formatter refuses this document: ${why}")
+		Formatted(text) -> if text == document.text {
+			respond(id, JArray([]))
+		} else {
+			let start = JSON.object([("line", JInt(0)), ("character", JInt(0))])
+			let whole = JSON.object([
+				("start", start),
+				("end", Positions.end(server.encoding, Positions.lines(document.text))),
+			])
+			respond(id, JArray([JSON.object([("range", whole), ("newText", JString(text))])]))
+		}
+	}
+}

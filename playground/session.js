@@ -22,8 +22,9 @@ const OUTPUT_CAP = 1 << 20;
 /**
  * Starts a session over `elements`, an object holding the page's `files`,
  * the element holding the program's editors as `attachFiles` takes it, the
- * `run` and `format` buttons, the `output` pane, the `formatError` element
- * beside the editor, and the `state` and `note` status elements.
+ * `run` button, the `format` button if the page has one, the `output` pane,
+ * the `formatError` element beside the editor, and the `state` and `note`
+ * status elements.
  *
  * The `run` button is also Stop: while a program compiles or runs, its
  * label, icon and accessible name are Stop's, and pressing it stops the
@@ -45,11 +46,12 @@ const OUTPUT_CAP = 1 << 20;
  * program runs, and Shift+Alt+F presses Format, from anywhere on the page,
  * as `shortcuts.js` says.
  *
- * The output pane gets tabs (`attachPanes`): Output, and Types, which lists
- * each top-level binding's type as the last check found it, by file, each
- * name a button that selects it in its editor. The editors show a binding's
- * type in a tip when the pointer is over its name. Run and `show` select
- * the Output tab.
+ * With `types`, the default, the output pane gets tabs (`attachPanes`):
+ * Output, and Types, which lists each top-level binding's type as the last
+ * check found it, by file, each name a button that selects it in its editor.
+ * Run and `show` select the Output tab. Without it the output pane has no
+ * tabs. Either way the editors show a binding's type in a tip when the
+ * pointer is over its name.
  *
  * Returns `{ files, load, show, cancel }`: the file set `attachFiles`
  * returned, `load()`, `show(parts)`, which fills the output pane with `[kind,
@@ -57,10 +59,15 @@ const OUTPUT_CAP = 1 << 20;
  * `cancel()`, which stops a compile or run in flight, as Stop does, and drops
  * a Run that waits for the compiler.
  */
-export function startSession(elements, { lazy = false, editable = false, timeLimit = () => 10 } = {}) {
+export function startSession(
+  elements,
+  { lazy = false, editable = false, types = true, timeLimit = () => 10 } = {},
+) {
   const { output, formatError, state, note } = elements;
   const runButton = elements.run;
-  const formatButton = elements.format;
+  // Without a Format button the shortcut still formats, through one that is
+  // never shown.
+  const formatButton = elements.format ?? document.createElement("button");
   const mac = /mac|iphone|ipad/i.test(navigator.userAgentData?.platform ?? navigator.platform);
   const runKeys = shortcutText("run", mac);
 
@@ -198,8 +205,10 @@ export function startSession(elements, { lazy = false, editable = false, timeLim
 
   // -- The Types tab -----------------------------------------------------------
 
-  const panes = attachPanes(output, [["types", "Types"]]);
-  const typesPanel = panes.panel("types");
+  // Without the tab, the view is rendered into an element that is never
+  // shown, which keeps the checker's replies on one path.
+  const panes = types ? attachPanes(output, [["types", "Types"]]) : null;
+  const typesPanel = panes?.panel("types") ?? document.createElement("div");
   // The last view that was current, which a check that finds errors shows
   // again, marked as out of date, rather than leaving the tab empty for
   // every typo.
@@ -266,7 +275,7 @@ export function startSession(elements, { lazy = false, editable = false, timeLim
   // Each part of the output is its own element, so stdout, stderr and the
   // status are told apart by style and not only by their text.
   function show(parts) {
-    panes.select(output.id);
+    panes?.select(output.id);
     output.replaceChildren(
       ...parts
         .filter(([, text]) => text !== "")

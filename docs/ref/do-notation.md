@@ -234,6 +234,9 @@ instance Functor Logged {
 
 instance Applicative Logged {
     fun pure(value) = Logged(value, [])
+
+    fun map2(Logged(a, first), Logged(b, second), f) =
+        Logged(f(a, b), first + second)
 }
 
 instance Monad Logged {

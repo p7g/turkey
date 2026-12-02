@@ -12,7 +12,10 @@ publish too many, fails the test that provoked it.
 
 The server waits for a pause in the messages before it checks a document, so
 a test does not sleep: it reads the message it expects, and the read gives up
-after `PATIENCE` seconds.
+after `PATIENCE` seconds. Nor may a test lean on two of its writes arriving
+within that pause: messages that must be read together are written
+`together`, and `TURKEY_LSP_TEST_GAP=0.3` runs every test with that many
+seconds after each write, which is how to find one that does.
 """
 
 from __future__ import annotations
@@ -22,6 +25,8 @@ import os
 import queue
 import subprocess
 import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +36,7 @@ from tests import bootc, toolchain
 
 ROOT = bootc.REPO_ROOT
 PATIENCE = 120
+GAP = float(os.environ.get("TURKEY_LSP_TEST_GAP", "0"))
 
 TYPE_ERROR = 'fun main() {\n\tlet n : Int = "one"\n\tprint(n)\n}\n'
 FIXED = "fun main() {\n\tlet n : Int = 1\n\tprint(n)\n}\n"
@@ -47,6 +53,7 @@ class Server:
         self.messages: queue.Queue[Any] = queue.Queue()
         self.next_id = 0
         self.errors = b""
+        self.held: list[bytes] | None = None
         threading.Thread(target=self._read, daemon=True).start()
         threading.Thread(target=self._read_errors, daemon=True).start()
 
@@ -78,9 +85,24 @@ class Server:
         self.errors = err.read()
 
     def write(self, data: bytes) -> None:
+        if self.held is not None:
+            self.held.append(data)
+            return
         assert self.process.stdin is not None
         self.process.stdin.write(data)
         self.process.stdin.flush()
+        time.sleep(GAP)
+
+    @contextmanager
+    def together(self):
+        """Everything written inside is written at once when it ends, so the
+        server reads it all before it checks anything."""
+        self.held = []
+        try:
+            yield
+        finally:
+            data, self.held = b"".join(self.held), None
+        self.write(data)
 
     def send(self, message: dict[str, Any]) -> None:
         self.write(frame(message))
@@ -337,6 +359,7 @@ def test_a_formatting_edit_ends_in_the_agreed_encoding(
     uri = "untitled:Untitled-1"
     text = 'fun main() { print(1) ; print("\U0001F983") }\n-- \U0001F983 the last line has no newline'
     server.open(uri, text)
+    assert server.diagnostics(uri)["diagnostics"] == []
     [edit] = server.request("textDocument/formatting", {"textDocument": {"uri": uri}})["result"]
     assert edit["range"] == {"start": position(0, 0), "end": position(1, character)}
     assert edit["newText"] == format_stdin(text)
@@ -345,6 +368,7 @@ def test_a_formatting_edit_ends_in_the_agreed_encoding(
 def test_formatting_a_formatted_document_makes_no_edit(server: Server) -> None:
     server.initialize()
     server.open("untitled:Untitled-1", FIXED)
+    assert server.diagnostics("untitled:Untitled-1")["diagnostics"] == []
     result = server.request("textDocument/formatting", {"textDocument": {"uri": "untitled:Untitled-1"}})
     assert result["result"] == []
 
@@ -353,10 +377,11 @@ def test_formatting_a_document_that_does_not_parse_makes_no_edit(server: Server)
     server.initialize()
     uri = "untitled:Untitled-1"
     server.open(uri, "fun main( {\n")
-    assert server.request("textDocument/formatting", {"textDocument": {"uri": uri}})["result"] == []
     assert len(server.diagnostics(uri)["diagnostics"]) == 1
+    assert server.request("textDocument/formatting", {"textDocument": {"uri": uri}})["result"] == []
     # A document that did not parse leaves nothing behind for the next request.
     server.change(uri, "fun main() { print(1) ; print(2) }\n", 2)
+    assert server.diagnostics(uri)["diagnostics"] == []
     [edit] = server.request("textDocument/formatting", {"textDocument": {"uri": uri}})["result"]
     assert edit["newText"] == "fun main() {\n\tprint(1)\n\tprint(2)\n}\n"
 
@@ -491,25 +516,31 @@ def refused(server: Server) -> int:
 PING = {"jsonrpc": "2.0", "id": "ping", "method": "nope"}
 
 
-@pytest.mark.parametrize("bad", [
+@pytest.mark.parametrize("bad, said", [
     # Content that is not JSON, or not UTF-8.
-    b'Content-Length: 9\r\n\r\n{"a": 1,,',
-    b"Content-Length: 2\r\n\r\n\xff\xfe",
-    # A header that is wrong, but says how long its content is.
-    b"Content-Length: 4\r\nGarbage\r\n\r\nnull",
-    b"Garbage\r\nContent-Length: 4\r\n\r\nnull",
-    b"Content-Length: 4\r\nX-Bytes: \xff\xfe\r\n\r\nnull",
-    b"Content-Length: 4\r\nX-Long: " + b"x" * 10000 + b"\r\n\r\nnull",
-    b"Content-Length: 4\r\nContent-Length: lots\r\n\r\nnull",
-    b"Content-Length: 300000000\r\n\r\n" + b" " * 300000000,
+    (b'Content-Length: 9\r\n\r\n{"a": 1,,', "not JSON"),
+    (b"Content-Length: 2\r\n\r\n\xff\xfe", "not UTF-8"),
+    # A header that is wrong, but says how long its content is. The first
+    # thing wrong with it is the one named, and what is quoted is short.
+    (b"Content-Length: 4\r\nGarbage\r\n\r\nnull", "the header line 'Garbage' has no ':'"),
+    (b"Garbage\r\nContent-Length: 4\r\n\r\nnull", "the header line 'Garbage' has no ':'"),
+    (b"Content-Length: 4\r\nX-Bytes: \xff\xfe\r\n\r\nnull", "a header line is not UTF-8"),
+    (b"Content-Length: 4\r\nX-Long: " + b"x" * 10000 + b"\r\n\r\nnull",
+     "a header line is longer than 4096 bytes"),
+    (b"Content-Length: 4\r\n" + b"y" * 300 + b"\r\n\r\nnull",
+     "the header line '" + "y" * 40 + "...' has no ':'"),
+    (b"Content-Length: 4\r\nContent-Length: lots\r\n\r\nnull",
+     "the Content-Length 'lots' is not a number"),
 ], ids=["json", "utf8", "garbage-after", "garbage-before", "header-not-utf8", "long-header",
-        "second-length", "too-long"])
+        "long-garbage", "second-length"])
 def test_a_malformed_message_is_answered_and_the_next_ones_are_read(
-        server: Server, bad: bytes) -> None:
+        server: Server, bad: bytes, said: str) -> None:
     server.initialize()
     # The messages after it arrive in the same write, joined to its end.
     server.write(bad + frame(PING) + frame(PING) + frame(PING))
-    assert refused(server) == -32700
+    message = server.receive()
+    assert message["id"] is None and message["error"]["code"] == -32700
+    assert said in message["error"]["message"] and len(message["error"]["message"]) < 200
     for _ in range(3):
         message = server.receive()
         assert message["id"] == "ping" and message["error"]["code"] == -32601
@@ -517,19 +548,73 @@ def test_a_malformed_message_is_answered_and_the_next_ones_are_read(
     assert server.errors == b""
 
 
-@pytest.mark.parametrize("bad", [
-    b"Content-Length: lots\r\n\r\n",
-    b"Content-Type: text/plain\r\n\r\n",
-    b"no colon here\r\n\r\n",
-    b"X-Long: " + b"x" * 10000 + b"\r\n\r\n",
-    b"Content-Length: -4\r\n\r\nnull",
-], ids=["not-a-number", "no-length", "no-colon", "long-header", "negative"])
-def test_a_header_with_no_length_ends_the_session(server: Server, bad: bytes) -> None:
+@pytest.mark.parametrize("bad, said", [
+    (b"Content-Length: lots\r\n\r\n", "the Content-Length 'lots' is not a number"),
+    (b"Content-Type: text/plain\r\n\r\n", "the header has no Content-Length"),
+    (b"no colon here\r\n\r\n", "has no ':'"),
+    (b"X-Long: " + b"x" * 10000 + b"\r\n\r\n", "a header line is longer than 4096 bytes"),
+    (b"Content-Length: -4\r\n\r\nnull", "is not a number"),
+    (b"Content-Length: 4\r\nContent-Length: 5\r\n\r\nnull", "two Content-Lengths that differ"),
+    (b"Content-Length: 67108865\r\n\r\n", "the Content-Length is more than 67108864 bytes"),
+    (b"Content-Length: 1000000000000000000\r\n\r\n", "the Content-Length is more than"),
+    (b"Content-Length: " + b"9" * 400 + b"\r\n\r\n", "the Content-Length is more than"),
+], ids=["not-a-number", "no-length", "no-colon", "long-header", "negative", "two-lengths",
+        "too-long", "far-too-long", "digits-without-end"])
+def test_a_header_with_no_usable_length_ends_the_session(
+        server: Server, bad: bytes, said: str) -> None:
     server.initialize()
     server.write(bad + frame(PING))
-    assert refused(server) == -32700
+    message = server.receive()
+    assert message["id"] is None and message["error"]["code"] == -32700
+    assert said in message["error"]["message"]
     assert server.wait() == 1
-    assert b"the session ends" in server.errors
+    assert said.encode() in server.errors and b"the session ends" in server.errors
+
+
+def test_a_length_given_twice_alike_is_one_length(server: Server) -> None:
+    server.initialize()
+    body = json.dumps(PING).encode()
+    server.write(b"Content-Length: %d\r\ncontent-length: %d\r\n\r\n" % (len(body), len(body)) + body)
+    assert server.receive()["error"]["code"] == -32601
+
+
+def test_content_that_never_arrives_is_not_waited_for_in_memory(server: Server) -> None:
+    server.initialize()
+    # The largest length a header may give, and then the end of the input.
+    server.write(b"Content-Length: 67108864\r\n\r\n{")
+    assert server.process.stdin is not None
+    server.process.stdin.close()
+    assert server.wait() == 1
+
+
+def test_a_long_message_is_read_whole(server: Server) -> None:
+    server.initialize()
+    uri = "untitled:Untitled-1"
+    text = "-- \U0001F983 a line of a long file\n" * 40000 + TYPE_ERROR
+    server.open(uri, text)
+    [diagnostic] = server.diagnostics(uri)["diagnostics"]
+    assert diagnostic["range"]["start"] == position(40001, 5)
+
+
+def test_other_messages_do_not_postpone_a_check(server: Server, tmp_path: Path) -> None:
+    server.initialize()
+    uri = (tmp_path / "main.gob").as_uri()
+    server.open(uri, TYPE_ERROR)
+    # A message every 20 ms for three seconds, none of which changes a
+    # document: the check runs among them all the same.
+    answered = 0
+    published = False
+    for _ in range(150):
+        server.send(PING)
+        time.sleep(0.02)
+    while answered < 150:
+        message = server.receive()
+        if message.get("method") == "textDocument/publishDiagnostics":
+            assert answered < 100
+            published = True
+        else:
+            answered += 1
+    assert published
 
 
 def test_messages_that_are_not_requests_are_refused_or_dropped(
@@ -620,8 +705,9 @@ def test_shutdown_while_documents_wait_to_be_checked(server: Server, tmp_path: P
     # Enough documents that some are still to be checked when `shutdown` is
     # read; whichever checks ran first have published, and no other does.
     uris = [(tmp_path / f"m{i}.gob").as_uri() for i in range(12)]
-    for uri in uris:
-        server.open(uri, TYPE_ERROR)
+    with server.together():
+        for uri in uris:
+            server.open(uri, TYPE_ERROR)
     assert len(server.diagnostics(uris[-1])["diagnostics"]) == 1
     server.send({"jsonrpc": "2.0", "id": "stop", "method": "shutdown"})
     published = 1
@@ -708,9 +794,9 @@ def test_a_fault_of_the_formatter_is_a_request_error(tmp_path: Path) -> None:
             assert said in error["message"]
             # A document that does not parse is still no error.
             server.change(uri, "fun main( {\n", 2)
+            assert len(server.diagnostics(uri)["diagnostics"]) == 1
             assert server.request(
                 "textDocument/formatting", {"textDocument": {"uri": uri}})["result"] == []
-            assert len(server.diagnostics(uri)["diagnostics"]) == 1
             assert server.finish() == 0
         finally:
             server.process.kill()
@@ -720,18 +806,39 @@ def test_an_edit_that_changes_no_diagnostic_publishes_nothing(
         server: Server, tmp_path: Path) -> None:
     server.initialize()
     uri = (tmp_path / "main.gob").as_uri()
-    other = (tmp_path / "other.gob").as_uri()
     server.open(uri, TYPE_ERROR)
     assert server.diagnostics(uri)["version"] == 1
-    server.change(uri, TYPE_ERROR, 2)
-    # The version a closing document's neighbour is published under is the
-    # one its check read, and an edit not yet checked does not move it.
-    server.open(other, TYPE_ERROR)
-    assert server.diagnostics(other)["version"] == 1
+    # The same error at the same place in a new text is not published
+    # again, so the next message is about the text after it.
+    server.change(uri, TYPE_ERROR + "-- and a comment\n", 2)
     server.change(uri, FIXED, 3)
-    server.notify("textDocument/didClose", {"textDocument": {"uri": other}})
-    assert server.diagnostics(other) == {"uri": other, "diagnostics": []}
     assert server.diagnostics(uri) == {"uri": uri, "version": 3, "diagnostics": []}
+
+
+def test_a_published_version_is_the_version_of_the_text_that_was_read(
+        server: Server, tmp_path: Path) -> None:
+    server.initialize()
+    main = (tmp_path / "main.gob").as_uri()
+    helper = (tmp_path / "Helper.gob").as_uri()
+    other = (tmp_path / "other.gob").as_uri()
+    good = "export (twice)\n\nfun twice(n : Int) -> Int = n * 2\n"
+    server.open(helper, good)
+    assert server.diagnostics(helper) == {"uri": helper, "version": 1, "diagnostics": []}
+    server.open(main, "import Helper (twice)\n\nfun main() {\n\tprint(twice(2))\n}\n")
+    assert server.diagnostics(main)["diagnostics"] == []
+    server.open(other, FIXED)
+    assert server.diagnostics(other)["diagnostics"] == []
+    # `Helper` changes and another document closes in one breath. Whichever
+    # document is checked first reads the second text of `Helper`, and what
+    # it finds there is published under that text's version.
+    with server.together():
+        server.change(helper, 'export (twice)\n\nfun twice(n : Int) -> Int = n + "2"\n', 2)
+        server.notify("textDocument/didClose", {"textDocument": {"uri": other}})
+    published = server.diagnostics(helper)
+    assert published["version"] == 2 and len(published["diagnostics"]) == 1
+    # A version the client counts down is still the version of the text.
+    server.change(helper, good, 1)
+    assert server.diagnostics(helper) == {"uri": helper, "version": 1, "diagnostics": []}
 
 
 @pytest.mark.parametrize("workers", ["1", "4"])

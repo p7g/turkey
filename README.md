@@ -454,11 +454,16 @@ the files it applies to, `*.gob`.
   FILE` checks a file: the buffer is the entry, and its imports are looked
   for in its own directory, then in the library. A buffer with no file
   imports from the workspace folder.
-* `sourceRoots`, in the initialization options, lists directories that
-  module names are taken against instead, each absolute or relative to the
-  workspace folder. A file under one imports its neighbours by their full
-  names (`import Turkey.Source` from `src/Turkey/Diag.gob`), which a file
-  checked from its own directory cannot.
+* A project whose modules sit under a subdirectory needs `sourceRoots`, in
+  the initialization options: the directories that module names are taken
+  against, each absolute or relative to the workspace folder. This
+  repository's compiler is such a project, and its setting is
+  `sourceRoots = { "src" }`: with it, `src/Turkey/Diag.gob` imports
+  `Turkey.Source` as it does when `src/Main.gob` is compiled. Without it
+  the file is checked from its own directory, where that import is not
+  found. The server does not look through parent directories for a root,
+  as `turkey check` does not: a search would settle an import on whichever
+  directory above happened to hold a file of that name.
 * Unsaved text is what is checked, in every open buffer. A file that is not
   open is read from disk, and its errors are shown too.
 * The first error stops a check, so a buffer shows its syntax error or its

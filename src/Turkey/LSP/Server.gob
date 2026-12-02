@@ -24,9 +24,15 @@ export (Config(..), serve)
 --- errors are its own, and its own check, which always follows, finds them.
 ---
 --- **What is published for a file that is not open**, under its `file:`
---- URI, is what the most recent check that read the file found in it. A
---- check that finished read every file of its program, and clears the ones
---- it found nothing in. A check that stopped at an error says nothing of a
+--- URI, is what the most recent check that read the file found in it. What
+--- the latest check of each open document found there is kept. When the
+--- most recent of them no longer holds, because its document closed or its
+--- next check finished without reading the file, what the most recent of
+--- the others found is published in its place: nothing is published in
+--- between, and nothing at all when the two found the same. A check that
+--- finished read every file of its program, and clears the ones it found
+--- nothing in, whichever checks found something there before. A check that
+--- stopped at an error says nothing of a
 --- file it reported nothing in, since it may not have reached it: what an
 --- earlier check found there stands, so that a syntax error in one document
 --- does not clear the warnings of every file it imports. It stands only
@@ -106,9 +112,9 @@ type Config = Config {
 -- server starts a check, in milliseconds. Another such message in that time
 -- starts the wait again, and a message of any other kind does not. So a
 -- steady stream of changes closer together than this is checked once, when
--- it pauses, however long it runs. A check
--- started on every keystroke would report on text the next keystroke
--- replaces, and holds up everything behind it until it ends.
+-- it pauses, however long it runs. A check started on every keystroke would
+-- report on text the next keystroke replaces, and holds up everything behind
+-- it until it ends.
 let quiet = 100
 
 type Phase
@@ -129,8 +135,14 @@ type Server = Server {
 	var related : Bool
 	-- Whether the client takes a definition as a `LocationLink`.
 	var links : Bool
-	-- What is known to be wrong in each file, by the file's URI.
-	findings : Map String Finding
+	-- What is known to be wrong in each file, by the file's URI and then by
+	-- the URI of the open document whose latest check found it. The most
+	-- recent of a file's findings is the one published (`latest`). A file
+	-- has an entry only while a check holds a finding in it, and an open
+	-- document's file holds only its own check's.
+	findings : Map String (Map String Finding)
+	-- How many checks have been recorded.
+	var checks : Int
 	-- The absolute path of every file the latest check of each open
 	-- document loaded its program from, by the document's URI. `None` when
 	-- that check did not load the whole program, and what it would read is
@@ -156,8 +168,8 @@ type Server = Server {
 
 -- What a check found in one file.
 type Finding = Finding {
-	-- The open document whose check found it, by URI.
-	entry : String
+	-- Which check found it, counted from the first the server recorded.
+	sequence : Int
 	-- The version of the text the check read, when the file is the document
 	-- that was checked, and `None` for a file read from disk.
 	version : Option Int
@@ -195,6 +207,7 @@ fun serve(config : Config) -> Unit {
 		related     = False
 		links       = False
 		findings    = Map.new()
+		checks      = 0
 		reads       = Map.new()
 		published   = Map.new()
 		definitions = Map.new()
@@ -544,9 +557,10 @@ fun didClose(server : Server, params : JSON) -> Unit {
 	let Some(document) = Documents.close(server.documents, uri) else { return }
 	let _ = Map.delete(server.reads, uri)
 	let _ = Map.delete(server.definitions, uri)
-	for (file, finding) in Map.entries(server.findings) {
-		if finding.entry == uri { let _ = Map.delete(server.findings, file) }
-	}
+	-- What another document's check found in the same file stands in place
+	-- of what this one's did, so a file both found the same in is not
+	-- published as clear and then as broken again.
+	for file in Map.keys(server.findings) { forget(server, file, uri) }
 	touch(server, document)
 	server.pending = Vec.filter(server.pending, fun(other) = other != uri)
 	publish(server)
@@ -587,9 +601,31 @@ fun readers(server : Server, changed : Document) -> Vec String {
 -- it: the text those checks read at its path is not the text there now.
 fun touch(server : Server, document : Document) -> Unit {
 	let Some(path) = document.path else { return }
-	for finding in Map.values(server.findings) {
-		if Set.contains(finding.depends, path) { finding.stale = True }
+	for held in Map.values(server.findings) {
+		for finding in Map.values(held) {
+			if Set.contains(finding.depends, path) { finding.stale = True }
+		}
 	}
+}
+
+-- Drops what the latest check of the document `entry` found in `file`.
+fun forget(server : Server, file : String, entry : String) -> Unit {
+	let Some(held) = Map.get(server.findings, file) else { return }
+	let _ = Map.delete(held, entry)
+	if len(held) == 0 { let _ = Map.delete(server.findings, file) }
+}
+
+-- The finding of the most recent check among those that hold one in a file.
+fun latest(held : Map String Finding) -> Option Finding {
+	var best : Option Finding = None
+	for finding in Map.values(held) {
+		let later = match best {
+			Some(b) -> finding.sequence > b.sequence
+			None    -> True
+		}
+		if later { best = Some(finding) }
+	}
+	best
 }
 
 -- Puts `first`, if there is one, at the head of the documents to check, and
@@ -643,6 +679,7 @@ fun check(server : Server, document : Document) -> Unit {
 
 -- Makes `checking` the latest check of `document`.
 fun record(server : Server, document : Document, checking : Checking) -> Unit {
+	server.checks = server.checks + 1
 	let texts = Map.new()
 	let lists : Map String (Vec JSON) = Map.new()
 	Map.put(lists, document.uri, [])
@@ -670,8 +707,16 @@ fun record(server : Server, document : Document, checking : Checking) -> Unit {
 	for (uri, list) in Map.entries(lists) {
 		-- An open document is its own check's to report on.
 		if uri != document.uri && Option.isSome(Documents.find(server.documents, uri)) { continue }
-		Map.put(server.findings, uri, Finding {
-			entry       = document.uri
+		let held = match Map.get(server.findings, uri) {
+			Some(held) -> held
+			None -> {
+				let held = Map.new()
+				Map.put(server.findings, uri, held)
+				held
+			}
+		}
+		Map.put(held, document.uri, Finding {
+			sequence    = server.checks
 			version     = if uri == document.uri { Some(document.version) } else { None }
 			depends     = dependsOn(depends, uri)
 			stale       = False
@@ -680,8 +725,8 @@ fun record(server : Server, document : Document, checking : Checking) -> Unit {
 	}
 	let finished = Option.isSome(checking.checked)
 	-- A check that finished read every file of its program, and found
-	-- nothing in the ones it reported nothing in, whoever found something
-	-- there before.
+	-- nothing in the ones it reported nothing in, whichever checks found
+	-- something there before.
 	if let (True, Some(loaded)) = (finished, checking.loaded) {
 		for group in loaded.groups {
 			for m in group {
@@ -693,14 +738,17 @@ fun record(server : Server, document : Document, checking : Checking) -> Unit {
 			}
 		}
 	}
-	for (uri, finding) in Map.entries(server.findings) {
-		if finding.entry != document.uri || Map.contains(lists, uri) { continue }
+	for (file, held) in Map.entries(server.findings) {
+		if Map.contains(lists, file) { continue }
+		let Some(finding) = Map.get(held, document.uri) else { continue }
 		-- What this document's earlier check found in a file this one
 		-- reported nothing in. A check that finished did not read the file,
 		-- or it was cleared above. One that stopped may not have reached it:
 		-- the finding stands, unless what it depends on has changed since,
-		-- and then this check is no authority to keep it.
-		if finished || finding.stale { let _ = Map.delete(server.findings, uri) }
+		-- and then this check is no authority to keep it. Either way what
+		-- another document's check found there is untouched, and is what is
+		-- known of the file once this one is dropped.
+		if finished || finding.stale { forget(server, file, document.uri) }
 	}
 	Map.put(
 		server.reads,
@@ -874,7 +922,8 @@ fun publish(server : Server) -> Unit {
 			let _ = Map.delete(server.published, uri)
 		}
 	}
-	for (uri, finding) in Map.entries(server.findings) {
+	for (uri, held) in Map.entries(server.findings) {
+		let Some(finding) = latest(held) else { continue }
 		let changed = match Map.get(server.published, uri) {
 			Some(before) -> before != finding.diagnostics
 			None -> Option.isSome(Documents.find(server.documents, uri))

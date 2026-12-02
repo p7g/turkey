@@ -538,6 +538,61 @@ def test_a_check_that_finishes_clears_a_file_another_document_found_wrong(
     assert server.diagnostics(two)["diagnostics"] == []
 
 
+IMPORTER = "import B (twice)\n\nfun main() {\n\tprint(twice(2))\n}\n"
+
+
+def two_importers_of_a_broken_file(server: Server, tmp_path: Path) -> tuple[str, str, str]:
+    """Opens `X.gob` and `A.gob`, which both import a `B.gob` on disk with a
+    type error, and an unrelated `C.gob`, and returns the URIs of `A`, `X`
+    and `B`. The check of `A` is the most recent to have read `B`."""
+    broken = tmp_path / "B.gob"
+    broken.write_text('export (twice)\n\nfun twice(n : Int) -> Int = n + "2"\n')
+    a, x, c = ((tmp_path / f"{stem}.gob").as_uri() for stem in "AXC")
+    server.initialize()
+    server.open(c, FIXED)
+    assert server.diagnostics(c)["diagnostics"] == []
+    server.open(x, IMPORTER)
+    assert server.diagnostics(x)["diagnostics"] == []
+    assert len(server.diagnostics(broken.as_uri())["diagnostics"]) == 1
+    # A document that opens is checked first and the others after it, and
+    # none of those checks changes what is published for `B`.
+    server.open(a, IMPORTER)
+    assert server.diagnostics(a)["diagnostics"] == []
+    # A change to `A` alone has only `A` checked, after every check above.
+    server.change(a, IMPORTER + "\n", 2)
+    settled(server, a)
+    return a, x, broken.as_uri()
+
+
+def settled(server: Server, uri: str) -> None:
+    """Asks a request about `uri`, which has it checked if it waits to be,
+    and fails if anything is published before the answer."""
+    server.definition(uri, position(0, 0))
+
+
+def test_a_file_stays_as_another_document_found_it_when_one_stops_importing_it(
+        server: Server, tmp_path: Path) -> None:
+    a, x, broken = two_importers_of_a_broken_file(server, tmp_path)
+    # `A` no longer reads `B`, and its check finishes. The latest check of
+    # `X` still found `B` broken, so nothing is published for `B`.
+    server.change(a, "fun main() {}\n", 3)
+    settled(server, a)
+    # When `X` stops reading it too, no check holds anything in it.
+    server.change(x, "fun main() {}\n", 2)
+    assert server.diagnostics(broken)["diagnostics"] == []
+
+
+def test_a_file_stays_as_another_document_found_it_when_one_closes(
+        server: Server, tmp_path: Path) -> None:
+    a, x, broken = two_importers_of_a_broken_file(server, tmp_path)
+    # Closing `A` drops what its check found in `B`, which the latest check
+    # of `X` found too: `B` is not published as clear and then as broken.
+    server.notify("textDocument/didClose", {"textDocument": {"uri": a}})
+    settled(server, x)
+    server.notify("textDocument/didClose", {"textDocument": {"uri": x}})
+    assert server.diagnostics(broken)["diagnostics"] == []
+
+
 def test_closing_a_document_clears_its_diagnostics(server: Server, tmp_path: Path) -> None:
     server.initialize()
     uri = (tmp_path / "main.gob").as_uri()
@@ -840,6 +895,21 @@ def test_shutdown_while_documents_wait_to_be_checked(server: Server, tmp_path: P
             server.open((tmp_path / f"m{i}.gob").as_uri(), TYPE_ERROR)
         server.send({"jsonrpc": "2.0", "id": "stop", "method": "shutdown"})
     assert server.receive() == {"jsonrpc": "2.0", "id": "stop", "result": None}
+    server.notify("exit")
+    assert server.wait() == 0
+
+
+def test_shutdown_between_two_checks(server: Server, tmp_path: Path) -> None:
+    server.initialize()
+    with server.together():
+        for i in range(12):
+            server.open((tmp_path / f"m{i}.gob").as_uri(), TYPE_ERROR)
+    # One check has ended, and `shutdown` is sent while others wait or run.
+    # However many end before it is read, none is published after its answer.
+    assert server.receive()["method"] == "textDocument/publishDiagnostics"
+    server.send({"jsonrpc": "2.0", "id": "stop", "method": "shutdown"})
+    while (message := server.receive()) != {"jsonrpc": "2.0", "id": "stop", "result": None}:
+        assert message.get("method") == "textDocument/publishDiagnostics", message
     server.notify("exit")
     assert server.wait() == 0
 

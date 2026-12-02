@@ -1012,6 +1012,7 @@ class Functor f {
 
 class Applicative f : Functor f {
     fun pure(a) -> f a
+    fun map2(f a, f b, fun(a, b) -> c) -> f c
 }
 
 class Monad m : Applicative m {
@@ -1019,7 +1020,8 @@ class Monad m : Applicative m {
 }
 ```
 
-`e?` calls `bind`, and the translation of `?` may call `pure`
+`map2(a, b, f)` combines two values with `f`, running the effects of `a`
+before those of `b`. `e?` calls `bind`, and the translation of `?` may call `pure`
 ([The `?` operator](do-notation.md)). The library provides instances for
 `Option`, `Either l`, `Array` and `Vec`. A program can write instances for its
 own types; a `Monad` instance needs `Functor` and `Applicative` instances too.

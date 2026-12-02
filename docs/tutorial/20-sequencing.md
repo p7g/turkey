@@ -55,6 +55,8 @@ To make your own type a monad, implement the classes `Functor`, `Applicative`
 and `Monad` for it. `Logged` pairs a value with log lines. Its `bind` runs the
 rest of the block and appends the lines that the rest logged. `pure(x)` wraps
 a plain value in the monad: for `Logged`, that is `x` with an empty log.
+`map2(a, b, f)` combines two values with `f`: for `Logged`, it applies `f` to
+both values and appends the second log to the first.
 
 <!-- run -->
 ```kotlin
@@ -66,6 +68,9 @@ instance Functor Logged {
 
 instance Applicative Logged {
 	fun pure(value) = Logged(value, [])
+
+	fun map2(Logged(a, first), Logged(b, second), f) =
+		Logged(f(a, b), first + second)
 }
 
 instance Monad Logged {

@@ -234,6 +234,9 @@ instance Functor Logged {
 
 instance Applicative Logged {
     fun pure(value) = Logged(value, [])
+
+    fun map2(Logged(a, first), Logged(b, second), f) =
+        Logged(f(a, b), first + second)
 }
 
 instance Monad Logged {
@@ -267,6 +270,10 @@ height is 4
 ```
 
 `note(...)?` has type `Unit`, so it can stand alone as a statement.
+
+A monad's `Applicative` instance also defines `map2(a, b, f)`, which combines two
+values with `f` and runs the effects of `a` before those of `b`. For `Logged`,
+that applies `f` to both values and appends the second log to the first.
 
 ## Do-contexts
 

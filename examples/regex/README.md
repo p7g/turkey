@@ -15,7 +15,7 @@ let assignment = R.compile(do {
     let key = R.capture(word)?
     let _ = R.literal("=")?
     let value = R.capture(word)?
-    pure(R.map2(key, value, fun(k, v) =
+    pure(map2(key, value, fun(k, v) =
         Assignment { key = k, value = v }
     ))
 })
@@ -78,9 +78,8 @@ R.fullMatch(R.compile(do {
 -- Some(("ab", "cd"))
 ```
 
-`map` on a Builder runs when the pattern is compiled; `map` and `map2` on
-Capture create result recipes. The standard `Applicative` supplies only
-`pure`, so `Regex.Combining : Applicative` supplies `map2`. Result callbacks run
+`map` and `map2` on a Builder run when the pattern is compiled; `map` and
+`map2` on Capture create result recipes. Result callbacks run
 after recognition and cannot change which input matches; unused and
 losing-branch recipes are not evaluated. Callbacks are not memoized: returning
 a recipe twice may evaluate it twice. Character predicates run during

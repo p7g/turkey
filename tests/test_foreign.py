@@ -25,13 +25,12 @@ from pathlib import Path
 import pytest
 
 from tests import bootc, toolchain
-from tests.lang import check, program, run, types
+from tests.lang import check, library, program, run, types
 from tests.lang import CompileError
 
 _SAFE = re.compile(r"[^A-Za-z0-9_]")
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-LIB = REPO_ROOT / "lib"
 
 
 def fails(src: str | Path, modules: dict[str, str] | None = None) -> str:
@@ -41,28 +40,24 @@ def fails(src: str | Path, modules: dict[str, str] | None = None) -> str:
 
 
 @pytest.fixture
-def probe(request, monkeypatch):
-    """Write a throwaway module into the real `lib/`, let it declare foreign
-    symbols through `TURKEY_TEST_FOREIGN`, and remove it.
+def probe(request, monkeypatch, probe_library):
+    """Write a throwaway module into the test's own copy of the library, and
+    let it declare foreign symbols through `TURKEY_TEST_FOREIGN`.
 
-    The gate is not "a directory named lib" -- it is *this* `lib`, the shipped
-    one, which is where `Prim.` may be spelled too. A fixture that wrote into
-    `tmp_path` would be testing nothing, so this writes where the rule points
-    and cleans up. The name carries the test's own, so the parallel suite
-    cannot have two of these at once.
+    The gate is not "a directory named lib" -- it is the library
+    `TURKEY_LIB` names, which is where `Prim.` may be spelled too. A module
+    in `tmp_path` outside it would be testing nothing, so this writes into a
+    copy of `lib/` that `TURKEY_LIB` names for this test alone.
     """
     stem = "Probe_" + _SAFE.sub("_", request.node.name)[:60]
-    path = LIB / f"{stem}.gob"
+    path = probe_library / f"{stem}.gob"
     monkeypatch.setenv("TURKEY_TEST_FOREIGN", stem)
 
     def write(body: str) -> str:
         path.write_text(body.replace("PROBE", stem), encoding="utf-8")
         return f"import {stem} as P\nfun main() {{ }}\n"
 
-    try:
-        yield write
-    finally:
-        path.unlink(missing_ok=True)
+    return write
 
 
 # -- where a declaration may appear ------------------------------------------
@@ -323,7 +318,7 @@ def test_darwin_puts_variadic_arguments_on_the_stack(probe, target, on_stack):
     result = subprocess.run(
         toolchain.command(bootc.binary(), *bootc.argv("select"), "--target",
                           target, entry.name),
-        cwd=entry.parent, env=dict(os.environ, TURKEY_LIB=str(LIB)),
+        cwd=entry.parent, env=dict(os.environ, TURKEY_LIB=str(library())),
         capture_output=True)
     assert result.returncode == 0, result.stderr.decode()
     stored = "[outgoing 0]" in result.stdout.decode()
@@ -484,7 +479,7 @@ def test_a_block_declares_something():
 def _build(entry: Path, *args: str, out: str = os.devnull) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         toolchain.command(bootc.binary(), "build", *args, "-o", out, entry.name),
-        cwd=entry.parent, env=dict(os.environ, TURKEY_LIB=str(LIB)),
+        cwd=entry.parent, env=dict(os.environ, TURKEY_LIB=str(library())),
         capture_output=True, text=True)
 
 

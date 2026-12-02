@@ -15,7 +15,6 @@ import pytest
 from tests import bootc, toolchain
 from tests.lang import binary, run
 
-LIB = bootc.REPO_ROOT / "lib"
 
 PROBE = """export (
     pingPong, bulk, closeParked, heartbeat, gcParked, readDeadline,
@@ -243,12 +242,12 @@ fun readDeadline() -> Unit {
 
 
 @pytest.fixture
-def probe(request, monkeypatch):
+def probe(request, monkeypatch, probe_library):
     if toolchain.missing():
         pytest.skip("C compiler unavailable")
     digest = hashlib.sha1(request.node.name.encode()).hexdigest()[:10]
     module = f"Probe_fdpoll_{digest}"
-    path = LIB / f"{module}.gob"
+    path = probe_library / f"{module}.gob"
     monkeypatch.setenv("TURKEY_TEST_FOREIGN", module)
     monkeypatch.setenv(bootc.INTERNAL_IMPORTS,
                        monkeypatch_env(bootc.INTERNAL_IMPORTS) + ",Turkey.FD,Turkey.IO,Turkey.Sys")
@@ -258,10 +257,7 @@ def probe(request, monkeypatch):
         return f"import {module} as P\nfun main() {{ {body} }}\n"
 
     source.module = module
-    try:
-        yield source
-    finally:
-        path.unlink(missing_ok=True)
+    return source
 
 
 def monkeypatch_env(name: str) -> str:

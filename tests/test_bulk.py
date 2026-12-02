@@ -18,29 +18,25 @@ import pytest
 from tests import bootc, lang
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-LIB = REPO_ROOT / "lib"
 
 STRESS = {"TURKEY_GC_STRESS": "1"}
 VERIFY = ("--gc-verify",)
 
 
 @pytest.fixture
-def library(request, monkeypatch):
+def library(request, monkeypatch, probe_library):
     """A throwaway library module, since only the library may use `Prim` or
     declare a foreign symbol. Answers the entry that imports it."""
     digest = hashlib.sha1(request.node.name.encode()).hexdigest()[:10]
     module = f"Probe_bulk_{digest}"
-    path = LIB / f"{module}.gob"
+    path = probe_library / f"{module}.gob"
     monkeypatch.setenv("TURKEY_TEST_FOREIGN", module)
 
     def write(body: str) -> str:
         path.write_text(f"export (run)\n\n" + body, encoding="utf-8")
         return f"import {module} as P\nfun main() {{ P.run() }}\n"
 
-    try:
-        yield write
-    finally:
-        path.unlink(missing_ok=True)
+    return write
 
 
 COPY = """

@@ -6,10 +6,10 @@ diagnostic -- is the test.
 
 A giblet module whose code is wrong on purpose cannot be in the compiler's
 list, so the tests name theirs through `TURKEY_TEST_GIBLETS`, which the
-compiler reads. The module itself has to come from the shipped `lib/` -- that
-is one of the rules -- so, as in `test_foreign`, a probe is written there and
-removed afterwards, under a name carrying the test's own so the parallel suite
-cannot collide.
+compiler reads. The module itself has to come from the library -- that is one
+of the rules -- so, as in `test_foreign`, a probe is written into the test's
+own copy of `lib/` (`probe_library` in `conftest.py`), which `TURKEY_LIB`
+names while the test runs.
 """
 
 from __future__ import annotations
@@ -25,7 +25,6 @@ import pytest
 from tests import bootc, toolchain
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-LIB = REPO_ROOT / "lib"
 HOOK = "TURKEY_TEST_GIBLETS"
 
 
@@ -75,11 +74,11 @@ def test_a_giblet_module_must_come_from_the_library(tmp_path):
 
 
 @pytest.fixture
-def lowered(request, tmp_path):
+def lowered(request, tmp_path, probe_library):
     """A giblet probe and an ordinary one beside it, lowered by `turkey`."""
     digest = hashlib.sha1(request.node.name.encode()).hexdigest()[:10]
-    giblet = LIB / f"Probe_giblet_{digest}.gob"
-    helper = LIB / f"Probe_helper_{digest}.gob"
+    giblet = probe_library / f"Probe_giblet_{digest}.gob"
+    helper = probe_library / f"Probe_helper_{digest}.gob"
     entry = tmp_path / "main.gob"
 
     def lower(giblet_body: str, helper_body: str, exports: str = "h",
@@ -102,11 +101,7 @@ def lowered(request, tmp_path):
             cwd=REPO_ROOT, env=env, capture_output=True, text=True)
         return result.returncode, result.stdout, result.stderr
 
-    try:
-        yield lower
-    finally:
-        giblet.unlink(missing_ok=True)
-        helper.unlink(missing_ok=True)
+    return lower
 
 
 def test_the_code_the_collector_will_be_written_in_is_accepted(lowered):

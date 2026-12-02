@@ -12,10 +12,9 @@ import sys
 
 import pytest
 
-from tests import bootc, toolchain
+from tests import toolchain
 from tests.lang import run
 
-LIB = bootc.REPO_ROOT / "lib"
 
 PROBE = """export (
     sleepOrder, sleepFreesWorker, sleepOwn, readWake, readTimeout, childStatus,
@@ -264,12 +263,12 @@ fun joinSleeper() -> Unit {
 """
 
 @pytest.fixture
-def probe(request, monkeypatch):
+def probe(request, monkeypatch, probe_library):
     if toolchain.missing():
         pytest.skip("C compiler unavailable")
     digest = hashlib.sha1(request.node.name.encode()).hexdigest()[:10]
     module = f"Probe_wait_{digest}"
-    path = LIB / f"{module}.gob"
+    path = probe_library / f"{module}.gob"
     monkeypatch.setenv("TURKEY_TEST_FOREIGN", module)
     path.write_text(PROBE.replace("PROBE", module), encoding="utf-8")
 
@@ -283,10 +282,7 @@ def probe(request, monkeypatch):
         assert result.code == 0, result.stderr
         return result.stdout.split("\n")[:-1]
 
-    try:
-        yield call
-    finally:
-        path.unlink(missing_ok=True)
+    return call
 
 
 WORKERS = ["1", "4"]

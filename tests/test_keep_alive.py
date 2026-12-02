@@ -16,7 +16,7 @@ import re
 import pytest
 
 from tests import bootc
-from tests.lang import LIB, output, program
+from tests.lang import output, program
 
 # The bytes are a library array whose storage `strlen` reads by address,
 # `Prim.elementAddress` of its first element.
@@ -37,29 +37,22 @@ fun lengthOf(n : Int) -> Int {{
 
 
 @pytest.fixture
-def probe(request):
+def probe(request, probe_library):
     """A library module, since only the library may spell `Prim`, written
     with or without the `keepAlive`, and the program that calls it."""
-    made = []
-
     def write(keep: bool, early: bool = False):
         digest = hashlib.sha1(
             (request.node.name + str(keep) + str(early)).encode()).hexdigest()[:10]
         name = f"Probe_keep_alive_{digest}"
-        path = LIB / f"{name}.gob"
+        path = probe_library / f"{name}.gob"
         use = "Prim.keepAlive(bytes)" if keep else ""
         path.write_text(PROBE.format(
             name=name, early=use if early else "", keep="" if early else use),
             encoding="utf-8")
-        made.append(path)
         return program(f"import {name} as P\n"
                        "fun main() { print(P.lengthOf(5)) }\n")
 
-    try:
-        yield write
-    finally:
-        for path in made:
-            path.unlink(missing_ok=True)
+    return write
 
 
 def dump(entry, stage: str) -> str:

@@ -133,11 +133,8 @@ def _fences() -> list[tuple[str, str, bool]]:
 
 
 def _corpus() -> list[Path]:
-    """The `.gob` files of `lib/`, `src/` and `examples/`, sorted, without a
-    test's throwaway `Probe_*` module, which another test may write into
-    `lib/` and delete while this one runs."""
-    return sorted(p for top in ("lib", "src", "examples") for p in (ROOT / top).rglob("*.gob")
-                  if not p.name.startswith("Probe_"))
+    """The `.gob` files of `lib/`, `src/` and `examples/`, sorted."""
+    return sorted(p for top in ("lib", "src", "examples") for p in (ROOT / top).rglob("*.gob"))
 
 
 def test_the_corpus_formats_safely(tmp_path: Path) -> None:

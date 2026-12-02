@@ -11,11 +11,10 @@ from tests import bootc, toolchain
 
 
 @pytest.fixture
-def modules(request, tmp_path):
+def modules(request, tmp_path, probe_library):
     suffix = hashlib.sha1(request.node.nodeid.encode()).hexdigest()[:10]
     names = [f"Probe_early_{suffix}", f"Probe_zdependency_{suffix}"]
-    paths = [bootc.REPO_ROOT / "lib" / Path(n.replace(".", "/") + ".gob")
-             for n in names]
+    paths = [probe_library / Path(n.replace(".", "/") + ".gob") for n in names]
     entry = tmp_path / "main.gob"
     env = dict(os.environ, TURKEY_TEST_GIBLETS=",".join(names),
                TURKEY_TEST_FOREIGN=",".join(names))
@@ -31,11 +30,7 @@ def modules(request, tmp_path):
             actual_env["TURKEY_TEST_GIBLETS"] = names[0]
         return entry, actual_env
 
-    try:
-        yield write
-    finally:
-        for path in paths:
-            path.unlink(missing_ok=True)
+    return write
 
 
 def compile_source(entry, env, command):

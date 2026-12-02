@@ -15,13 +15,14 @@ from pathlib import Path
 import pytest
 
 from tests import bootc, toolchain
-from tests.test_giblets import HOOK, LIB, REPO_ROOT, verdict
+from tests.test_giblets import HOOK, REPO_ROOT, verdict
 
 _SAFE = re.compile(r"[^A-Za-z0-9_]")
 
 
 class Probe:
-    """A module in the real `lib/Turkey/` and an entry that imports it."""
+    """A module in the test's own copy of the library and an entry that
+    imports it."""
 
     def __init__(self, name: str, path: Path, entry: Path) -> None:
         self.name, self.path, self.entry = name, path, entry
@@ -35,17 +36,13 @@ class Probe:
 
 
 @pytest.fixture
-def probe(request, tmp_path):
+def probe(request, tmp_path, probe_library):
     digest = hashlib.sha1(request.node.name.encode()).hexdigest()[:10]
     stem = "Probe_" + _SAFE.sub("_", request.node.originalname)[:40] + "_" + digest
     entry = tmp_path / "main.gob"
     entry.write_text(f"import {stem} as P\nfun main() {{ }}\n",
                      encoding="utf-8")
-    made = Probe(stem, LIB / f"{stem}.gob", entry)
-    try:
-        yield made
-    finally:
-        made.path.unlink(missing_ok=True)
+    return Probe(stem, probe_library / f"{stem}.gob", entry)
 
 
 # -- where a definition may appear -------------------------------------------

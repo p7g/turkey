@@ -18,23 +18,32 @@ export (Config(..), serve)
 --- the compiler's state belongs to the process, and is reset as each check
 --- starts.
 ---
---- **What is published for a file** is everything the latest check of each
---- open document reported about it, so a file that is not open has
---- diagnostics too, under its `file:` URI. A check that stopped at an error
---- says nothing about the files it did not reach, and what an earlier check
---- of the same document reported about those is kept until a check
---- finishes. Of what the checks found in an open document, only what was
---- found in its latest text that a check has read is published.
+--- **What is published for an open document** is what its own latest check
+--- found in it, under the version of the text that check read. What the
+--- check of another document finds in it is not published: a module's
+--- errors are its own, and its own check, which always follows, finds them.
 ---
---- A file is published only when its diagnostics change, and an open
---- document's carry the version of the text they were found in. So after an edit that
---- leaves a document's diagnostics as they were, the client keeps the ones it
---- has, under the earlier version.
+--- **What is published for a file that is not open**, under its `file:`
+--- URI, is what the most recent check that read the file found in it. A
+--- check that finished read every file of its program, and clears the ones
+--- it found nothing in. A check that stopped at an error says nothing of a
+--- file it reported nothing in, since it may not have reached it: what an
+--- earlier check found there stands, so that a syntax error in one document
+--- does not clear the warnings of every file it imports. It stands only
+--- while the file and every file it imports are as that check read them.
+--- Once one of them changes, the check that follows either reports on the
+--- file again or, if it stops first, leaves nothing known of it. What a
+--- document's checks found is dropped when the document closes.
+---
+--- A file is published only when its diagnostics change. So after an edit
+--- that leaves a document's diagnostics as they were, the client keeps the
+--- ones it has, under the earlier version.
 ---
 --- **Input that is not the protocol.** A message whose header gives its
 --- length and is wrong in some other way, or whose content is not JSON, is
---- answered with an error and skipped. A header that gives no length ends
---- the session, with an error response first: where the next message starts
+--- answered with an error and skipped. A header that gives no length, two
+--- lengths that differ, or a length above what a message may have ends the
+--- session, with an error response first: where the next message starts
 --- cannot be known (`Turkey.LSP.Transport.Unframed`).
 
 import Data.Set as Set
@@ -76,7 +85,9 @@ type Config = Config {
 
 -- How long after a document last opened, changed, closed or was saved the
 -- server starts a check, in milliseconds. Another such message in that time
--- starts the wait again, and a message of any other kind does not. A check
+-- starts the wait again, and a message of any other kind does not. So a
+-- steady stream of changes closer together than this is checked once, when
+-- it pauses, however long it runs. A check
 -- started on every keystroke would report on text the next keystroke
 -- replaces, and holds up everything behind it until it ends.
 let quiet = 100
@@ -97,9 +108,13 @@ type Server = Server {
 	var encoding : Encoding
 	-- Whether the client shows a diagnostic's related information.
 	var related : Bool
-	-- What the latest check of each open document reported, by the
-	-- document's URI.
-	reports : Map String Report
+	-- What is known to be wrong in each file, by the file's URI.
+	findings : Map String Finding
+	-- The absolute path of every file the latest check of each open
+	-- document loaded its program from, by the document's URI. `None` when
+	-- that check did not load the whole program, and what it would read is
+	-- not known. A document not yet checked has no entry.
+	reads : Map String (Option (Set.Set String))
 	-- The diagnostics last published for each file, by URI. An open document
 	-- that has been checked has an entry even when it has none.
 	published : Map String (Vec JSON)
@@ -111,31 +126,30 @@ type Server = Server {
 	var due : Option Deadline
 }
 
--- What checks of one open document, as an entry, have reported.
-type Report = Report {
-	-- What was found in each file, by the file's URI, in the order the check
-	-- printed it. The document itself is always among them, first.
-	var found : Map String Finding
-	-- The absolute path of every file the program was loaded from, or `None`
-	-- when the latest check did not load the whole program, and what it
-	-- would read is not known.
-	var reads : Option (Set.Set String)
-}
-
--- What one check found in one file, and which text of the file it read.
+-- What a check found in one file.
 type Finding = Finding {
-	-- The revision and the version of the open document the check read as
-	-- this file (`Document.revision`, `Document.version`), or `None` when it
-	-- read the file from disk.
-	read        : Option (Int, Int)
+	-- The open document whose check found it, by URI.
+	entry : String
+	-- The version of the text the check read, when the file is the document
+	-- that was checked, and `None` for a file read from disk.
+	version : Option Int
+	-- The absolute paths of the file and of every file it imports, directly
+	-- or through another: what the diagnostics may depend on. The file's
+	-- own alone when the check stopped before the program was loaded, which
+	-- only an error in the file's own text does.
+	depends : Set.Set String
+	-- Whether a document at one of `depends` has opened, changed or closed
+	-- since the check.
+	var stale   : Bool
 	diagnostics : Vec JSON
 }
 
 --- Serves one client on the standard input and output, and ends the
 --- process when the client asks it to, the input ends, or a header gives
---- no length: with status 0 when it ends after a `shutdown` request, and 1
---- otherwise. Writes only protocol messages to the standard output, and
---- what it cannot tell the client to the standard error.
+--- no length the content can be read by (`Turkey.LSP.Transport.Unframed`):
+--- with status 0 when it ends after a `shutdown` request, and 1 otherwise.
+--- Writes only protocol messages to the standard output, and what it cannot
+--- tell the client to the standard error.
 ---
 --- Must run inside a `Diag.withSession` and a `Lint.withRun`, which the tasks
 --- it starts share; each check runs in a session and a run of its own.
@@ -151,7 +165,8 @@ fun serve(config : Config) -> Unit {
 		phase     = Starting
 		encoding  = UTF16
 		related   = False
-		reports   = Map.new()
+		findings  = Map.new()
+		reads     = Map.new()
 		published = Map.new()
 		pending   = []
 		due       = None
@@ -449,8 +464,11 @@ fun didOpen(server : Server, params : JSON) -> Unit {
 	}
 	let Some((uri, text)) = opened else { return log("ignored a malformed 'textDocument/didOpen'") }
 	let version = Option.unwrapOr(intAt(params, ["textDocument", "version"]), 0)
-	let _ = Documents.open(server.documents, uri, text, version)
-	let _ = Map.delete(server.reports, uri)
+	let document = Documents.open(server.documents, uri, text, version)
+	-- What a check found in the file on disk says nothing of the document.
+	let _ = Map.delete(server.findings, uri)
+	let _ = Map.delete(server.reads, uri)
+	touch(server, document)
 	-- A document that opens may stand in for a file any program reads, or one
 	-- it looked for and did not find.
 	schedule(server, Some(uri), Vec.map(Documents.all(server.documents), _.uri))
@@ -475,6 +493,7 @@ fun didChange(server : Server, params : JSON) -> Unit {
 	let Some(document) = Documents.change(server.documents, uri, whole, version) else {
 		return log("ignored a change to '${uri}', which is not open")
 	}
+	touch(server, document)
 	schedule(server, Some(uri), readers(server, document))
 }
 
@@ -482,11 +501,12 @@ fun didClose(server : Server, params : JSON) -> Unit {
 	let Some(uri) = textAt(params, ["textDocument", "uri"]) else {
 		return log("ignored a malformed 'textDocument/didClose'")
 	}
-	let Some(_) = Documents.close(server.documents, uri) else { return }
-	let _ = Map.delete(server.reports, uri)
-	-- What other documents' checks found in it was found in a text that is
-	-- gone.
-	for report in Map.values(server.reports) { let _ = Map.delete(report.found, uri) }
+	let Some(document) = Documents.close(server.documents, uri) else { return }
+	let _ = Map.delete(server.reads, uri)
+	for (file, finding) in Map.entries(server.findings) {
+		if finding.entry == uri { let _ = Map.delete(server.findings, file) }
+	}
+	touch(server, document)
 	server.pending = Vec.filter(server.pending, fun(other) = other != uri)
 	publish(server)
 	-- The file, if there is one, is read where the document was.
@@ -509,8 +529,8 @@ fun readers(server : Server, changed : Document) -> Vec String {
 	let out = []
 	for document in Documents.all(server.documents) {
 		if document.uri == changed.uri { continue }
-		let reads = match Map.get(server.reports, document.uri) {
-			Some(Report { reads = Some(files), .. }) -> match changed.path {
+		let reads = match Map.get(server.reads, document.uri) {
+			Some(Some(files)) -> match changed.path {
 				Some(path) -> Set.contains(files, path)
 				-- A document with no file is no module of any other program.
 				None -> False
@@ -520,6 +540,15 @@ fun readers(server : Server, changed : Document) -> Vec String {
 		if reads { Vec.push(out, document.uri) }
 	}
 	out
+}
+
+-- Marks what was found in every file that is `document`'s file or imports
+-- it: the text those checks read at its path is not the text there now.
+fun touch(server : Server, document : Document) -> Unit {
+	let Some(path) = document.path else { return }
+	for finding in Map.values(server.findings) {
+		if Set.contains(finding.depends, path) { finding.stale = True }
+	}
 }
 
 -- Puts `first`, if there is one, at the head of the documents to check, and
@@ -577,46 +606,96 @@ fun record(server : Server, document : Document, checking : Checking) -> Unit {
 			None       -> Map.put(lists, uri, [made])
 		}
 	}
-	-- Every open document is read as it is now, this check being the only
-	-- thing running.
-	let found = Map.new()
+	let depends = dependencies(checking.loaded)
 	for (uri, list) in Map.entries(lists) {
-		Map.put(found, uri, Finding {
-			read = match Documents.find(server.documents, uri) {
-				Some(read) -> Some((read.revision, read.version))
-				None       -> None
-			}
+		-- An open document is its own check's to report on.
+		if uri != document.uri && Option.isSome(Documents.find(server.documents, uri)) { continue }
+		Map.put(server.findings, uri, Finding {
+			entry       = document.uri
+			version     = if uri == document.uri { Some(document.version) } else { None }
+			depends     = dependsOn(depends, uri)
+			stale       = False
 			diagnostics = list
 		})
 	}
-	let report = match Map.get(server.reports, document.uri) {
-		Some(report) -> report
-		None -> {
-			let report = Report { found = Map.new(), reads = None }
-			Map.put(server.reports, document.uri, report)
-			report
-		}
-	}
-	if Option.isSome(checking.checked) || len(report.found) == 0 {
-		report.found = found
-	} else {
-		-- The check stopped at an error, and says nothing about the files it
-		-- did not reach: what is known about those stands, each with the
-		-- text it was found in.
-		for (uri, finding) in Map.entries(found) { Map.put(report.found, uri, finding) }
-	}
-	report.reads = match checking.loaded {
-		Some(loaded) -> {
-			let files = Set.new()
-			for group in loaded.groups {
-				for m in group {
-					if let Some(path) = Documents.pathOf(m.file) { Set.add(files, path) }
+	let finished = Option.isSome(checking.checked)
+	-- A check that finished read every file of its program, and found
+	-- nothing in the ones it reported nothing in, whoever found something
+	-- there before.
+	if let (True, Some(loaded)) = (finished, checking.loaded) {
+		for group in loaded.groups {
+			for m in group {
+				let uri = Documents.uriOf(server.documents, m.file)
+				if !Map.contains(lists, uri)
+						&& Option.isNone(Documents.find(server.documents, uri)) {
+					let _ = Map.delete(server.findings, uri)
 				}
 			}
-			Some(files)
 		}
-		None -> None
 	}
+	for (uri, finding) in Map.entries(server.findings) {
+		if finding.entry != document.uri || Map.contains(lists, uri) { continue }
+		-- What this document's earlier check found in a file this one
+		-- reported nothing in. A check that finished did not read the file,
+		-- or it was cleared above. One that stopped may not have reached it:
+		-- the finding stands, unless what it depends on has changed since,
+		-- and then this check is no authority to keep it.
+		if finished || finding.stale { let _ = Map.delete(server.findings, uri) }
+	}
+	Map.put(
+		server.reads,
+		document.uri,
+		match checking.loaded {
+			Some(loaded) -> {
+				let files = Set.new()
+				for group in loaded.groups {
+					for m in group {
+						if let Some(path) = Documents.pathOf(m.file) { Set.add(files, path) }
+					}
+				}
+				Some(files)
+			}
+			None -> None
+		},
+	)
+}
+
+-- The absolute path of each file of a loaded program, with the paths of the
+-- file and of every file it imports, directly or through another. Empty for
+-- a program that did not load.
+fun dependencies(loaded : Option Frontend.Loaded) -> Map String (Set.Set String) {
+	let out = Map.new()
+	let Some(program) = loaded else { return out }
+	let byName : Map String (Set.Set String) = Map.new()
+	-- A component comes after every component it imports from, so each
+	-- import outside the component already has its paths. The modules of
+	-- one component import each other, and so share one set.
+	for group in program.groups {
+		let paths = Set.new()
+		for m in group {
+			if let Some(path) = Documents.pathOf(m.file) { Set.add(paths, path) }
+			for name in Map.values(m.imported) {
+				if let Some(imported) = Map.get(byName, name) {
+					for path in Set.elements(imported) { Set.add(paths, path) }
+				}
+			}
+		}
+		for m in group {
+			Map.put(byName, m.name, paths)
+			if let Some(path) = Documents.pathOf(m.file) { Map.put(out, path, paths) }
+		}
+	}
+	out
+}
+
+-- What the diagnostics in the file `uri` may depend on, given `depends` for
+-- the program it was read in (`dependencies`).
+fun dependsOn(depends : Map String (Set.Set String), uri : String) -> Set.Set String {
+	let own = Set.new()
+	let Some(path) = Documents.pathOf(uri) else { return own }
+	if let Some(known) = Map.get(depends, path) { return known }
+	Set.add(own, path)
+	own
 }
 
 -- The file a printed diagnostic is in, and where in it. One with no place in
@@ -728,68 +807,24 @@ fun diagnostic(
 -- Publishes the diagnostics of every file whose diagnostics are not the ones
 -- last published for it. An open document that has been checked is
 -- published once even with none, so that its client hears the check ended.
---
--- What is published for an open document is what was found in the latest
--- of its texts that any check has read, under that text's version. A
--- finding in an earlier text, or in the file on disk the document stands in
--- for, is left out, so no diagnostic is published under a version it was
--- not found in.
 fun publish(server : Server) -> Unit {
-	let now : Map String Finding = Map.new()
-	for document in Documents.all(server.documents) {
-		let Some(report) = Map.get(server.reports, document.uri) else { continue }
-		for (uri, finding) in Map.entries(report.found) {
-			let open = Option.isSome(Documents.find(server.documents, uri))
-			if open && Option.isNone(finding.read) { continue }
-			let fresh = fun() = Finding {
-				read        = finding.read
-				diagnostics = Vec.slice(finding.diagnostics, 0, len(finding.diagnostics))
-			}
-			match Map.get(now, uri) {
-				None -> Map.put(now, uri, fresh())
-				Some(best) -> {
-					let (given, held) = (revisionOf(finding), revisionOf(best))
-					if given > held {
-						Map.put(now, uri, fresh())
-					} else if given == held {
-						-- Two documents whose programs share a file both report
-						-- what is wrong in it.
-						for d in finding.diagnostics {
-							if !Vec.contains(best.diagnostics, d) { Vec.push(best.diagnostics, d) }
-						}
-					}
-				}
-			}
-		}
-	}
 	for uri in Map.keys(server.published) {
-		if !Map.contains(now, uri) {
+		if !Map.contains(server.findings, uri) {
 			if len(Map.getOr(server.published, uri, [])) > 0 { announce(uri, None, []) }
 			let _ = Map.delete(server.published, uri)
 		}
 	}
-	for (uri, finding) in Map.entries(now) {
-		let open = Option.isSome(Documents.find(server.documents, uri))
+	for (uri, finding) in Map.entries(server.findings) {
 		let changed = match Map.get(server.published, uri) {
 			Some(before) -> before != finding.diagnostics
-			None         -> open || len(finding.diagnostics) > 0
+			None -> Option.isSome(Documents.find(server.documents, uri))
+				|| len(finding.diagnostics) > 0
 		}
 		if changed {
-			let version = match finding.read {
-				Some((_, version)) -> Some(version)
-				None               -> None
-			}
-			announce(uri, version, finding.diagnostics)
+			announce(uri, finding.version, finding.diagnostics)
 			Map.put(server.published, uri, finding.diagnostics)
 		}
 	}
-}
-
--- Which of a document's texts `finding` was found in, with the file on disk
--- before them all.
-fun revisionOf(finding : Finding) -> Int = match finding.read {
-	Some((revision, _)) -> revision
-	None                -> 0
 }
 
 fun announce(uri : String, version : Option Int, diagnostics : Vec JSON) -> Unit {

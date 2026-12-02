@@ -937,6 +937,9 @@ fun step(r : Reducer, e : Core) -> Option Core {
 			if let Some(m) = trivialLet(r, e) {
 				return Some(m)
 			}
+			if let Some(m) = floatLetFromLet(e) {
+				return Some(m)
+			}
 			if let Some(m) = letToMatch(e) {
 				return Some(m)
 			}
@@ -1514,6 +1517,27 @@ fun floatLet(e : Core) -> Option Core = match e.kind {
 			if len(binders) > 0 { return None }
 			let inner = mkCore(e.ty, e.span, CMatch(body, alts))
 			Some(mkCore(e.ty, scrutinee.span, CLet(name, id, bound, value, inner, [])))
+		}
+		_ -> None
+	}
+	_ -> None
+}
+
+-- `let y = (let x = v in b) in body` is `let x = v in let y = b in body`.
+--
+-- Like `floatLet`, not a reduction in itself. Inlining `stream(xs)` at a
+-- `for` binds the sequence to a `let` chain that ends in the Stream build, and
+-- `buildAtJump`, which moves the build into the jump that enters the loop,
+-- looks only at the value of the `let` in front of it. The order of
+-- evaluation is unchanged, and `body` cannot mention `x`, since no id is bound
+-- twice.
+fun floatLetFromLet(e : Core) -> Option Core = match e.kind {
+	CLet(outer, outerId, outerTy, value, body, outerBinders) -> match value.kind {
+		CLet(name, id, bound, inner, rest, binders) -> {
+			if len(binders) > 0 || len(outerBinders) > 0 { return None }
+			if !jumpOnSpinePasses(body, outerId) { return None }
+			let moved = mkCore(e.ty, e.span, CLet(outer, outerId, outerTy, rest, body, []))
+			Some(mkCore(e.ty, value.span, CLet(name, id, bound, inner, moved, [])))
 		}
 		_ -> None
 	}

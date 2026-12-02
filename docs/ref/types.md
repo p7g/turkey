@@ -794,10 +794,52 @@ constructor named `C`. The compiler decides as follows:
    type.
 2. Otherwise, if `C` is the name of the type being declared, it is a data type:
    `type Meters = Meters(Float)` is always one.
-3. Otherwise, if `C` is the name of a primitive type, of a type declared
-   anywhere in the same module, or of a type declared in a module this one
-   imports, directly or through another import, it is an alias.
+3. Otherwise, if `C` is a type in scope under that bare name, it is an alias.
+   The types in scope are the primitive types, the types declared anywhere in
+   the same module, the types the Prelude provides, and the types an import
+   brings as bare names with a list such as `(Box)` or `(..)`.
 4. Otherwise it is a data type with one constructor named `C`.
+
+Only what is in scope counts. A type that some module of the program declares
+does not make `C` an alias unless this module has imported it as a bare name:
+not a type an imported module keeps to itself, and not a type reachable only
+through a qualifier. Below, `Shapes` exports a type `Box`, and the program
+imports `Shapes` without bringing `Box` into scope. So `type Crate = Box(Int)`
+declares a constructor `Box`, and the alias of the imported type is written
+with its qualifier:
+
+<!-- module: Shapes.gob -->
+```kotlin
+export (Box(..))
+
+type Box = Box { side : Int }
+```
+
+<!-- run -->
+```kotlin
+import Shapes as Shapes
+
+type Crate = Box(Int)
+
+type Parcel = Shapes.Box
+
+fun weight(c : Crate) -> Int {
+    let Box(n) = c
+    n * 10
+}
+
+fun side(p : Parcel) -> Int = p.side
+
+fun main() {
+    print(weight(Box(3)))
+    print(side(Shapes.Box { side = 2 }))
+}
+```
+
+```text
+30
+2
+```
 
 Any other right-hand side, such as `Option e` or `Either Int e`, is an alias,
 since a constructor's payload is written in one pair of parentheses. If its

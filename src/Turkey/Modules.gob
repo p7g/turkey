@@ -400,10 +400,6 @@ type Loader = Loader {
 	groups : Vec (Vec Module)
 	--- Modules the walk has read whose component is not finished yet.
 	open : Map String Opened
-	--- The type names each module read so far declares, as written, by the
-	--- name the module is loaded under: what decides whether a declaration
-	--- of a module that imports it is an alias (`settleParse`).
-	typeNames : Map String (Set.Set String)
 	--- Internal type name -> its constructors' short names, so a `T(..)` in an
 	--- export or import list can be answered for a type this module did not
 	--- itself declare.
@@ -442,7 +438,7 @@ type Opened = Opened {
 	imported : Map String String
 	program  : Program
 	-- `program` as the parser read it, with the declarations whose reading
-	-- waits for the module's imports (`settleParse`).
+	-- waits for the module's imports (`settleParses`).
 	parsed : Parser.Read
 }
 
@@ -458,7 +454,6 @@ fun newLoader(search : Array String) -> Loader = Loader {
 	order              = Vec.new(8)
 	groups             = Vec.new(8)
 	open               = Map.new()
-	typeNames          = Map.new()
 	variants           = Map.new()
 	classMembers       = Map.new()
 	entry              = ""
@@ -982,8 +977,8 @@ fun withoutDot(path : String) -> String = Option.unwrapOr(String.stripPrefix(pat
 -- different module, with its own copy of every top-level binding.
 --
 -- A file is parsed here, before the modules it imports are read. A type
--- declaration whose reading depends on their type names is settled when the
--- module's component is finished (`settleParse`).
+-- declaration whose reading depends on the types they bring into scope is
+-- settled when the module's component is finished (`settleParses`).
 fun read(l : Loader, name : String, entry : Option (Source, Bool)) -> Array String {
 	-- Nothing is read once the compile has stopped: a module this one
 	-- imports could only report the same gap again.
@@ -1029,11 +1024,7 @@ fun read(l : Loader, name : String, entry : Option (Source, Bool)) -> Array Stri
 		program  = program
 		parsed   = parsed
 	})
-	let declared = Set.new()
-	for d in program.decls {
-		if let DType(t) = d { Set.add(declared, t.name) }
-	}
-	Map.put(l.typeNames, name, declared)
+
 	let edges = Vec.new(4)
 	-- An import a module writes, or has without writing it, as an edge.
 	let edge = fun(wanted : String) -> Unit {
@@ -1105,9 +1096,6 @@ fun finish(l : Loader, names : Vec String) -> Unit {
 		}
 	}
 
-	for o in members {
-		if !settleParse(l, o) { return }
-	}
 	for o in members { register(l, o) }
 
 	let modules = Vec.new(len(members))
@@ -1132,6 +1120,7 @@ fun finish(l : Loader, names : Vec String) -> Unit {
 		Vec.push(modules, m)
 	}
 	for name in names { discard(Map.delete(l.open, name)) }
+	if !settleParses(l, members, modules) { return }
 	if together { settleTables(l, modules) }
 	-- The last round reports what is wrong, and is the only round of a
 	-- component of one module.
@@ -1215,17 +1204,16 @@ fun addAll(into : Set.Set String, from : Set.Set String) -> Unit {
 }
 
 -- Record what a module declares that other modules' tables ask about: its
--- types' constructors and its classes' members.
+-- types' constructors and its classes' members. Registering a module again
+-- replaces what it registered before.
 fun register(l : Loader, o : Opened) -> Unit {
 	for d in o.program.decls {
 		match d {
 			DType(t) -> {
-				if let Some(vs) = t.variants {
-					Map.put(
-						l.variants,
-						Prelude.internal(o.name, t.name),
-						Vec.map(vs, conName),
-					)
+				let name = Prelude.internal(o.name, t.name)
+				match t.variants {
+					Some(vs) -> Map.put(l.variants, name, Vec.map(vs, conName))
+					None     -> discard(Map.delete(l.variants, name))
 				}
 			}
 			DClass(c) -> Map.put(
@@ -2016,7 +2004,7 @@ let internalPrefix = "Turkey."
 let internalTestHook = "TURKEY_TEST_INTERNAL_IMPORTS"
 
 -- Returns `source` parsed, with the type declarations whose reading waits
--- for the module's imports (`settleParse`). When `TURKEY_CHECK_SPANS` is
+-- for the module's imports (`settleParses`). When `TURKEY_CHECK_SPANS` is
 -- set, as the test suite sets it for everything it compiles, also checks,
 -- after a parse error, that the parse kept nothing of the item it stopped in
 -- (`Turkey.ParseCheck`).
@@ -2028,59 +2016,66 @@ fun parse(source : Source) -> Option Parser.Read {
 	Some(parsed)
 }
 
--- Settles how `o`'s tree reads, once every module it imports from outside
--- its component is finished and every module of its component is read.
--- Returns False if that stopped the compile.
+-- Settles how the trees of a component's modules read, once every module
+-- they import from outside the component is finished. `members` and
+-- `modules` are the component's, in one order, registered and without
+-- tables. Returns False if that stopped the compile.
 --
 -- `type T = C(Int)` declares a constructor `C`, unless `C` is a type, and
--- then `T` is an alias of `C(Int)`. The parser knows the types `o`'s file
+-- then `T` is an alias of `C(Int)`. The parser knows the types `T`'s file
 -- declares and took any other head for a constructor. Here each such
--- declaration whose head is a type of a module `o` imports, directly or
--- through another, is read again as an alias. So what a declaration means
--- depends on the module's text and on what it imports, and never on which
--- other modules the program happens to load.
+-- declaration whose head is a type in the module's scope, as a bare name,
+-- is read again as an alias. So what a declaration means depends on the
+-- module's text and on what its imports bring into scope, and never on
+-- which other modules the program happens to load.
+--
+-- The scope is made from the trees as first read. That is sound because
+-- which bare names are types in a scope does not depend on how any of
+-- these declarations reads: either way `T` is a type and `C` is not one.
+-- Only the constructor namespace does, so a module whose declaration is
+-- read again is registered again, and the caller makes every table after
+-- this returns.
 --
 -- A declaration read again can fail to parse: `type T = Foo(Int,)` once
 -- `Foo` is a type, where a payload may end in a comma and a one-component
 -- tuple may not.
 --
--- When `TURKEY_CHECK_SPANS` is set, also checks the tree's spans, comments
+-- When `TURKEY_CHECK_SPANS` is set, also checks each tree's spans, comments
 -- and blank lines against the text (`Turkey.ParseCheck`). Off otherwise,
 -- because the check lexes the file again and walks the whole tree. The
 -- parentheses around types and patterns are removed after the check, so no
 -- stage after this one sees them.
-fun settleParse(l : Loader, o : Opened) -> Bool {
-	if len(o.parsed.undecided) > 0 {
-		let visible = importedTypeNames(l, o)
-		if !Parser.decide(o.parsed, Set.contains(visible, _)) { return False }
-	}
-	if ParseCheck.asked() { ParseCheck.check(o.program, o.source) }
-	removeTypeAndPatternParens(o.program)
-	True
-}
-
--- The type names, as written, that the modules `o` imports declare, and the
--- modules those import, and so on. `o`'s own are among them only if a module
--- it imports imports it back.
-fun importedTypeNames(l : Loader, o : Opened) -> Set.Set String {
-	let out = Set.new()
-	let seen = Set.new()
-	let pending = Vec.new(8)
-	for name in Map.values(o.imported) { Vec.push(pending, name) }
-	while let Some(name) = Vec.pop(pending) {
-		if Set.contains(seen, name) { continue }
-		Set.add(seen, name)
-		if let Some(declared) = Map.get(l.typeNames, name) { addAll(out, declared) }
-		let imported = match Map.get(l.modules, name) {
-			Some(m) -> m.imported
-			None -> match Map.get(l.open, name) {
-				Some(other) -> other.imported
-				None        -> continue
-			}
+fun settleParses(l : Loader, members : Vec Opened, modules : Vec Module) -> Bool {
+	if Iter.any(members, fun(o : Opened) = len(o.parsed.undecided) > 0) {
+		if len(modules) > 1 {
+			settleTables(l, modules)
+		} else {
+			modules[0].scope = scopeOf(l, modules[0], False)
 		}
-		for next in Map.values(imported) { Vec.push(pending, next) }
+		for var i = 0; i < len(members); i = i + 1 {
+			let o = members[i]
+			let types = modules[i].scope.types
+			let aliases = []
+			let isType = fun(head : String) -> Bool {
+				let known = Map.contains(types, head)
+				if known { Vec.push(aliases, head) }
+				known
+			}
+			if !Parser.decide(o.parsed, isType) { return False }
+			if len(aliases) > 0 { register(l, o) }
+		}
+		-- Made from the trees as first read: a constructor of a declaration
+		-- read again may be in them, and a cycle of exports would keep it.
+		for m in modules {
+			m.scope = newScope()
+			m.exports = newScope()
+		}
 	}
-	out
+	for o in members {
+		if ParseCheck.asked() { ParseCheck.check(o.program, o.source) }
+		removeTypeAndPatternParens(o.program)
+	}
+	True
 }
 
 fun checkInternalImport(l : Loader, importer : Opened, imp : ImportDecl) -> Unit {

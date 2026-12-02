@@ -492,9 +492,14 @@ the files it applies to, `*.gob`.
   read, and the answer takes as long as that check. A request that arrives
   while another check is running is read when that check ends, so it waits
   for that one too.
-* The server is not told when a file that is not open changes on disk. Its
-  errors, and a definition that points into it, are as the last check read
-  it until an edit or a save in an open buffer has it checked again.
+* A file that is not open and changes on disk, after a `git checkout`
+  say, is checked again when the editor says so: the server asks the
+  client to watch every `.gob` file under the workspace folders
+  (`workspace/didChangeWatchedFiles`). Neovim watches on macOS and Windows
+  and not, unless it is set to, on Linux. With a client that does not
+  watch, the file's errors, and a definition that points into it, are as
+  the last check read it until an edit or a save in an open buffer has it
+  checked again.
 
 ### Library documentation
 

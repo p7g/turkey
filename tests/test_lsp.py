@@ -128,7 +128,10 @@ class Server:
         return message
 
     def initialize(self, encodings: list[str] | None = None, folder: Path | None = None,
-                   options: Any = None, links: bool = False) -> Any:
+                   options: Any = None, links: bool = False, watching: bool = False) -> Any:
+        """Initializes the server as a client that watches files for a
+        server that registers for it, if `watching`, and then reads and
+        answers the registration, which must be the next message."""
         general = {} if encodings is None else {"positionEncodings": encodings}
         result = self.request("initialize", {
             "processId": None,
@@ -136,11 +139,25 @@ class Server:
             "capabilities": {
                 "general": general,
                 "textDocument": {"definition": {"linkSupport": links}},
+                "workspace": {"didChangeWatchedFiles": {"dynamicRegistration": watching}},
             },
             "initializationOptions": options,
         })["result"]
         self.notify("initialized", {})
+        if watching:
+            asked = self.receive()
+            assert asked["method"] == "client/registerCapability", asked
+            assert asked["params"] == {"registrations": [{
+                "id": "watched-files", "method": "workspace/didChangeWatchedFiles",
+                "registerOptions": {"watchers": [{"globPattern": "**/*.gob"}]}}]}
+            self.send({"jsonrpc": "2.0", "id": asked["id"], "result": None})
         return result
+
+    def watched(self, *changes: tuple[Path, int]) -> None:
+        """Says that each file changed on disk: its type is 1 for a file
+        that appeared, 2 for one that changed and 3 for one that went."""
+        self.notify("workspace/didChangeWatchedFiles", {"changes": [
+            {"uri": path.as_uri(), "type": kind} for path, kind in changes]})
 
     def open(self, uri: str, text: str, version: int = 1) -> None:
         self.notify("textDocument/didOpen", {"textDocument": {
@@ -1485,3 +1502,119 @@ def test_a_position_past_the_end_of_a_line_is_at_its_end(
             "uri": uri, "range": declared}, character
     # The same past the end of a line that ends in no name.
     assert server.definition(uri, position(0, 200)) is None
+
+
+CREATED, CHANGED, DELETED = 1, 2, 3
+USES_B = "import B (b)\n\nfun main() {\n\tprint(b())\n}\n"
+GOOD_B = "export (b)\n\nfun b() -> Int = 1\n"
+
+
+def test_a_definition_follows_a_file_that_changes_on_disk(server: Server, tmp_path: Path) -> None:
+    file = tmp_path / "B.gob"
+    file.write_text(GOOD_B)
+    server.initialize(watching=True)
+    uri = (tmp_path / "A.gob").as_uri()
+    server.open(uri, USES_B)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    assert server.definition(uri, inside(USES_B, "b()")) == {
+        "uri": file.as_uri(), "range": name(GOOD_B, "fun |b|")}
+    # The declaration moves down two lines, and nothing is said about `A`.
+    moved = "export (b)\n\n-- One.\n-- Two.\nfun b() -> Int = 1\n"
+    file.write_text(moved)
+    server.watched((file, CHANGED))
+    assert server.definition(uri, inside(USES_B, "b()")) == {
+        "uri": file.as_uri(), "range": name(moved, "fun |b|")}
+
+
+def test_a_file_fixed_on_disk_is_cleared(server: Server, tmp_path: Path) -> None:
+    file = tmp_path / "B.gob"
+    file.write_text('export (b)\n\nfun b() -> Int = "one"\n')
+    server.initialize(watching=True)
+    uri = (tmp_path / "A.gob").as_uri()
+    server.open(uri, USES_B)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    assert len(server.diagnostics(file.as_uri())["diagnostics"]) == 1
+    file.write_text(GOOD_B)
+    server.watched((file, CHANGED))
+    assert server.diagnostics(file.as_uri()) == {"uri": file.as_uri(), "diagnostics": []}
+    # And broken again, which only the file's reader is checked for.
+    other = (tmp_path / "other.gob").as_uri()
+    server.open(other, FIXED)
+    assert server.diagnostics(other)["diagnostics"] == []
+    file.write_text('export (b)\n\nfun b() -> Int = "one"\n')
+    server.watched((file, CHANGED))
+    assert len(server.diagnostics(file.as_uri())["diagnostics"]) == 1
+
+
+def test_a_file_that_appears_or_goes_is_noticed(server: Server, tmp_path: Path) -> None:
+    file = tmp_path / "B.gob"
+    server.initialize(watching=True)
+    uri = (tmp_path / "A.gob").as_uri()
+    server.open(uri, USES_B)
+    [diagnostic] = server.diagnostics(uri)["diagnostics"]
+    assert "cannot find module 'B'" in diagnostic["message"]
+    file.write_text(GOOD_B)
+    server.watched((file, CREATED))
+    assert server.diagnostics(uri)["diagnostics"] == []
+    file.unlink()
+    server.watched((file, DELETED))
+    [diagnostic] = server.diagnostics(uri)["diagnostics"]
+    assert "cannot find module 'B'" in diagnostic["message"]
+
+
+def test_a_file_that_appears_may_come_before_the_module_a_program_read(
+        server: Server, tmp_path: Path) -> None:
+    server.initialize(watching=True)
+    uri = (tmp_path / "A.gob").as_uri()
+    text = "import Data.Set as Set\n\nfun main() {\n\tprint(len(Set.elements(Set.new())))\n}\n"
+    server.open(uri, text)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    # The program's own `Data.Set`, which its latest check read no file for.
+    (tmp_path / "Data").mkdir()
+    own = tmp_path / "Data" / "Set.gob"
+    own.write_text("export (one)\n\nfun one() -> Int = 1\n")
+    server.watched((own, CREATED))
+    assert len(server.diagnostics(uri)["diagnostics"]) >= 1
+
+
+def test_a_change_on_disk_to_an_open_document_is_ignored(server: Server, tmp_path: Path) -> None:
+    file = tmp_path / "B.gob"
+    file.write_text(GOOD_B)
+    server.initialize(watching=True)
+    uri = (tmp_path / "A.gob").as_uri()
+    server.open(uri, USES_B)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    server.open(file.as_uri(), GOOD_B)
+    assert server.diagnostics(file.as_uri())["diagnostics"] == []
+    # The document's text is what is read, whatever the file holds, so
+    # nothing is published and the declaration is where the document has it.
+    file.write_text("this is not a program\n")
+    server.watched((file, CHANGED))
+    assert server.definition(uri, inside(USES_B, "b()")) == {
+        "uri": file.as_uri(), "range": name(GOOD_B, "fun |b|")}
+
+
+def test_a_client_that_does_not_watch_is_asked_nothing(server: Server, tmp_path: Path) -> None:
+    # `initialize` reads no registration here, and the next message read is
+    # the answer to a request.
+    server.initialize()
+    assert server.definition((tmp_path / "A.gob").as_uri(), position(0, 0)) is None
+
+
+def test_a_client_may_refuse_to_watch(server: Server, tmp_path: Path) -> None:
+    server.request("initialize", {"processId": None, "rootUri": None, "capabilities": {
+        "workspace": {"didChangeWatchedFiles": {"dynamicRegistration": True}}}})
+    server.notify("initialized", {})
+    asked = server.receive()
+    server.send({"jsonrpc": "2.0", "id": asked["id"],
+                 "error": {"code": -32601, "message": "no"}})
+    uri = (tmp_path / "main.gob").as_uri()
+    server.open(uri, FIXED)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    assert server.finish() == 0
+    # The standard error is read to its end on another thread.
+    for _ in range(200):
+        if server.errors:
+            break
+        time.sleep(0.05)
+    assert b"the client refused a request" in server.errors

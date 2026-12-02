@@ -52,15 +52,24 @@ export (Config(..), serve)
 --- document is checked at once, as it stands when the request is read, and
 --- the answer comes from that check. So an answer is about the open
 --- documents as they stand when the request is read, and never about an
---- earlier text of one. A file that is not open is another matter: the
---- server is not told when one changes on disk, so an answer that points
---- into one is where the latest check read the declaration, until a change
---- or a save in an open document has the program checked again. A request
---- is read only once the check running when it arrives has ended, so it
---- waits for that check, if there is one, and then for its own, if its
---- document needs one. A document whose check stopped before every module
---- was resolved has nothing to answer from, and the answer is `null`. One
---- with a name that does not resolve is answered for every name that does.
+--- earlier text of one. A request is read only once the check running when
+--- it arrives has ended, so it waits for that check, if there is one, and
+--- then for its own, if its document needs one. A document whose check
+--- stopped before every module was resolved has nothing to answer from, and
+--- the answer is `null`. One with a name that does not resolve is answered
+--- for every name that does.
+---
+--- **A file that is not open** is read from disk by each check that reads
+--- it, and what is published for it and an answer that points into it are
+--- as that check read it. A client that watches files says when one
+--- changes, appears or goes (`workspace/didChangeWatchedFiles`, which the
+--- server registers for, on every `.gob` file, with a client that takes
+--- registrations). The open documents whose programs read the file are
+--- then checked again, as after a change to an open document, and every
+--- open document when a file appears, since any program may find a module
+--- there. With a client that does not watch, a file's change on disk is
+--- noticed when a change or a save in an open document has its program
+--- checked again.
 ---
 --- **Input that is not the protocol.** A message whose header gives its
 --- length and is wrong in some other way, or whose content is not JSON, is
@@ -135,6 +144,8 @@ type Server = Server {
 	var related : Bool
 	-- Whether the client takes a definition as a `LocationLink`.
 	var links : Bool
+	-- Whether the client watches files for a server that registers for it.
+	var watches : Bool
 	-- What is known to be wrong in each file, by the file's URI and then by
 	-- the URI of the open document whose latest check found it. The most
 	-- recent of a file's findings is the one published (`latest`). A file
@@ -206,6 +217,7 @@ fun serve(config : Config) -> Unit {
 		encoding    = UTF16
 		related     = False
 		links       = False
+		watches     = False
 		findings    = Map.new()
 		checks      = 0
 		reads       = Map.new()
@@ -320,8 +332,14 @@ fun dispatch(server : Server, members : Map String JSON) -> Unit {
 			invalidRequest,
 			"a message's method must be a string",
 		)
-		-- A response answers a request of the server's, and it makes none.
-		None -> if !(Map.contains(members, "result") || Map.contains(members, "error")) {
+		-- A response answers a request of the server's, and the one it makes
+		-- needs nothing of its result: a client that refuses to watch files
+		-- is served as one that cannot.
+		None -> if let Some(refused) = Map.get(members, "error") {
+			let why = String.builder()
+			JSON.compact(refused, why)
+			log("the client refused a request: ${String.build(why)}")
+		} else if !Map.contains(members, "result") {
 			fail(Option.unwrapOr(id, JNull), invalidRequest, "a message must have a method")
 		}
 	}
@@ -363,12 +381,36 @@ fun notification(server : Server, method : String, params : JSON) -> Unit {
 	-- message after it.
 	let Running = server.phase else { return }
 	match method {
-		"textDocument/didOpen"   -> didOpen(server, params)
-		"textDocument/didChange" -> didChange(server, params)
-		"textDocument/didClose"  -> didClose(server, params)
-		"textDocument/didSave"   -> didSave(server, params)
-		_                        -> {}
+		"initialized"                     -> watch(server)
+		"textDocument/didOpen"            -> didOpen(server, params)
+		"textDocument/didChange"          -> didChange(server, params)
+		"textDocument/didClose"           -> didClose(server, params)
+		"textDocument/didSave"            -> didSave(server, params)
+		"workspace/didChangeWatchedFiles" -> didChangeWatchedFiles(server, params)
+		_                                 -> {}
 	}
+}
+
+-- Asks the client to say when a `.gob` file changes, appears or goes, if it
+-- takes such a registration. The pattern has no base, so the client takes it
+-- against each of its workspace folders. Sent once the client has said it is
+-- initialized, before which a server may not make a request.
+fun watch(server : Server) -> Unit {
+	if !server.watches { return }
+	let watchers = JArray([JSON.object([("globPattern", JString("**/*.gob"))])])
+	let registration = JSON.object([
+		("id", JString("watched-files")),
+		("method", JString("workspace/didChangeWatchedFiles")),
+		("registerOptions", JSON.object([("watchers", watchers)])),
+	])
+	send(
+		JSON.object([
+			("jsonrpc", JString("2.0")),
+			("id", JString("turkey/watched-files")),
+			("method", JString("client/registerCapability")),
+			("params", JSON.object([("registrations", JArray([registration]))])),
+		]),
+	)
 }
 
 fun respond(id : JSON, result : JSON) -> Unit =
@@ -446,6 +488,13 @@ fun initialize(server : Server, id : JSON, params : JSON) -> Unit {
 			Some(JBool(supported)) -> supported
 			_                      -> False
 		}
+	server.watches = match member(
+		params,
+		["capabilities", "workspace", "didChangeWatchedFiles", "dynamicRegistration"],
+	) {
+		Some(JBool(supported)) -> supported
+		_                      -> False
+	}
 	if let Some(folder) = workspaceFolder(params) { server.workspace.folder = folder }
 	for root in stringsAt(params, ["initializationOptions", "sourceRoots"]) {
 		let named =
@@ -578,6 +627,45 @@ fun didSave(server : Server, params : JSON) -> Unit {
 	schedule(server, Some(uri), Vec.map(Documents.all(server.documents), _.uri))
 }
 
+-- `FileChangeType.Created`: the file was not there before.
+let fileCreated = 1
+
+fun didChangeWatchedFiles(server : Server, params : JSON) -> Unit {
+	let Some(JArray(changes)) = JSON.get(params, "changes") else {
+		return log("ignored a malformed 'workspace/didChangeWatchedFiles'")
+	}
+	let paths = Set.new()
+	var appeared = False
+	for change in changes {
+		let Some(uri) = textAt(change, ["uri"]) else { continue }
+		let Some(path) = Documents.pathOf(uri) else { continue }
+		-- An open document stands in for its file, and its text is what every
+		-- check reads, whatever the file holds.
+		if Iter.any(Documents.all(server.documents), fun(d : Document) = d.path == Some(path)) {
+			continue
+		}
+		touchPath(server, path)
+		Set.add(paths, path)
+		if intAt(change, ["type"]) == Some(fileCreated) { appeared = True }
+	}
+	if len(paths) == 0 { return }
+	let waiting = []
+	for document in Documents.all(server.documents) {
+		-- A file that appears may be a module an import looked for and did
+		-- not find, or one that comes before the file an import found, in a
+		-- program that read no file at its path. A file that changed or went
+		-- matters to the programs that read it, and to one whose latest
+		-- check did not load its whole program, which may read any file.
+		let reads = appeared
+			|| match Map.get(server.reads, document.uri) {
+				Some(Some(files)) -> Iter.any(Set.elements(paths), Set.contains(files, _))
+				_                 -> True
+			}
+		if reads { Vec.push(waiting, document.uri) }
+	}
+	if len(waiting) > 0 { schedule(server, None, waiting) }
+}
+
 -- The open documents whose programs read `changed`, or may: one whose latest
 -- check did not load its whole program may read any file.
 fun readers(server : Server, changed : Document) -> Vec String {
@@ -600,7 +688,12 @@ fun readers(server : Server, changed : Document) -> Vec String {
 -- Marks what was found in every file that is `document`'s file or imports
 -- it: the text those checks read at its path is not the text there now.
 fun touch(server : Server, document : Document) -> Unit {
-	let Some(path) = document.path else { return }
+	if let Some(path) = document.path { touchPath(server, path) }
+}
+
+-- Marks what was found in every file that is the file at `path` or imports
+-- it.
+fun touchPath(server : Server, path : String) -> Unit {
 	for held in Map.values(server.findings) {
 		for finding in Map.values(held) {
 			if Set.contains(finding.depends, path) { finding.stale = True }

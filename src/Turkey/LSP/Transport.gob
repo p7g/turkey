@@ -1,4 +1,4 @@
-export (Incoming(..), receive, send, maxContentLength)
+export (Incoming(..), receive, send)
 
 --- The base protocol of the Language Server Protocol: JSON-RPC messages, each
 --- after a header that gives its length, read from the standard input and
@@ -20,17 +20,21 @@ type Incoming
 	--- A message that cannot be read, and why. Its header gave its length, so
 	--- its bytes are consumed: the next `receive` reads what follows it.
 	| Malformed(String)
-	--- A header that gives no length, and why. Where its content ends, if it
-	--- has any, cannot be known, nor where the next message starts: content
-	--- does not end in a line break, so reading on by lines would join its
-	--- end to the next header. Nothing read after this is a message.
+	--- A header that gives no length the content can be read by, and why: it
+	--- has none, it has two that differ, or the length is more than a message
+	--- may have. Where its content ends, if it has any, cannot be known, nor
+	--- where the next message starts: content does not end in a line break,
+	--- so reading on by lines would join its end to the next header. Nothing
+	--- read after this is a message.
 	| Unframed(String)
 	--- The input has ended, or cannot be read, and holds no further message.
 	| Closed
 
---- The longest content `receive` holds in memory. A longer one is read and
---- dropped, and comes to `Malformed`.
-let maxContentLength = 268435456
+-- The longest content a message may have, 64 MiB. The largest message a
+-- client sends holds one document's text, and the largest source file this
+-- compiler has been given is under a megabyte. A length above it is taken
+-- for a mistake in the header, not waited for.
+let maxContentLength = 67108864
 
 -- The longest header line kept. A longer one is no header this reads, and
 -- makes its message malformed.
@@ -42,16 +46,22 @@ let maxHeaderLine = 4096
 ---
 --- Header lines are read up to the next empty line; empty lines before the
 --- first are skipped. A line may end in LF alone. The content is as long as
---- the last `Content-Length` that is a decimal number says. With such a
---- length, a header that is wrong in any other way has its content read and
---- dropped, and the result is `Malformed`. Without one the result is
---- `Unframed`.
+--- the `Content-Length` that is a decimal number says. With such a length, a
+--- header that is wrong in any other way has its content read and dropped,
+--- and the result is `Malformed`, with the first thing wrong as the reason.
+--- With no such length, with two that differ, or with one above 64 MiB, the
+--- result is `Unframed`.
+---
+--- The content is read as it arrives, so memory is held for the bytes
+--- received and not for the length a header claims.
 fun receive() -> Incoming {
 	let input = IO.stdin()
 	let line = IO.buffer(maxHeaderLine)
 	var length = None
 	var problem = None
+	var conflict = False
 	var headers = 0
+
 	loop {
 		IO.clear(line)
 		match IO.readLineInto(input, line) {
@@ -59,14 +69,14 @@ fun receive() -> Incoming {
 			Partial -> {
 				-- The rest of the line is read as lines of its own, which are
 				-- part of the same malformed header.
-				problem = Some("a header line is longer than ${maxHeaderLine} bytes")
+				problem = first(problem, "a header line is longer than ${maxHeaderLine} bytes")
 				headers = headers + 1
 			}
 			Got -> {
 				let text = match String.fromBytes(line) {
 					Some(text) -> String.trim(text)
 					None -> {
-						problem = Some("a header line is not UTF-8")
+						problem = first(problem, "a header line is not UTF-8")
 						headers = headers + 1
 						continue
 					}
@@ -80,32 +90,38 @@ fun receive() -> Incoming {
 				match String.splitOnce(text, ":") {
 					Some((name, value)) -> if isContentLength(name) {
 						match decimal(String.trim(value)) {
-							Some(n) -> { length = Some(n) }
+							Some(n) -> {
+								if Option.isSome(length) && length != Some(n) { conflict = True }
+								length = Some(n)
+							}
 							None -> {
-								problem = Some("the Content-Length '${String.trim(value)}' is not a number")
+								problem = first(
+									problem,
+									"the Content-Length '${shown(String.trim(value))}' is not a number",
+								)
 							}
 						}
 					}
-					None -> { problem = Some("the header line '${text}' has no ':'") }
+					None -> {
+						problem = first(problem, "the header line '${shown(text)}' has no ':'")
+					}
 				}
 			}
 		}
 	}
+	if conflict { return Unframed("the header has two Content-Lengths that differ") }
 	let n = match length {
 		Some(n) -> n
 		None    -> return Unframed(Option.unwrapOr(problem, "the header has no Content-Length"))
 	}
-	let refused = if n > maxContentLength {
-		Some("the content is longer than ${maxContentLength} bytes")
-	} else {
-		problem
+	if n > maxContentLength {
+		return Unframed("the Content-Length is more than ${maxContentLength} bytes")
 	}
-	if let Some(why) = refused {
+	if let Some(why) = problem {
 		if !skip(input, n) { return Closed }
 		return Malformed(why)
 	}
-	let content = IO.buffer(n)
-	if let Left(_) = IO.readExact(input, content, n) { return Closed }
+	let Some(content) = contentOf(input, n) else { return Closed }
 	let text = match String.fromBytes(content) {
 		Some(text) -> text
 		None       -> return Malformed("the content is not UTF-8")
@@ -133,16 +149,58 @@ fun isContentLength(name : String) -> Bool {
 	String.build(lower) == wanted
 }
 
--- The number `text` writes in decimal digits alone, if it is one that fits
--- well inside an `Int`.
+-- The number `text` writes in decimal digits alone. One too large to count
+-- with is given as a number above `maxContentLength`, which is all a caller
+-- asks of it.
 fun decimal(text : String) -> Option Int {
-	if text == "" || String.byteLength(text) > 15 { return None }
+	if text == "" { return None }
 	var n = 0
 	for c in String.codePoints(text) {
 		if !Char.isDigit(c) { return None }
-		n = n * 10 + (Char.toInt(c) - 48)
+		if n <= maxContentLength { n = n * 10 + (Char.toInt(c) - 48) }
 	}
 	Some(n)
+}
+
+-- The first thing wrong with a header is the one reported: what follows is
+-- often its consequence, as the rest of an over-long line is.
+fun first(problem : Option String, why : String) -> Option String = match problem {
+	Some(_) -> problem
+	None    -> Some(why)
+}
+
+-- `text`, cut to what a message can quote.
+fun shown(text : String) -> String {
+	let out = String.builder()
+	var kept = 0
+	for c in String.codePoints(text) {
+		if kept == 40 {
+			String.push(out, "...")
+			break
+		}
+		String.push(out, Char.toString(c))
+		kept = kept + 1
+	}
+	String.build(out)
+}
+
+-- Reads the `n` bytes of a message's content, or `None` if the input ends or
+-- fails first. The buffer starts small and doubles as bytes arrive, so a
+-- header that claims a length the input never delivers costs nothing.
+fun contentOf[IO.Read r](input : r, n : Int) -> Option IO.Buffer {
+	var content = IO.buffer(if n < 65536 { n } else { 65536 })
+	while IO.filled(content) < n {
+		if IO.room(content) == 0 {
+			let doubled = 2 * IO.capacity(content)
+			let grown = IO.buffer(if doubled < n { doubled } else { n })
+			IO.append(grown, IO.bytes(content), 0, IO.filled(content))
+			content = grown
+		}
+		let missing = n - IO.filled(content)
+		let wanted = if missing < IO.room(content) { missing } else { IO.room(content) }
+		if let Left(_) = IO.readExact(input, content, wanted) { return None }
+	}
+	Some(content)
 }
 
 -- Reads and drops `n` bytes. Returns whether the input held them all.

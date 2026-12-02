@@ -1,0 +1,733 @@
+-- TIX-846: `for` driven by `iter`/`next` against `for` driven by a Stream.
+--
+-- Every Stream variant reuses the same `next` as the `iter`/`next` variant, so
+-- what differs is only the protocol the loop goes through:
+--
+--   a  `for x in c`: today's `iter`/`next`, monomorphized.
+--   c  `for x in streamC(c)`: what `stream(c)` gives when an instance writes
+--      its step as a lambda over `c` (the mechanical port of `iter`/`next`).
+--   t  `for x in streamT(c)`: the same with a top-level step function and `c`
+--      carried in the state, the form that stays a direct call when the step
+--      is not inlined.
+--   h  a hand loop, where one can be written without the library's internals.
+--
+-- Each consumer has three copies, `f`, `fC` and `fT`. The copies build their
+-- Stream from their argument inside the function, where a `for` lowered to
+-- `stream(c)` would call it, so no Stream crosses a call. `for x in s` over a
+-- Stream goes through `Iterator (Stream a)` with the
+-- Stream as its own cursor, which is what Opt fuses; a `for` lowered straight
+-- to `stream(c)` would produce the same Core after Opt.
+--
+-- Usage: shape CASE VARIANT PASSES. Prints the best time per pass, to 0.1 ms,
+-- and a checksum.
+
+import Iter (Step(..))
+import Iter as Iter
+import System.Env as Env
+import System.File as File
+import System.IO as IO
+import Time.Stopwatch as Stopwatch
+import Time.Duration as Duration
+
+type Stream a = Stream[s](s, fun(s) -> Step a s)
+
+instance Iterator (Stream a) {
+	type Item = a
+	type Cursor = Stream a
+	fun iter(st) = st
+	fun next(_, cur) = match cur {
+		Stream(s, step) -> match step(s) {
+			Done        -> Done
+			Yield(x, t) -> Yield(x, Stream(t, step))
+		}
+	}
+}
+
+fun streamC[Iterator c](xs : c) -> Stream (Item c) = Stream(iter(xs), fun(at) = next(xs, at))
+
+fun streamT[Iterator c](xs : c) -> Stream (Item c) = Stream((xs, iter(xs)), stepT)
+
+fun stepT[Iterator c](st : (c, Cursor c)) -> Step (Item c) (c, Cursor c) {
+	let (xs, at) = st
+	match next(xs, at) {
+		Done         -> Done
+		Yield(x, to) -> Yield(x, (xs, to))
+	}
+}
+
+-- -- generic consumers, instantiated per variant -------------------------------
+
+fun sumFor[Iterator c, Item c ~ Int](xs : c) -> Int {
+	var t = 0
+	for x in xs { t = t + x }
+	t
+}
+
+fun sumForC[Iterator c, Item c ~ Int](xs0 : c) -> Int {
+	let xs = streamC(xs0)
+	var t = 0
+	for x in xs { t = t + x }
+	t
+}
+
+fun sumForT[Iterator c, Item c ~ Int](xs0 : c) -> Int {
+	let xs = streamT(xs0)
+	var t = 0
+	for x in xs { t = t + x }
+	t
+}
+
+fun sumMap[Iterator c, Item c ~ (Int, Int)](xs : c) -> Int {
+	var t = 0
+	for (k, v) in xs { t = t + k + v }
+	t
+}
+
+fun sumMapC[Iterator c, Item c ~ (Int, Int)](xs0 : c) -> Int {
+	let xs = streamC(xs0)
+	var t = 0
+	for (k, v) in xs { t = t + k + v }
+	t
+}
+
+fun sumMapT[Iterator c, Item c ~ (Int, Int)](xs0 : c) -> Int {
+	let xs = streamT(xs0)
+	var t = 0
+	for (k, v) in xs { t = t + k + v }
+	t
+}
+
+fun sumChars[Iterator c, Item c ~ Char](xs : c) -> Int {
+	var t = 0
+	for ch in xs { t = t + Char.toInt(ch) }
+	t
+}
+
+fun sumCharsC[Iterator c, Item c ~ Char](xs0 : c) -> Int {
+	let xs = streamC(xs0)
+	var t = 0
+	for ch in xs { t = t + Char.toInt(ch) }
+	t
+}
+
+fun sumCharsT[Iterator c, Item c ~ Char](xs0 : c) -> Int {
+	let xs = streamT(xs0)
+	var t = 0
+	for ch in xs { t = t + Char.toInt(ch) }
+	t
+}
+
+fun sumLines[Iterator c](xs : c, size : fun(Item c) -> Int) -> Int {
+	var t = 0
+	for line in xs { t = t + size(line) }
+	t
+}
+
+fun sumLinesC[Iterator c](xs0 : c, size : fun(Item c) -> Int) -> Int {
+	let xs = streamC(xs0)
+	var t = 0
+	for line in xs { t = t + size(line) }
+	t
+}
+
+fun sumLinesT[Iterator c](xs0 : c, size : fun(Item c) -> Int) -> Int {
+	let xs = streamT(xs0)
+	var t = 0
+	for line in xs { t = t + size(line) }
+	t
+}
+
+fun lineSize(l : Either e String) -> Int = match l {
+	Right(s) -> String.byteLength(s)
+	Left(_)  -> 0
+}
+
+-- A body that is too large to inline anything into cheaply: 25 arms.
+fun bigBody[Iterator c, Item c ~ Int](xs : c) -> Int {
+	var t = 0
+	for x in xs {
+		match x % 25 {
+			0  -> { t = t + x }
+			1  -> { t = t - x * 3 }
+			2  -> { t = t + x / 7 }
+			3  -> { t = t ^ x }
+			4  -> { t = t + (x << 2) }
+			5  -> { t = t - (x >> 1) }
+			6  -> { t = t + x * x % 1009 }
+			7  -> { t = t | (x & 255) }
+			8  -> { t = t + 17 }
+			9  -> { t = t - x % 13 }
+			10 -> { t = t + x * 5 / 3 }
+			11 -> { t = t ^ (x << 3) }
+			12 -> { t = t + (x & 4095) }
+			13 -> { t = t - (x | 7) }
+			14 -> { t = t + x % 97 * 2 }
+			15 -> { t = t + (x >> 3) * 5 }
+			16 -> { t = t - x / 11 }
+			17 -> { t = t + x * 9 % 4093 }
+			18 -> { t = t ^ (x >> 2) }
+			19 -> { t = t + x - 1 }
+			20 -> { t = t - (x & 1023) }
+			21 -> { t = t + x % 31 * 3 }
+			22 -> { t = t + (x | 3) / 5 }
+			23 -> { t = t - x * 2 % 65521 }
+			_  -> { t = t + 1 }
+		}
+	}
+	t
+}
+
+fun bigBodyC[Iterator c, Item c ~ Int](xs0 : c) -> Int {
+	let xs = streamC(xs0)
+	var t = 0
+	for x in xs {
+		match x % 25 {
+			0  -> { t = t + x }
+			1  -> { t = t - x * 3 }
+			2  -> { t = t + x / 7 }
+			3  -> { t = t ^ x }
+			4  -> { t = t + (x << 2) }
+			5  -> { t = t - (x >> 1) }
+			6  -> { t = t + x * x % 1009 }
+			7  -> { t = t | (x & 255) }
+			8  -> { t = t + 17 }
+			9  -> { t = t - x % 13 }
+			10 -> { t = t + x * 5 / 3 }
+			11 -> { t = t ^ (x << 3) }
+			12 -> { t = t + (x & 4095) }
+			13 -> { t = t - (x | 7) }
+			14 -> { t = t + x % 97 * 2 }
+			15 -> { t = t + (x >> 3) * 5 }
+			16 -> { t = t - x / 11 }
+			17 -> { t = t + x * 9 % 4093 }
+			18 -> { t = t ^ (x >> 2) }
+			19 -> { t = t + x - 1 }
+			20 -> { t = t - (x & 1023) }
+			21 -> { t = t + x % 31 * 3 }
+			22 -> { t = t + (x | 3) / 5 }
+			23 -> { t = t - x * 2 % 65521 }
+			_  -> { t = t + 1 }
+		}
+	}
+	t
+}
+
+fun bigBodyT[Iterator c, Item c ~ Int](xs0 : c) -> Int {
+	let xs = streamT(xs0)
+	var t = 0
+	for x in xs {
+		match x % 25 {
+			0  -> { t = t + x }
+			1  -> { t = t - x * 3 }
+			2  -> { t = t + x / 7 }
+			3  -> { t = t ^ x }
+			4  -> { t = t + (x << 2) }
+			5  -> { t = t - (x >> 1) }
+			6  -> { t = t + x * x % 1009 }
+			7  -> { t = t | (x & 255) }
+			8  -> { t = t + 17 }
+			9  -> { t = t - x % 13 }
+			10 -> { t = t + x * 5 / 3 }
+			11 -> { t = t ^ (x << 3) }
+			12 -> { t = t + (x & 4095) }
+			13 -> { t = t - (x | 7) }
+			14 -> { t = t + x % 97 * 2 }
+			15 -> { t = t + (x >> 3) * 5 }
+			16 -> { t = t - x / 11 }
+			17 -> { t = t + x * 9 % 4093 }
+			18 -> { t = t ^ (x >> 2) }
+			19 -> { t = t + x - 1 }
+			20 -> { t = t - (x & 1023) }
+			21 -> { t = t + x % 31 * 3 }
+			22 -> { t = t + (x | 3) / 5 }
+			23 -> { t = t - x * 2 % 65521 }
+			_  -> { t = t + 1 }
+		}
+	}
+	t
+}
+
+fun zipSum[Iterator a, Iterator b, Item a ~ Int, Item b ~ Int](xs : a, ys : b) -> Int {
+	var t = 0
+	for (x, y) in Iter.zip(xs, ys) { t = t + x * y }
+	t
+}
+
+fun zipSumC[Iterator a, Iterator b, Item a ~ Int, Item b ~ Int](xs0 : a, ys0 : b) -> Int {
+	let xs = streamC(xs0)
+	let ys = streamC(ys0)
+	var t = 0
+	for (x, y) in Iter.zip(xs, ys) { t = t + x * y }
+	t
+}
+
+fun zipSumT[Iterator a, Iterator b, Item a ~ Int, Item b ~ Int](xs0 : a, ys0 : b) -> Int {
+	let xs = streamT(xs0)
+	let ys = streamT(ys0)
+	var t = 0
+	for (x, y) in Iter.zip(xs, ys) { t = t + x * y }
+	t
+}
+
+-- One iteration resumed across two loops, then drained by `pull`.
+fun resumed[Iterator c, Item c ~ Int](xs : c, stop : Int) -> Int {
+	let r = Iter.resumable(xs)
+	var t = 0
+	for x in r {
+		if x >= stop { break }
+		t = t + x
+	}
+	for x in r {
+		if x >= 2 * stop { break }
+		t = t + 2 * x
+	}
+	while let Some(x) = Iter.pull(r) { t = t + 3 * x }
+	t
+}
+
+fun resumedC[Iterator c, Item c ~ Int](xs0 : c, stop : Int) -> Int {
+	let xs = streamC(xs0)
+	let r = Iter.resumable(xs)
+	var t = 0
+	for x in r {
+		if x >= stop { break }
+		t = t + x
+	}
+	for x in r {
+		if x >= 2 * stop { break }
+		t = t + 2 * x
+	}
+	while let Some(x) = Iter.pull(r) { t = t + 3 * x }
+	t
+}
+
+fun resumedT[Iterator c, Item c ~ Int](xs0 : c, stop : Int) -> Int {
+	let xs = streamT(xs0)
+	let r = Iter.resumable(xs)
+	var t = 0
+	for x in r {
+		if x >= stop { break }
+		t = t + x
+	}
+	for x in r {
+		if x >= 2 * stop { break }
+		t = t + 2 * x
+	}
+	while let Some(x) = Iter.pull(r) { t = t + 3 * x }
+	t
+}
+
+-- A saved cursor: each element is paired with the one after it by stepping a
+-- copy of the position, which neither protocol has to buffer for.
+fun peeked[Iterator c, Item c ~ Int](xs : c) -> Int {
+	var t = 0
+	var at = iter(xs)
+	loop {
+		match next(xs, at) {
+			Done -> break
+			Yield(x, after) -> {
+				match next(xs, after) {
+					Done        -> { t = t + x }
+					Yield(y, _) -> { t = t + x * y }
+				}
+				at = after
+			}
+		}
+	}
+	t
+}
+
+fun peekedC[Iterator c, Item c ~ Int](xs0 : c) -> Int {
+	let xs = streamC(xs0)
+	var t = 0
+	var at = iter(xs)
+	loop {
+		match next(xs, at) {
+			Done -> break
+			Yield(x, after) -> {
+				match next(xs, after) {
+					Done        -> { t = t + x }
+					Yield(y, _) -> { t = t + x * y }
+				}
+				at = after
+			}
+		}
+	}
+	t
+}
+
+fun peekedT[Iterator c, Item c ~ Int](xs0 : c) -> Int {
+	let xs = streamT(xs0)
+	var t = 0
+	var at = iter(xs)
+	loop {
+		match next(xs, at) {
+			Done -> break
+			Yield(x, after) -> {
+				match next(xs, after) {
+					Done        -> { t = t + x }
+					Yield(y, _) -> { t = t + x * y }
+				}
+				at = after
+			}
+		}
+	}
+	t
+}
+
+fun checked(x : Int) -> Option Int = if x < 0 { None } else { Some(x) }
+
+-- `?` inside a `for`, which Desugar lifts into a loop function.
+fun questioned[Iterator c, Item c ~ Int](xs : c) -> Option Int {
+	var t = 0
+	for x in xs { t = t + checked(x)? }
+	Some(t)
+}
+
+fun questionedC[Iterator c, Item c ~ Int](xs0 : c) -> Option Int {
+	let xs = streamC(xs0)
+	var t = 0
+	for x in xs { t = t + checked(x)? }
+	Some(t)
+}
+
+fun questionedT[Iterator c, Item c ~ Int](xs0 : c) -> Option Int {
+	let xs = streamT(xs0)
+	var t = 0
+	for x in xs { t = t + checked(x)? }
+	Some(t)
+}
+
+-- A multi-shot `?`: each branch of the Array monad resumes the loop.
+fun forked[Iterator c, Item c ~ Int](xs : c) -> Array Int {
+	var t = 0
+	for x in xs {
+		let y = [10, 20]?
+		t = t + x * y
+	}
+	[t]
+}
+
+fun forkedC[Iterator c, Item c ~ Int](xs0 : c) -> Array Int {
+	let xs = streamC(xs0)
+	var t = 0
+	for x in xs {
+		let y = [10, 20]?
+		t = t + x * y
+	}
+	[t]
+}
+
+fun forkedT[Iterator c, Item c ~ Int](xs0 : c) -> Array Int {
+	let xs = streamT(xs0)
+	var t = 0
+	for x in xs {
+		let y = [10, 20]?
+		t = t + x * y
+	}
+	[t]
+}
+
+-- -- the tree producer too large to inline ------------------------------------
+
+type E
+	= KLit(Int)
+	| KNeg(E)
+	| KAdd(E, E)
+	| KSub(E, E)
+	| KMul(E, E)
+	| KDiv(E, E)
+	| KIf(E, E, E)
+	| KLet(Int, E, E)
+	| KCall(E, E, E, E)
+	| KSeq(E, E)
+	| KNot(E)
+	| KVar(Int)
+
+-- Returns a tree of exactly `n` nodes, its shapes chosen by `k`.
+fun build(n : Int, k : Int) -> E {
+	if n <= 1 { return if k % 2 == 0 { KLit(k) } else { KVar(k) } }
+	let m = n - 1
+	match k % 10 {
+		0 -> KNeg(build(m, k + 1))
+		1 -> KNot(build(m, k + 3))
+		2 | 3 | 4 | 5 | 6 | 7 -> if m < 2 {
+			KNeg(build(m, k + 1))
+		} else {
+			let a = build(m / 2, k + 1)
+			let b = build(m - m / 2, k + 5)
+			match k % 10 {
+				2 -> KAdd(a, b)
+				3 -> KSub(a, b)
+				4 -> KMul(a, b)
+				5 -> KDiv(a, b)
+				6 -> KLet(k, a, b)
+				_ -> KSeq(a, b)
+			}
+		}
+		8 -> if m < 3 {
+			KNeg(build(m, k + 1))
+		} else {
+			KIf(build(m / 3, k + 1), build(m / 3, k + 2), build(m - 2 * (m / 3), k + 7))
+		}
+		_ -> if m < 4 {
+			KNot(build(m, k + 1))
+		} else {
+			KCall(
+				build(m / 4, k + 1),
+				build(m / 4, k + 2),
+				build(m / 4, k + 3),
+				build(m - 3 * (m / 4), k + 9),
+			)
+		}
+	}
+}
+
+fun kidStep(e : E, i : Int) -> Step E Int = match e {
+	KLit(_) -> Done
+	KVar(_) -> Done
+	KNeg(a) -> if i == 0 { Yield(a, 1) } else { Done }
+	KNot(a) -> if i == 0 { Yield(a, 1) } else { Done }
+	KAdd(a, b) | KSub(a, b) | KMul(a, b) | KDiv(a, b) | KSeq(a, b) | KLet(_, a, b) -> match i {
+		0 -> Yield(a, 1)
+		1 -> Yield(b, 2)
+		_ -> Done
+	}
+	KIf(a, b, c) -> match i {
+		0 -> Yield(a, 1)
+		1 -> Yield(b, 2)
+		2 -> Yield(c, 3)
+		_ -> Done
+	}
+	KCall(a, b, c, d) -> match i {
+		0 -> Yield(a, 1)
+		1 -> Yield(b, 2)
+		2 -> Yield(c, 3)
+		3 -> Yield(d, 4)
+		_ -> Done
+	}
+}
+
+type Kids = Kids(E)
+
+instance Iterator Kids {
+	type Item = E
+	type Cursor = Int
+	fun iter(_) = 0
+	fun next(Kids(e), i) = kidStep(e, i)
+}
+
+-- The Stream a native `stream` instance would write: the node is the state's
+-- first half and the top-level `kidStep` the step, so it stays a direct call.
+fun kidStream(e : E) -> Stream E = Stream((e, 0), kidPair)
+
+fun kidPair(st : (E, Int)) -> Step E (E, Int) {
+	let (e, i) = st
+	match kidStep(e, i) {
+		Done         -> Done
+		Yield(c, to) -> Yield(c, (e, to))
+	}
+}
+
+fun sizeA(e : E) -> Int {
+	var n = 1
+	for c in Kids(e) { n = n + sizeA(c) }
+	n
+}
+
+fun sizeC(e : E) -> Int {
+	var n = 1
+	for c in streamC(Kids(e)) { n = n + sizeC(c) }
+	n
+}
+
+fun sizeT(e : E) -> Int {
+	var n = 1
+	for c in streamT(Kids(e)) { n = n + sizeT(c) }
+	n
+}
+
+fun sizeN(e : E) -> Int {
+	var n = 1
+	for c in kidStream(e) { n = n + sizeN(c) }
+	n
+}
+
+fun sizeH(e : E) -> Int {
+	var n = 1
+	var i = 0
+	loop {
+		match kidStep(e, i) {
+			Done -> break
+			Yield(c, to) -> {
+				n = n + sizeH(c)
+				i = to
+			}
+		}
+	}
+	n
+}
+
+-- -- the cases ----------------------------------------------------------------
+
+fun handSum(xs : Array Int) -> Int {
+	var t = 0
+	var i = 0
+	while i < len(xs) {
+		t = t + xs[i]
+		i = i + 1
+	}
+	t
+}
+
+fun handZip(xs : Array Int, ys : Array Int) -> Int {
+	var t = 0
+	var i = 0
+	let n = if len(xs) < len(ys) { len(xs) } else { len(ys) }
+	while i < n {
+		t = t + xs[i] * ys[i]
+		i = i + 1
+	}
+	t
+}
+
+fun handRange(from : Int, to : Int) -> Int {
+	var t = 0
+	var i = from
+	while i < to {
+		t = t + i
+		i = i + 1
+	}
+	t
+}
+
+fun handLines(path : String) -> Int {
+	let b = IO.buffered(openOrDie(path), IO.defaultCapacity)
+	var t = 0
+	loop {
+		match IO.readLine(b) {
+			Right(Some(s)) -> { t = t + String.byteLength(s) }
+			_              -> break
+		}
+	}
+	t
+}
+
+fun openOrDie(path : String) -> File.File File.ReadOnly = match File.openRead(path) {
+	Right(f) -> f
+	Left(_)  -> error("cannot open " + path)
+}
+
+fun linesOf(path : String) -> IO.Lines (File.File File.ReadOnly) =
+	IO.lines(IO.buffered(openOrDie(path), IO.defaultCapacity))
+
+fun unwrapped(o : Option Int) -> Int = match o {
+	Some(x) -> x
+	None    -> -1
+}
+
+fun total(xs : Array Int) -> Int {
+	var t = 0
+	for x in xs { t = t + x }
+	t
+}
+
+fun main() {
+	let argv = Env.args()
+	let which = argv[0]
+	let variant = argv[1]
+	let passes = Option.unwrapOr(Int.parse(argv[2]), 5)
+	let n = Option.unwrapOr(Int.parse(Option.unwrapOr(Env.get("N"), "10000000")), 10000000)
+	let xs = Array.init(n, fun(i) = i % 1000)
+	let ys = Array.init(n, fun(i) = (i * 7) % 1000)
+	let m : Map Int Int = Map.new()
+	if which == "map" {
+		var i = 0
+		while i < n / 10 {
+			Map.put(m, i, i * 3)
+			i = i + 1
+		}
+	}
+	let text = if which == "chars" { String.repeat("abcdéfgh→ijklmn", n / 15) } else { "" }
+	let tree = build(2001, n % 7)
+	let path = Option.unwrapOr(Env.get("SHAPE_LINES"), "/tmp/lines.txt")
+	var best = 1000000000000
+	var check = 0
+	var p = 0
+	while p < passes {
+		let sw = Stopwatch.start()
+		check = match (which, variant) {
+			("array", "a")  -> sumFor(xs)
+			("array", "c")  -> sumForC(xs)
+			("array", "t")  -> sumForT(xs)
+			("array", "h")  -> handSum(xs)
+			("range", "a")  -> sumFor(Int.range(0, n))
+			("range", "c")  -> sumForC(Int.range(0, n))
+			("range", "t")  -> sumForT(Int.range(0, n))
+			("range", "h")  -> handRange(0, n)
+			("map", "a")    -> sumMap(m) * 10
+			("map", "c")    -> sumMapC(m) * 10
+			("map", "t")    -> sumMapT(m) * 10
+			("chars", "a")  -> sumChars(String.codePoints(text))
+			("chars", "c")  -> sumCharsC(String.codePoints(text))
+			("chars", "t")  -> sumCharsT(String.codePoints(text))
+			("lines", "a")  -> sumLines(linesOf(path), lineSize)
+			("lines", "c")  -> sumLinesC(linesOf(path), lineSize)
+			("lines", "t")  -> sumLinesT(linesOf(path), lineSize)
+			("lines", "h")  -> handLines(path)
+			("kids", "a")   -> repeatSize(sizeA, tree, n)
+			("kids", "c")   -> repeatSize(sizeC, tree, n)
+			("kids", "t")   -> repeatSize(sizeT, tree, n)
+			("kids", "n")   -> repeatSize(sizeN, tree, n)
+			("kids", "h")   -> repeatSize(sizeH, tree, n)
+			("big", "a")    -> bigBody(xs)
+			("big", "c")    -> bigBodyC(xs)
+			("big", "t")    -> bigBodyT(xs)
+			("zip", "a")    -> zipSum(xs, ys)
+			("zip", "c")    -> zipSumC(xs, ys)
+			("zip", "t")    -> zipSumT(xs, ys)
+			("zip", "h")    -> handZip(xs, ys)
+			("resume", "a") -> resumed(xs, n / 3)
+			("resume", "c") -> resumedC(xs, n / 3)
+			("resume", "t") -> resumedT(xs, n / 3)
+			("peek", "a")   -> peeked(xs)
+			("peek", "c")   -> peekedC(xs)
+			("peek", "t")   -> peekedT(xs)
+			("q", "a")      -> unwrapped(questioned(xs))
+			("q", "c")      -> unwrapped(questionedC(xs))
+			("q", "t")      -> unwrapped(questionedT(xs))
+			("fork", "a")   -> forkCount(forked([1, 2, 3]))
+			("fork", "c")   -> forkCount(forkedC([1, 2, 3]))
+			("fork", "t")   -> forkCount(forkedT([1, 2, 3]))
+			_               -> error("unknown case " + which + " " + variant)
+		}
+		let us = Duration.toNanos(Stopwatch.elapsed(sw)) / 1000
+		if us < best { best = us }
+		p = p + 1
+	}
+	print(
+		which
+			+ " "
+			+ variant
+			+ " "
+			+ show(best / 1000)
+			+ "."
+			+ show(best % 1000 / 100)
+			+ " ms  check "
+			+ show(check),
+	)
+}
+
+-- Sums the tree's size over `n / 5000` walks: 4M node visits at the default n.
+fun repeatSize(size : fun(E) -> Int, tree : E, n : Int) -> Int {
+	var t = 0
+	var r = 0
+	while r < n / 5000 {
+		t = t + size(tree)
+		r = r + 1
+	}
+	t
+}
+
+-- The number of branches that finished, times a million, plus their totals.
+fun forkCount(ends : Array Int) -> Int = 1000000 * len(ends) + total(ends)

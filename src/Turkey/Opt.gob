@@ -889,6 +889,9 @@ fun children(r : Reducer, e : Core) -> Core =
 fun step(r : Reducer, e : Core) -> Option Core {
 	match e.kind {
 		CVar(_) -> return constant(r, e)
+		CProject(_, _) -> if let Some(m) = projectedBuild(r, e) {
+			return Some(m)
+		}
 		-- A method read out of a known dictionary. Inlining makes these: a
 		-- generic function's dictionary parameter becomes the dictionary its
 		-- caller passed. With the method's own types when it has some, which is
@@ -2580,16 +2583,20 @@ fun nameArguments(r : Reducer, e : Core) -> Option Core = match e.kind {
 	CLet(name, id, ty, value, body, binders) -> {
 		if len(binders) > 0 || !unfoldable(r, value) { return None }
 		let parts = knownParts(value)
+		let takenApart = fieldsAreArguments(r, value) && readsFieldOf(body, id)
+			|| Option.isSome(onSpine(body, id, fun(m) = Some(m)))
+		-- A build a jump on the spine passes is moved into that jump by
+		-- `buildAtJump`, which needs it to be a value. Naming the arguments
+		-- that are not values makes it one; a lambda stays in place, so the
+		-- loop it enters still sees it.
+		let entersJump = !takenApart && jumpOnSpinePasses(body, id)
+		if !takenApart && !entersJump { return None }
+		let kept = fun(part : Core) = if entersJump { isValue(r.decls, part) } else { isAtom(part) }
 		var plain = True
-		for part in parts { if !isAtom(part) { plain = False } }
+		for part in parts { if !kept(part) { plain = False } }
 		if plain { return None }
-		if !(fieldsAreArguments(r, value) && readsFieldOf(body, id)) {
-			if let None = onSpine(body, id, fun(m) = Some(m)) {
-				return None
-			}
-		}
 		let names = []
-		let atoms = Array.map(parts, fun(part) = if isAtom(part) {
+		let atoms = Array.map(parts, fun(part) = if kept(part) {
 			part
 		} else {
 			let (t, tId) = fresh(r, "arg")
@@ -4087,3 +4094,24 @@ fun oops(message : String) -> a =
 	Diag.fail(Diag.whole("internal error", message), "")
 
 fun discard(x : a) -> Unit {}
+
+-- `C(a1, .., an).i`, a field read of a build, replaced by `ai`. Only when
+-- every argument is a value, so the arguments dropped with the build evaluate
+-- nothing.
+--
+-- Inlining a function that reads two fields of its parameter substitutes the
+-- caller's build at both reads: `streamC(Int.range(0, n))` reads `from` and
+-- `to`. Left in place, the reads are not values, so the Stream built from them
+-- is not a value either, and `buildAtJump` does not move it into the loop.
+fun projectedBuild(r : Reducer, e : Core) -> Option Core = match e.kind {
+	CProject(target, index) -> {
+		if !unfoldable(r, target) || !fieldsAreArguments(r, target) { return None }
+		let parts = knownParts(target)
+		if index >= len(parts) { return None }
+		for part in parts {
+			if !isValue(r.decls, part) { return None }
+		}
+		Some(parts[index])
+	}
+	_ -> None
+}

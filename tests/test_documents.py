@@ -48,7 +48,7 @@ fun run() {
                 "export (f)\\nimport Data.String (noSuchHelperName)\\nfun f() = 1\\n",
             )
             let entry = "import Turkey.Heap (noSuchEntryName)\\nimport Helper (f)\\nfun main() = print(f())\\n"
-            let _ = Modules.loadEntry(l, Source { name = "untitled:Untitled-1", text = entry }, "Main")
+            let _ = Modules.loadEntry(l, Source { name = "untitled:Untitled-1", text = entry })
             Diag.stopOnErrors()
         }
         "paths" -> {
@@ -60,14 +60,14 @@ fun run() {
         "twice" -> {
             let _ = Modules.openDocument(l, "file://" + root + "/Helper.gob", "export (f)\\nfun f() = 1\\n")
             let _ = Modules.openDocument(l, root + "/x/../Helper.gob", "export (g)\\nfun g() = 2\\n")
-            let _ = Modules.loadEntry(l, Source { name = root + "/Main.gob", text = "import Helper (g)\\nfun main() = print(g())\\n" }, "Main")
+            let _ = Modules.loadEntry(l, Source { name = root + "/Main.gob", text = "import Helper (g)\\nfun main() = print(g())\\n" })
             Diag.stopOnErrors()
             for m in l.order { if String.startsWith(m.file, root) { print(m.file) } }
         }
         "itself" -> {
             let text = "import Tool\\nfun main() = print(1)\\n"
             let _ = Modules.openDocument(l, "file://" + root + "/Tool.gob", text)
-            let _ = Modules.loadEntry(l, Source { name = root + "/Tool.gob", text = text }, "Main")
+            let _ = Modules.loadEntry(l, Source { name = root + "/Tool.gob", text = text })
             Diag.stopOnErrors()
         }
         "entryuri" -> {
@@ -77,12 +77,12 @@ fun run() {
                 let _ = Modules.openDocument(l, root + "/Helper.gob", "export (h)\\nimport Tool\\nfun h() = 1\\n")
             }
             let text = "import Helper (h)\\nfun main() = print(h())\\n"
-            let _ = Modules.loadEntry(l, Source { name = "file://" + root + "/Tool.gob", text = text }, "Main")
+            let _ = Modules.loadEntry(l, Source { name = "file://" + root + "/Tool.gob", text = text })
             Diag.stopOnErrors()
         }
         "diskonly" -> {
             let text = "import Tool\\nfun main() = print(1)\\n"
-            let _ = Modules.loadEntry(l, Source { name = "./Tool.gob", text = text }, "Main")
+            let _ = Modules.loadEntry(l, Source { name = "./Tool.gob", text = text })
             Diag.stopOnErrors()
         }
         "libentry" -> {
@@ -91,13 +91,13 @@ fun run() {
                 Right(t) -> t
                 Left(_)  -> error("cannot read " + args[2])
             }
-            let _ = Modules.loadEntry(l, Source { name = args[2], text = text }, "Main")
+            let _ = Modules.loadEntry(l, Source { name = args[2], text = text })
             Diag.stopOnErrors()
         }
         "samepath" -> {
             let _ = Modules.openDocument(l, "file://" + root + "/Main.gob", "this is not a program")
             let text = "fun main() = print(1)\\n"
-            let Some(m) = Modules.loadEntry(l, Source { name = root + "/Main.gob", text = text }, "Main") else {
+            let Some(m) = Modules.loadEntry(l, Source { name = root + "/Main.gob", text = text }) else {
                 return
             }
             Diag.stopOnErrors()
@@ -108,7 +108,7 @@ fun run() {
             for var i = 3; i + 1 < len(args); i = i + 2 {
                 let _ = Modules.openDocument(l, args[i], args[i + 1])
             }
-            let _ = Modules.loadEntry(l, Source { name = root + "/Main.gob", text = args[2] }, "Main")
+            let _ = Modules.loadEntry(l, Source { name = root + "/Main.gob", text = args[2] })
             Diag.stopOnErrors()
             for m in l.order {
                 if String.startsWith(m.file, "file:") { print(m.file + " library=" + show(m.library)) }
@@ -117,7 +117,7 @@ fun run() {
         _ -> {
             let _ = Modules.openDocument(l, args[2], "export (g)\\nfun g() = 2\\n")
             let entry = "import Helper (g)\\nfun main() = print(g())\\n"
-            let _ = Modules.loadEntry(l, Source { name = root + "/Main.gob", text = entry }, "Main")
+            let _ = Modules.loadEntry(l, Source { name = root + "/Main.gob", text = entry })
             Diag.stopOnErrors()
             match Map.get(l.modules, "Helper") {
                 Some(helper) -> print(helper.file + "|" + helper.text)
@@ -320,17 +320,15 @@ def test_a_program_read_from_disk_quotes_the_entry_as_it_always_has(
     assert "'Tool.gob' is the entry module" in result.stderr, result.stderr
 
 
-def test_an_entry_inside_the_library_is_loaded_twice_from_disk(
+def test_an_entry_inside_the_library_is_the_library_module(
         driver: Path, tmp_path: Path) -> None:
-    """With no document open, an entry that is a library file named by an
-    absolute path and a library root named relatively compare by spelling, so
-    the Prelude's import of that file is a second module, not a refusal of the
-    entry. (The entry itself is refused for the library's own imports of
-    `Turkey.*`, which a program may not make.)"""
+    """An entry that is a library file is the library module its path names,
+    though it is named by an absolute path and the library's root relatively:
+    the Prelude's import of that module is the entry, read once, and the
+    entry imports `Turkey.*` as a library module may."""
     vec = bootc.REPO_ROOT / "lib" / "Data" / "Vec.gob"
     result = _in(driver, bootc.REPO_ROOT, "libentry", "lib", str(vec))
-    assert "the entry cannot be imported" not in result.stderr, result.stderr
-    assert "is part of the implementation" in result.stderr, result.stderr
+    assert (result.returncode, result.stderr) == (0, "")
 
 
 def test_the_entry_text_wins_over_a_document_of_its_path(

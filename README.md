@@ -479,9 +479,10 @@ the files it applies to, `*.gob`.
 * Two constructs do not resolve yet, because which declaration they mean
   depends on a type, and names are resolved before types are checked: the
   field of a read, `x.f`, and the function of a method call, `x.f()`.
-* A buffer with a type error still has definitions. One with a syntax
-  error or an undefined name has none until it is fixed, since the check
-  stops before every name is resolved.
+* A buffer with a type error still has definitions, and so does one with
+  an undefined name, for every name that is defined. One with a syntax
+  error, or an import that cannot be loaded, has none until it is fixed,
+  since the check stops before any name is resolved.
 * The server waits for a tenth of a second without a change before it
   checks, and a check takes from a sixth of a second for a small program
   to about a second and a half for the compiler itself.
@@ -491,9 +492,15 @@ the files it applies to, `*.gob`.
   read, and the answer takes as long as that check. A request that arrives
   while another check is running is read when that check ends, so it waits
   for that one too.
-* The server is not told when a file that is not open changes on disk. Its
-  errors, and a definition that points into it, are as the last check read
-  it until an edit or a save in an open buffer has it checked again.
+* A file that is not open and changes on disk, after a `git checkout`
+  say, is checked again when the editor says so: the server asks the
+  client to watch every `.gob` file under the workspace folders, and
+  every directory that appears or goes
+  (`workspace/didChangeWatchedFiles`). Neovim watches on macOS and Windows
+  and not, unless it is set to, on Linux. With a client that does not
+  watch, the file's errors, and a definition that points into it, are as
+  the last check read it until an edit or a save in an open buffer has it
+  checked again.
 
 ### Library documentation
 

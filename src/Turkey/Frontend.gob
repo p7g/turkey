@@ -6,6 +6,7 @@ export (
 	Request(..),
 	Checking(..),
 	Loaded(..),
+	Resolved(..),
 	checkLoaded,
 	lint,
 	checkDocuments,
@@ -126,6 +127,10 @@ type Request = Request {
 
 --- What a check of documents came to (`checkDocuments`), stage by stage.
 type Checking = Checking {
+	--- What resolving the program's names made of it: present when every
+	--- module was loaded and parsed and resolution has been through all of
+	--- them, whether or not it reported an error.
+	resolved : Option Resolved
 	--- What loading and resolving the program made of it: present when every
 	--- module was loaded, parsed, resolved and desugared without an error,
 	--- even if checking its types then stopped. Its trees are as `Loaded`
@@ -169,18 +174,24 @@ fun checkDocuments(request : Request) -> Checking {
 			for document in request.documents {
 				let _ = Modules.openDocument(loader, document.name, document.text)
 			}
-			let loaded = loadSource(request.settings, loader, request.libraryOwn, request.entry)
+			let (resolved, loaded) = resolveSource(
+				request.settings,
+				loader,
+				request.libraryOwn,
+				request.entry,
+			)
 			let checked = match loaded {
 				Some(l) -> checkLoaded(l, request.entry.name)
 				None    -> None
 			}
 			if let Some(c) = checked { let _ = Lint.report(lint(c)) }
-			(loaded, checked)
+			(resolved, loaded, checked)
 		}),
 	)
 	Checking {
-		loaded      = quiet.answer.0
-		checked     = quiet.answer.1
+		resolved    = quiet.answer.0
+		loaded      = quiet.answer.1
+		checked     = quiet.answer.2
 		diagnostics = quiet.diagnostics
 		status      = quiet.status
 	}
@@ -205,6 +216,22 @@ type Loaded = Loaded {
 	binders : Binders.Table
 }
 
+--- A program whose names resolution has been through (`Checking.resolved`).
+type Resolved = Resolved {
+	--- Every module, a component of modules that import each other at a
+	--- time, the entry's component last. When resolution reported no error
+	--- these are `Loaded.groups`. After an error the trees are not desugared,
+	--- and a name that did not resolve has nothing recorded for it, so no
+	--- later stage may read them.
+	groups : Vec (Vec Modules.Module)
+	--- The entry module, which is also in `groups`.
+	entry : Modules.Module
+	--- Which binder each binding occurrence and reference that resolved
+	--- means, and, when `Settings.recordingDefinitions` asked for it, what
+	--- each name that resolved means (`Turkey.Definitions`).
+	binders : Binders.Table
+}
+
 --- Returns the program whose entry is `source`, its modules loaded through
 --- `loader`, resolved and desugared. `libraryOwn` is whether the library's
 --- own modules are checked and their findings reported.
@@ -217,11 +244,20 @@ fun loadSource(
 	loader : Modules.Loader,
 	libraryOwn : Bool,
 	source : Source,
-) -> Option Loaded {
-	let Some(entry) = Modules.loadEntry(loader, source, "Main") else { return None }
+) -> Option Loaded = resolveSource(settings, loader, libraryOwn, source).1
+
+-- `loadSource`, and with it the program as resolution left it, which is
+-- there after an error of resolution's too (`Resolved`).
+fun resolveSource(
+	settings : Settings,
+	loader : Modules.Loader,
+	libraryOwn : Bool,
+	source : Source,
+) -> (Option Resolved, Option Loaded) {
+	let Some(entry) = Modules.loadEntry(loader, source) else { return (None, None) }
 	-- An import that failed leaves its names out of scope, and resolving
 	-- against that scope would report every use of them again.
-	if Diag.stopsOnErrors() { return None }
+	if Diag.stopsOnErrors() { return (None, None) }
 	Lint.begin(settings.levels)
 	let operators = Resolve.operators(loader.order, Resolve.arities(loader.order))
 	let binders = Binders.newTable()
@@ -255,13 +291,15 @@ fun loadSource(
 				Lint.runSyntactic(Checks.registry, f)
 			}
 			-- A construct desugaring refused stopped the compile and left the
-			-- module half rewritten, so no stage may read it.
-			if !Desugar.program(m.program, m.scope, binders) { return None }
+			-- module half rewritten, so no stage may read it, and the modules
+			-- after it are not resolved.
+			if !Desugar.program(m.program, m.scope, binders) { return (None, None) }
 			if checking { Binders.checkReferences(binders, m.program, m.file) }
 		}
 	}
-	if Diag.stopsOnErrors() { return None }
-	Some(Loaded { groups = loader.groups, entry = entry, binders = binders })
+	let resolved = Some(Resolved { groups = loader.groups, entry = entry, binders = binders })
+	if Diag.stopsOnErrors() { return (resolved, None) }
+	(resolved, Some(Loaded { groups = loader.groups, entry = entry, binders = binders }))
 }
 
 -- Whether to check that resolution and desugaring recorded a binder for every
@@ -699,11 +737,16 @@ fun visibleConstructors(m : Modules.Module) -> Set.Set String {
 -- `fun() -> Unit`. The program calls only a `main` declared with `fun`, so
 -- one bound with `let` would be skipped without a word.
 --
+-- A library module that is the entry is not a program, and a `main` it
+-- declares is a function like its others: the startup module's is what the
+-- operating system calls, with the arguments C gives it.
+--
 -- Checked on the scheme once inference is done, so a `main` that generalized is
 -- refused with the type it was given. Without this a `main` returning a value
 -- runs and drops it, and one taking a parameter reaches the backend and crashes
 -- it -- both of which a reader is entitled to hear about as a type error.
 fun checkMain(entry : Modules.Module, env : Constraints.Env, classes : Classes.ClassTable) -> Unit {
+	if entry.library { return }
 	for item in entry.program.decls {
 		if let DStmt(s) = item {
 			for (name, span) in bindingNames(s) {
@@ -742,8 +785,10 @@ fun checkMain(entry : Modules.Module, env : Constraints.Env, classes : Classes.C
 fun isFun(s : Stmt) -> Bool = if let SFun(_) = s.kind { True } else { False }
 
 -- The entry module's `main`, by the name the backend calls it by: the `fun`
--- the entry declares, and not a `main` it imports.
+-- the entry declares, and not a `main` it imports. A library module that is
+-- the entry has none (`checkMain`).
 fun entryMain(entry : Modules.Module) -> Option String {
+	if entry.library { return None }
 	let own = Prelude.internal(entry.name, "main")
 	for item in entry.program.decls {
 		if let DStmt(s) = item {

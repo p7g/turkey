@@ -605,10 +605,23 @@ fun cleanPath(path : String) -> String {
 --- `Turkey.WellKnown` is loaded with every program too, and what it exports is
 --- what the compiler's well-known names mean from then on (`Turkey.Prelude`).
 ---
+--- The entry is loaded as the module its file is, and returned as that module:
+---
+--- * A file under the library's root is the library module its path names,
+---   with what only a library module may do, and its imports are the
+---   library's modules.
+--- * A file `Prelude.gob` directly in one of the program's roots is the
+---   program's `Prelude`, the module every module of that program imports
+---   without writing so, and has no such import itself.
+--- * Any other file is the module `Main`.
+---
+--- Which of these a file is depends on the directory it is in, with symbolic
+--- links followed, and not on how the caller spelled its path.
+---
 --- Returns `None` when a module cannot be loaded or parsed: that stops the
 --- compile (`Diag.stop`), and the loader reads no module after it. The
 --- loader is then half built, and must not be used again.
-fun loadEntry(l : Loader, source : Source, name : String) -> Option Module {
+fun loadEntry(l : Loader, source : Source) -> Option Module {
 	l.entry = source.name
 	-- The entry is a document too, with the text it was given, so that a module
 	-- that imports its file finds it, saved or not, and is refused. A program
@@ -618,9 +631,10 @@ fun loadEntry(l : Loader, source : Source, name : String) -> Option Module {
 		l.entryPath = pathIn(l.directory, source.name)
 		l.entrySource = Some(source)
 	}
+	let (name, library) = entryModule(l, source.name)
 	Deps.components(
 		[name],
-		fun(n) = read(l, n, if n == name { Some(source) } else { None }),
+		fun(n) = read(l, n, if n == name { Some((source, library)) } else { None }),
 		finish(l, _),
 	)
 	-- A module that could not be loaded stopped the compile, and the walk read
@@ -628,6 +642,51 @@ fun loadEntry(l : Loader, source : Source, name : String) -> Option Module {
 	if Diag.stopped() { return None }
 	learnWellKnown(l)
 	Some(moduleNamed(l, name))
+}
+
+-- The name the entry `file` is loaded under, and whether it is a library
+-- module (`loadEntry`).
+--
+-- An entry loaded as `Main` when it is a module some import names would be
+-- that module twice: once as the entry, and once more, read from the same
+-- file, for each module that imports it by name. Every library module is
+-- reached from any entry, through the Prelude or the modules the compiler
+-- adds, and a program's `Prelude` from every module of the program, so those
+-- are the files that must be loaded under their own names.
+fun entryModule(l : Loader, file : String) -> (String, Bool) {
+	let main = (Prelude.entryName, False)
+	let Some(path) = pathIn(l.directory, file) else { return main }
+	-- Only the directory is resolved: a module is the file found under a
+	-- root, whatever that file links to, and a document need not be a file.
+	let Some((directory, base)) = String.rsplitOnce(path, "/") else { return main }
+	let Some(real) = Env.resolvedPath(if directory == "" { "/" } else { directory }) else {
+		return main
+	}
+	let Some(written) = String.stripSuffix(base, ".gob") else { return main }
+	if let Some(root) = Env.resolvedPath(libraryRoot(l)) {
+		if let Some(under) = pathUnder(root, real) {
+			let parts = Vec.filter(String.split(under, "/"), fun(part) = part != "")
+			Vec.push(parts, written)
+			if Iter.all(parts, fun(part : String) = !String.contains(part, ".")) {
+				return (String.join(parts, "."), True)
+			}
+		}
+	}
+	if written == Prelude.preludeName {
+		for root in l.own {
+			if Env.resolvedPath(root) == Some(real) {
+				return (target(l, False, Prelude.preludeName), False)
+			}
+		}
+	}
+	main
+}
+
+-- What follows `root` in `path` when `path` is `root` or inside it: `""` or a
+-- relative path. Both are absolute, with no trailing `/` unless one is `/`.
+fun pathUnder(root : String, path : String) -> Option String {
+	if path == root { return Some("") }
+	String.stripPrefix(path, if root == "/" { root } else { root + "/" })
 }
 
 fun learnWellKnown(l : Loader) -> Unit {
@@ -909,25 +968,26 @@ fun withoutDot(path : String) -> String = Option.unwrapOr(String.stripPrefix(pat
 -- Read a module the walk has just reached, and answer the modules it imports,
 -- in the order the walk follows them: the startup module first if this is the
 -- entry, then the implicit Prelude, then the module's own imports as written.
--- `source` is the entry's; any other module is found on the search path.
+-- `entry` is the entry's source and whether it is a library module
+-- (`entryModule`); any other module is found on the search path.
 --
--- The entry is the module `Main`, whatever its file is called, and no module
--- may import it: not as `Main`, and not by the name its file would have as an
--- ordinary module. Either would give the program a second view of one module:
+-- An entry that is neither a library module nor the program's `Prelude` is
+-- the module `Main`, whatever its file is called, and no module may import
+-- it: not as `Main`, and not by the name its file would have as an ordinary
+-- module. Either would give the program a second view of one module:
 -- `import Main` would make the entry a dependency of its own imports, and an
 -- import of `Tool` beside an entry `Tool.gob` would load that file again as a
 -- different module, with its own copy of every top-level binding.
 --
 -- A file is parsed here knowing the type names of every module finished so
 -- far, and again when its component is finished if more are known by then.
-fun read(l : Loader, name : String, source : Option Source) -> Array String {
+fun read(l : Loader, name : String, entry : Option (Source, Bool)) -> Array String {
 	-- Nothing is read once the compile has stopped: a module this one
 	-- imports could only report the same gap again.
 	if Diag.stopped() { return [] }
-	let entry = Option.isSome(source)
 	let written = Prelude.writtenName(name)
-	let (found, library) = match source {
-		Some(given) -> (given, False)
+	let (found, library) = match entry {
+		Some(given) -> given
 		None -> {
 			let Some((file, library, text)) = resolvePath(l, name) else { return [] }
 			match text {
@@ -954,6 +1014,7 @@ fun read(l : Loader, name : String, source : Option Source) -> Array String {
 		}
 	}
 	let Some(program) = parse(found, l.tycons) else { return [] }
+	let entry = Option.isSome(entry)
 	if !entry && !l.statementsAnywhere { refuseStatements(program) }
 	let imported = Map.new()
 	Map.put(l.open, name, Opened {
@@ -982,7 +1043,7 @@ fun read(l : Loader, name : String, source : Option Source) -> Array String {
 	-- its constructors into any of them and no import says so. It imports
 	-- nothing, so the edge closes no cycle.
 	if name != Prelude.flowModule { Vec.push(edges, Prelude.flowModule) }
-	if entry { Vec.push(edges, startupModule) }
+	if entry && name != startupModule { Vec.push(edges, startupModule) }
 	if written != Prelude.preludeName && !hasPreludeImport(program) {
 		edge(Prelude.preludeName)
 	}
@@ -1001,7 +1062,7 @@ fun read(l : Loader, name : String, source : Option Source) -> Array String {
 	}
 	-- Last, so that it changes nothing about the order the program's own
 	-- modules load in: what it re-exports is usually loaded by then.
-	if entry { Vec.push(edges, Prelude.wellKnownName) }
+	if entry && name != Prelude.wellKnownName { Vec.push(edges, Prelude.wellKnownName) }
 	-- A missing library module stopped the compile, and nothing after it is
 	-- read.
 	if Diag.stopped() { return [] }

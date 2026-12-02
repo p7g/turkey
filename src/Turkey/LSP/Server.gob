@@ -24,9 +24,15 @@ export (Config(..), serve)
 --- errors are its own, and its own check, which always follows, finds them.
 ---
 --- **What is published for a file that is not open**, under its `file:`
---- URI, is what the most recent check that read the file found in it. A
---- check that finished read every file of its program, and clears the ones
---- it found nothing in. A check that stopped at an error says nothing of a
+--- URI, is what the most recent check that read the file found in it. What
+--- the latest check of each open document found there is kept. When the
+--- most recent of them no longer holds, because its document closed or its
+--- next check finished without reading the file, what the most recent of
+--- the others found is published in its place: nothing is published in
+--- between, and nothing at all when the two found the same. A check that
+--- finished read every file of its program, and clears the ones it found
+--- nothing in, whichever checks found something there before. A check that
+--- stopped at an error says nothing of a
 --- file it reported nothing in, since it may not have reached it: what an
 --- earlier check found there stands, so that a syntax error in one document
 --- does not clear the warnings of every file it imports. It stands only
@@ -46,14 +52,26 @@ export (Config(..), serve)
 --- document is checked at once, as it stands when the request is read, and
 --- the answer comes from that check. So an answer is about the open
 --- documents as they stand when the request is read, and never about an
---- earlier text of one. A file that is not open is another matter: the
---- server is not told when one changes on disk, so an answer that points
---- into one is where the latest check read the declaration, until a change
---- or a save in an open document has the program checked again. A request
---- is read only once the check running when it arrives has ended, so it
---- waits for that check, if there is one, and then for its own, if its
---- document needs one. A document whose check stopped before every module
---- was resolved has nothing to answer from, and the answer is `null`.
+--- earlier text of one. A request is read only once the check running when
+--- it arrives has ended, so it waits for that check, if there is one, and
+--- then for its own, if its document needs one. A document whose check
+--- stopped before every module was resolved has nothing to answer from, and
+--- the answer is `null`. One with a name that does not resolve is answered
+--- for every name that does.
+---
+--- **A file that is not open** is read from disk by each check that reads
+--- it, and what is published for it and an answer that points into it are
+--- as that check read it. A client that watches files says when one
+--- changes, appears or goes (`workspace/didChangeWatchedFiles`, which the
+--- server registers for, on every `.gob` file and on every directory that
+--- appears or goes, with a client that takes registrations). The open
+--- documents whose programs read the file, or a file under the directory,
+--- are then checked again, as after a change to an open document. When a
+--- file appears every open document is, since any program may find a
+--- module there, and when a directory appears, each whose program could
+--- have modules in it. With a client that does not watch, a file's change
+--- on disk is noticed when a change or a save in an open document has its
+--- program checked again.
 ---
 --- **Input that is not the protocol.** A message whose header gives its
 --- length and is wrong in some other way, or whose content is not JSON, is
@@ -105,9 +123,9 @@ type Config = Config {
 -- server starts a check, in milliseconds. Another such message in that time
 -- starts the wait again, and a message of any other kind does not. So a
 -- steady stream of changes closer together than this is checked once, when
--- it pauses, however long it runs. A check
--- started on every keystroke would report on text the next keystroke
--- replaces, and holds up everything behind it until it ends.
+-- it pauses, however long it runs. A check started on every keystroke would
+-- report on text the next keystroke replaces, and holds up everything behind
+-- it until it ends.
 let quiet = 100
 
 type Phase
@@ -128,8 +146,16 @@ type Server = Server {
 	var related : Bool
 	-- Whether the client takes a definition as a `LocationLink`.
 	var links : Bool
-	-- What is known to be wrong in each file, by the file's URI.
-	findings : Map String Finding
+	-- Whether the client watches files for a server that registers for it.
+	var watches : Bool
+	-- What is known to be wrong in each file, by the file's URI and then by
+	-- the URI of the open document whose latest check found it. The most
+	-- recent of a file's findings is the one published (`latest`). A file
+	-- has an entry only while a check holds a finding in it, and an open
+	-- document's file holds only its own check's.
+	findings : Map String (Map String Finding)
+	-- How many checks have been recorded.
+	var checks : Int
 	-- The absolute path of every file the latest check of each open
 	-- document loaded its program from, by the document's URI. `None` when
 	-- that check did not load the whole program, and what it would read is
@@ -142,7 +168,8 @@ type Server = Server {
 	-- URI, as its latest check resolved them. A document has an entry only
 	-- while that check is of the text every document has now: `schedule`
 	-- drops the entry of each document it asks a check of, and a check that
-	-- stopped before every module was resolved leaves none.
+	-- stopped before every module was resolved leaves none. A name that did
+	-- not resolve is not among them.
 	definitions : Map String (Vec Definition)
 	-- The open documents to check, by URI, the next one first.
 	var pending : Vec String
@@ -154,8 +181,8 @@ type Server = Server {
 
 -- What a check found in one file.
 type Finding = Finding {
-	-- The open document whose check found it, by URI.
-	entry : String
+	-- Which check found it, counted from the first the server recorded.
+	sequence : Int
 	-- The version of the text the check read, when the file is the document
 	-- that was checked, and `None` for a file read from disk.
 	version : Option Int
@@ -192,7 +219,9 @@ fun serve(config : Config) -> Unit {
 		encoding    = UTF16
 		related     = False
 		links       = False
+		watches     = False
 		findings    = Map.new()
+		checks      = 0
 		reads       = Map.new()
 		published   = Map.new()
 		definitions = Map.new()
@@ -305,8 +334,14 @@ fun dispatch(server : Server, members : Map String JSON) -> Unit {
 			invalidRequest,
 			"a message's method must be a string",
 		)
-		-- A response answers a request of the server's, and it makes none.
-		None -> if !(Map.contains(members, "result") || Map.contains(members, "error")) {
+		-- A response answers a request of the server's, and the one it makes
+		-- needs nothing of its result: a client that refuses to watch files
+		-- is served as one that cannot.
+		None -> if let Some(refused) = Map.get(members, "error") {
+			let why = String.builder()
+			JSON.compact(refused, why)
+			log("the client refused a request: ${String.build(why)}")
+		} else if !Map.contains(members, "result") {
 			fail(Option.unwrapOr(id, JNull), invalidRequest, "a message must have a method")
 		}
 	}
@@ -348,13 +383,49 @@ fun notification(server : Server, method : String, params : JSON) -> Unit {
 	-- message after it.
 	let Running = server.phase else { return }
 	match method {
-		"textDocument/didOpen"   -> didOpen(server, params)
-		"textDocument/didChange" -> didChange(server, params)
-		"textDocument/didClose"  -> didClose(server, params)
-		"textDocument/didSave"   -> didSave(server, params)
-		_                        -> {}
+		"initialized"                     -> watch(server)
+		"textDocument/didOpen"            -> didOpen(server, params)
+		"textDocument/didChange"          -> didChange(server, params)
+		"textDocument/didClose"           -> didClose(server, params)
+		"textDocument/didSave"            -> didSave(server, params)
+		"workspace/didChangeWatchedFiles" -> didChangeWatchedFiles(server, params)
+		_                                 -> {}
 	}
 }
+
+-- Asks the client to say when a `.gob` file changes, appears or goes, and
+-- when anything else appears or goes, if it takes such a registration. A
+-- directory that is removed or renamed is reported as itself by some clients,
+-- with nothing said of the files in it, and no pattern picks out directories,
+-- so the second watcher takes every path and leaves out changes, which are
+-- most of what happens to other files. The patterns have no base, so the
+-- client takes them against each of its workspace folders. Sent once the
+-- client has said it is initialized, before which a server may not make a
+-- request.
+fun watch(server : Server) -> Unit {
+	if !server.watches { return }
+	let watchers = JArray([
+		JSON.object([("globPattern", JString("**/*.gob"))]),
+		JSON.object([("globPattern", JString("**/*")), ("kind", JInt(watchCreate + watchDelete))]),
+	])
+	let registration = JSON.object([
+		("id", JString("watched-files")),
+		("method", JString("workspace/didChangeWatchedFiles")),
+		("registerOptions", JSON.object([("watchers", watchers)])),
+	])
+	send(
+		JSON.object([
+			("jsonrpc", JString("2.0")),
+			("id", JString("turkey/watched-files")),
+			("method", JString("client/registerCapability")),
+			("params", JSON.object([("registrations", JArray([registration]))])),
+		]),
+	)
+}
+
+-- `WatchKind.Create` and `WatchKind.Delete`, which are added together.
+let watchCreate = 1
+let watchDelete = 4
 
 fun respond(id : JSON, result : JSON) -> Unit =
 	send(JSON.object([("jsonrpc", JString("2.0")), ("id", id), ("result", result)]))
@@ -431,6 +502,13 @@ fun initialize(server : Server, id : JSON, params : JSON) -> Unit {
 			Some(JBool(supported)) -> supported
 			_                      -> False
 		}
+	server.watches = match member(
+		params,
+		["capabilities", "workspace", "didChangeWatchedFiles", "dynamicRegistration"],
+	) {
+		Some(JBool(supported)) -> supported
+		_                      -> False
+	}
 	if let Some(folder) = workspaceFolder(params) { server.workspace.folder = folder }
 	for root in stringsAt(params, ["initializationOptions", "sourceRoots"]) {
 		let named =
@@ -542,9 +620,10 @@ fun didClose(server : Server, params : JSON) -> Unit {
 	let Some(document) = Documents.close(server.documents, uri) else { return }
 	let _ = Map.delete(server.reads, uri)
 	let _ = Map.delete(server.definitions, uri)
-	for (file, finding) in Map.entries(server.findings) {
-		if finding.entry == uri { let _ = Map.delete(server.findings, file) }
-	}
+	-- What another document's check found in the same file stands in place
+	-- of what this one's did, so a file both found the same in is not
+	-- published as clear and then as broken again.
+	for file in Map.keys(server.findings) { forget(server, file, uri) }
 	touch(server, document)
 	server.pending = Vec.filter(server.pending, fun(other) = other != uri)
 	publish(server)
@@ -560,6 +639,99 @@ fun didSave(server : Server, params : JSON) -> Unit {
 	-- A save is when files that are not open change too, written by whatever
 	-- the client runs on it, so every open document is checked again.
 	schedule(server, Some(uri), Vec.map(Documents.all(server.documents), _.uri))
+}
+
+-- `FileChangeType.Created` and `FileChangeType.Deleted`.
+let fileCreated = 1
+let fileDeleted = 3
+
+fun didChangeWatchedFiles(server : Server, params : JSON) -> Unit {
+	let Some(JArray(changes)) = JSON.get(params, "changes") else {
+		return log("ignored a malformed 'workspace/didChangeWatchedFiles'")
+	}
+	-- The files that changed or went, the directories that went and the
+	-- directories that appeared.
+	let paths = Set.new()
+	let gone : Vec String = []
+	let risen : Vec String = []
+	var appeared = False
+	for change in changes {
+		let Some(uri) = textAt(change, ["uri"]) else { continue }
+		let Some(path) = Documents.pathOf(uri) else { continue }
+		let kind = intAt(change, ["type"])
+		if !String.endsWith(path, ".gob") {
+			-- Not a module, but it may be a directory of them. One that went
+			-- cannot be asked what it was, so it is taken for one. Any other
+			-- change to a path that is no module's is nothing to a program.
+			if kind == Some(fileDeleted) {
+				Vec.push(gone, path)
+			} else if kind == Some(fileCreated) && Either.isRight(File.listPath(path)) {
+				Vec.push(risen, path)
+			}
+			continue
+		}
+		-- An open document stands in for its file, and its text is what every
+		-- check reads, whatever the file holds.
+		if Iter.any(Documents.all(server.documents), fun(d : Document) = d.path == Some(path)) {
+			continue
+		}
+		touchPath(server, path)
+		Set.add(paths, path)
+		if kind == Some(fileCreated) { appeared = True }
+	}
+	for directory in gone { touchUnder(server, directory + "/") }
+	let waiting = []
+	for document in Documents.all(server.documents) {
+		-- A file that appears may be a module an import looked for and did
+		-- not find, or one that comes before the file an import found, in a
+		-- program that read no file at its path, and so may a file of a
+		-- directory that appears. A file that changed or went matters to the
+		-- programs that read it, and so does a directory that went, to the
+		-- programs that read a file under it.
+		--
+		-- A program whose latest check did not load all of it may read any
+		-- file, but of the directories only one that could hold its modules:
+		-- an editor makes and removes files of its own beside each file it
+		-- writes, and every one of those is reported as a path that went.
+		let could = holdsModules(server, document, _)
+		let reads = appeared
+			|| Iter.any(risen, could)
+			|| match Map.get(server.reads, document.uri) {
+				Some(Some(files)) -> Iter.any(
+					Set.elements(files),
+					fun(file : String) = Set.contains(paths, file)
+						|| Iter.any(
+							gone,
+							fun(directory : String) = String.startsWith(file, directory + "/"),
+						),
+				)
+				_ -> len(paths) > 0 || Iter.any(gone, could)
+			}
+		if reads { Vec.push(waiting, document.uri) }
+	}
+	if len(waiting) > 0 { schedule(server, None, waiting) }
+}
+
+-- Whether the directory at the absolute path `directory` could hold modules
+-- of the program whose entry is `document`: it is inside one of the
+-- program's roots or the library, and every directory from there down to it
+-- is named as a part of a module's name is, with a capital letter first.
+fun holdsModules(server : Server, document : Document, directory : String) -> Bool {
+	let roots = Array.append(
+		Documents.roots(server.workspace, document),
+		[server.workspace.library],
+	)
+	for root in roots {
+		if let Some(below) = String.stripPrefix(directory, root + "/") {
+			if Iter.all(String.split(below, "/"), startsCapital) { return True }
+		}
+	}
+	False
+}
+
+fun startsCapital(name : String) -> Bool {
+	for c in String.codePoints(name) { return Char.toInt(c) >= 65 && Char.toInt(c) <= 90 }
+	False
 }
 
 -- The open documents whose programs read `changed`, or may: one whose latest
@@ -584,10 +756,49 @@ fun readers(server : Server, changed : Document) -> Vec String {
 -- Marks what was found in every file that is `document`'s file or imports
 -- it: the text those checks read at its path is not the text there now.
 fun touch(server : Server, document : Document) -> Unit {
-	let Some(path) = document.path else { return }
-	for finding in Map.values(server.findings) {
-		if Set.contains(finding.depends, path) { finding.stale = True }
+	if let Some(path) = document.path { touchPath(server, path) }
+}
+
+-- Marks what was found in every file that is the file at `path` or imports
+-- it.
+fun touchPath(server : Server, path : String) -> Unit {
+	for held in Map.values(server.findings) {
+		for finding in Map.values(held) {
+			if Set.contains(finding.depends, path) { finding.stale = True }
+		}
 	}
+}
+
+-- Drops what the latest check of the document `entry` found in `file`.
+fun forget(server : Server, file : String, entry : String) -> Unit {
+	let Some(held) = Map.get(server.findings, file) else { return }
+	let _ = Map.delete(held, entry)
+	if len(held) == 0 { let _ = Map.delete(server.findings, file) }
+}
+
+-- Marks what was found in every file that is under `directory`, which ends
+-- in `/`, or imports a file that is.
+fun touchUnder(server : Server, directory : String) -> Unit {
+	for held in Map.values(server.findings) {
+		for finding in Map.values(held) {
+			if Iter.any(Set.elements(finding.depends), String.startsWith(_, directory)) {
+				finding.stale = True
+			}
+		}
+	}
+}
+
+-- The finding of the most recent check among those that hold one in a file.
+fun latest(held : Map String Finding) -> Option Finding {
+	var best : Option Finding = None
+	for finding in Map.values(held) {
+		let later = match best {
+			Some(b) -> finding.sequence > b.sequence
+			None    -> True
+		}
+		if later { best = Some(finding) }
+	}
+	best
 }
 
 -- Puts `first`, if there is one, at the head of the documents to check, and
@@ -641,6 +852,7 @@ fun check(server : Server, document : Document) -> Unit {
 
 -- Makes `checking` the latest check of `document`.
 fun record(server : Server, document : Document, checking : Checking) -> Unit {
+	server.checks = server.checks + 1
 	let texts = Map.new()
 	let lists : Map String (Vec JSON) = Map.new()
 	Map.put(lists, document.uri, [])
@@ -653,23 +865,31 @@ fun record(server : Server, document : Document, checking : Checking) -> Unit {
 			None       -> Map.put(lists, uri, [made])
 		}
 	}
-	if let Some(loaded) = checking.loaded {
+	if let Some(resolved) = checking.resolved {
 		let modules = []
-		for group in loaded.groups {
+		for group in resolved.groups {
 			for m in group { Vec.push(modules, m) }
 		}
 		Map.put(
 			server.definitions,
 			document.uri,
-			Resolve.definitionsIn(loaded.binders, modules, loaded.entry.file),
+			Resolve.definitionsIn(resolved.binders, modules, resolved.entry.file),
 		)
 	}
-	let depends = dependencies(checking.loaded)
+	let depends = dependencies(checking.resolved)
 	for (uri, list) in Map.entries(lists) {
 		-- An open document is its own check's to report on.
 		if uri != document.uri && Option.isSome(Documents.find(server.documents, uri)) { continue }
-		Map.put(server.findings, uri, Finding {
-			entry       = document.uri
+		let held = match Map.get(server.findings, uri) {
+			Some(held) -> held
+			None -> {
+				let held = Map.new()
+				Map.put(server.findings, uri, held)
+				held
+			}
+		}
+		Map.put(held, document.uri, Finding {
+			sequence    = server.checks
 			version     = if uri == document.uri { Some(document.version) } else { None }
 			depends     = dependsOn(depends, uri)
 			stale       = False
@@ -678,8 +898,8 @@ fun record(server : Server, document : Document, checking : Checking) -> Unit {
 	}
 	let finished = Option.isSome(checking.checked)
 	-- A check that finished read every file of its program, and found
-	-- nothing in the ones it reported nothing in, whoever found something
-	-- there before.
+	-- nothing in the ones it reported nothing in, whichever checks found
+	-- something there before.
 	if let (True, Some(loaded)) = (finished, checking.loaded) {
 		for group in loaded.groups {
 			for m in group {
@@ -691,22 +911,25 @@ fun record(server : Server, document : Document, checking : Checking) -> Unit {
 			}
 		}
 	}
-	for (uri, finding) in Map.entries(server.findings) {
-		if finding.entry != document.uri || Map.contains(lists, uri) { continue }
+	for (file, held) in Map.entries(server.findings) {
+		if Map.contains(lists, file) { continue }
+		let Some(finding) = Map.get(held, document.uri) else { continue }
 		-- What this document's earlier check found in a file this one
 		-- reported nothing in. A check that finished did not read the file,
 		-- or it was cleared above. One that stopped may not have reached it:
 		-- the finding stands, unless what it depends on has changed since,
-		-- and then this check is no authority to keep it.
-		if finished || finding.stale { let _ = Map.delete(server.findings, uri) }
+		-- and then this check is no authority to keep it. Either way what
+		-- another document's check found there is untouched, and is what is
+		-- known of the file once this one is dropped.
+		if finished || finding.stale { forget(server, file, document.uri) }
 	}
 	Map.put(
 		server.reads,
 		document.uri,
-		match checking.loaded {
-			Some(loaded) -> {
+		match checking.resolved {
+			Some(resolved) -> {
 				let files = Set.new()
-				for group in loaded.groups {
+				for group in resolved.groups {
 					for m in group {
 						if let Some(path) = Documents.pathOf(m.file) { Set.add(files, path) }
 					}
@@ -721,9 +944,9 @@ fun record(server : Server, document : Document, checking : Checking) -> Unit {
 -- The absolute path of each file of a loaded program, with the paths of the
 -- file and of every file it imports, directly or through another. Empty for
 -- a program that did not load.
-fun dependencies(loaded : Option Frontend.Loaded) -> Map String (Set.Set String) {
+fun dependencies(resolved : Option Frontend.Resolved) -> Map String (Set.Set String) {
 	let out = Map.new()
-	let Some(program) = loaded else { return out }
+	let Some(program) = resolved else { return out }
 	let byName : Map String (Set.Set String) = Map.new()
 	-- A component comes after every component it imports from, so each
 	-- import outside the component already has its paths. The modules of
@@ -872,7 +1095,8 @@ fun publish(server : Server) -> Unit {
 			let _ = Map.delete(server.published, uri)
 		}
 	}
-	for (uri, finding) in Map.entries(server.findings) {
+	for (uri, held) in Map.entries(server.findings) {
+		let Some(finding) = latest(held) else { continue }
 		let changed = match Map.get(server.published, uri) {
 			Some(before) -> before != finding.diagnostics
 			None -> Option.isSome(Documents.find(server.documents, uri))

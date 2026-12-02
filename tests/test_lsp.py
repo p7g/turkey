@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import shutil
 import subprocess
 import threading
 import time
@@ -128,7 +129,10 @@ class Server:
         return message
 
     def initialize(self, encodings: list[str] | None = None, folder: Path | None = None,
-                   options: Any = None, links: bool = False) -> Any:
+                   options: Any = None, links: bool = False, watching: bool = False) -> Any:
+        """Initializes the server as a client that watches files for a
+        server that registers for it, if `watching`, and then reads and
+        answers the registration, which must be the next message."""
         general = {} if encodings is None else {"positionEncodings": encodings}
         result = self.request("initialize", {
             "processId": None,
@@ -136,11 +140,28 @@ class Server:
             "capabilities": {
                 "general": general,
                 "textDocument": {"definition": {"linkSupport": links}},
+                "workspace": {"didChangeWatchedFiles": {"dynamicRegistration": watching}},
             },
             "initializationOptions": options,
         })["result"]
         self.notify("initialized", {})
+        if watching:
+            asked = self.receive()
+            assert asked["method"] == "client/registerCapability", asked
+            assert asked["params"] == {"registrations": [{
+                "id": "watched-files", "method": "workspace/didChangeWatchedFiles",
+                "registerOptions": {"watchers": [
+                    {"globPattern": "**/*.gob"},
+                    # Created and deleted, for the directories among them.
+                    {"globPattern": "**/*", "kind": 1 + 4}]}}]}
+            self.send({"jsonrpc": "2.0", "id": asked["id"], "result": None})
         return result
+
+    def watched(self, *changes: tuple[Path, int]) -> None:
+        """Says that each file changed on disk: its type is 1 for a file
+        that appeared, 2 for one that changed and 3 for one that went."""
+        self.notify("workspace/didChangeWatchedFiles", {"changes": [
+            {"uri": path.as_uri(), "type": kind} for path, kind in changes]})
 
     def open(self, uri: str, text: str, version: int = 1) -> None:
         self.notify("textDocument/didOpen", {"textDocument": {
@@ -538,6 +559,61 @@ def test_a_check_that_finishes_clears_a_file_another_document_found_wrong(
     assert server.diagnostics(two)["diagnostics"] == []
 
 
+IMPORTER = "import B (twice)\n\nfun main() {\n\tprint(twice(2))\n}\n"
+
+
+def two_importers_of_a_broken_file(server: Server, tmp_path: Path) -> tuple[str, str, str]:
+    """Opens `X.gob` and `A.gob`, which both import a `B.gob` on disk with a
+    type error, and an unrelated `C.gob`, and returns the URIs of `A`, `X`
+    and `B`. The check of `A` is the most recent to have read `B`."""
+    broken = tmp_path / "B.gob"
+    broken.write_text('export (twice)\n\nfun twice(n : Int) -> Int = n + "2"\n')
+    a, x, c = ((tmp_path / f"{stem}.gob").as_uri() for stem in "AXC")
+    server.initialize()
+    server.open(c, FIXED)
+    assert server.diagnostics(c)["diagnostics"] == []
+    server.open(x, IMPORTER)
+    assert server.diagnostics(x)["diagnostics"] == []
+    assert len(server.diagnostics(broken.as_uri())["diagnostics"]) == 1
+    # A document that opens is checked first and the others after it, and
+    # none of those checks changes what is published for `B`.
+    server.open(a, IMPORTER)
+    assert server.diagnostics(a)["diagnostics"] == []
+    # A change to `A` alone has only `A` checked, after every check above.
+    server.change(a, IMPORTER + "\n", 2)
+    settled(server, a)
+    return a, x, broken.as_uri()
+
+
+def settled(server: Server, uri: str) -> None:
+    """Asks a request about `uri`, which has it checked if it waits to be,
+    and fails if anything is published before the answer."""
+    server.definition(uri, position(0, 0))
+
+
+def test_a_file_stays_as_another_document_found_it_when_one_stops_importing_it(
+        server: Server, tmp_path: Path) -> None:
+    a, x, broken = two_importers_of_a_broken_file(server, tmp_path)
+    # `A` no longer reads `B`, and its check finishes. The latest check of
+    # `X` still found `B` broken, so nothing is published for `B`.
+    server.change(a, "fun main() {}\n", 3)
+    settled(server, a)
+    # When `X` stops reading it too, no check holds anything in it.
+    server.change(x, "fun main() {}\n", 2)
+    assert server.diagnostics(broken)["diagnostics"] == []
+
+
+def test_a_file_stays_as_another_document_found_it_when_one_closes(
+        server: Server, tmp_path: Path) -> None:
+    a, x, broken = two_importers_of_a_broken_file(server, tmp_path)
+    # Closing `A` drops what its check found in `B`, which the latest check
+    # of `X` found too: `B` is not published as clear and then as broken.
+    server.notify("textDocument/didClose", {"textDocument": {"uri": a}})
+    settled(server, x)
+    server.notify("textDocument/didClose", {"textDocument": {"uri": x}})
+    assert server.diagnostics(broken)["diagnostics"] == []
+
+
 def test_closing_a_document_clears_its_diagnostics(server: Server, tmp_path: Path) -> None:
     server.initialize()
     uri = (tmp_path / "main.gob").as_uri()
@@ -589,6 +665,35 @@ def test_a_file_under_a_source_root_imports_by_full_names(tmp_path: Path) -> Non
         assert "App.Helper" in diagnostic["message"]
     finally:
         server.process.kill()
+
+
+def test_a_library_file_is_checked_as_the_library_module_it_is(server: Server) -> None:
+    server.initialize()
+    # The Prelude, which every module imports, and a module that imports what
+    # only the library may.
+    for file in [ROOT / "lib" / "Prelude.gob", ROOT / "lib" / "JSON.gob"]:
+        server.open(file.as_uri(), file.read_text(encoding="utf-8"))
+        assert server.diagnostics(file.as_uri())["diagnostics"] == []
+
+
+def test_a_programs_own_prelude_is_checked_as_its_prelude(server: Server, tmp_path: Path) -> None:
+    server.initialize()
+    prelude = (tmp_path / "Prelude.gob").as_uri()
+    main = (tmp_path / "Main.gob").as_uri()
+    text = ("export (.., module Turkey (..))\n\nimport Turkey\nimport Turkey (..)\n\n"
+            "fun helper() -> Int = 1\n")
+    # Alone, and with no file on disk.
+    server.open(prelude, text)
+    assert server.diagnostics(prelude)["diagnostics"] == []
+    # Beside a document that uses it, which reads it as its Prelude.
+    server.open(main, "fun main() {\n\tprint(helper())\n}\n")
+    assert server.diagnostics(main)["diagnostics"] == []
+    assert server.definition(main, inside("fun main() {\n\tprint(helper())\n}\n", "helper")) == {
+        "uri": prelude, "range": name(text, "helper")}
+    # It has no implicit Prelude of its own.
+    server.change(prelude, "export (..)\n\nfun helper() -> Int = 1\n", 2)
+    [diagnostic] = server.diagnostics(prelude)["diagnostics"]
+    assert diagnostic["message"] == "unknown type 'Int'"
 
 
 def test_changes_that_arrive_together_are_checked_once(server: Server, tmp_path: Path) -> None:
@@ -811,6 +916,21 @@ def test_shutdown_while_documents_wait_to_be_checked(server: Server, tmp_path: P
             server.open((tmp_path / f"m{i}.gob").as_uri(), TYPE_ERROR)
         server.send({"jsonrpc": "2.0", "id": "stop", "method": "shutdown"})
     assert server.receive() == {"jsonrpc": "2.0", "id": "stop", "result": None}
+    server.notify("exit")
+    assert server.wait() == 0
+
+
+def test_shutdown_between_two_checks(server: Server, tmp_path: Path) -> None:
+    server.initialize()
+    with server.together():
+        for i in range(12):
+            server.open((tmp_path / f"m{i}.gob").as_uri(), TYPE_ERROR)
+    # One check has ended, and `shutdown` is sent while others wait or run.
+    # However many end before it is read, none is published after its answer.
+    assert server.receive()["method"] == "textDocument/publishDiagnostics"
+    server.send({"jsonrpc": "2.0", "id": "stop", "method": "shutdown"})
+    while (message := server.receive()) != {"jsonrpc": "2.0", "id": "stop", "result": None}:
+        assert message.get("method") == "textDocument/publishDiagnostics", message
     server.notify("exit")
     assert server.wait() == 0
 
@@ -1289,6 +1409,39 @@ def test_a_document_with_a_type_error_still_has_definitions(
         "uri": uri, "range": name(TYPE_ERROR, "let |n|")}
 
 
+def test_a_document_with_an_undefined_name_still_has_definitions(
+        server: Server, tmp_path: Path) -> None:
+    server.initialize()
+    uri = (tmp_path / "main.gob").as_uri()
+    text = ("fun area(r : Int) -> Int = r * r\n\n"
+            "fun main() {\n\tprint(area(2) + missing)\n}\n")
+    server.open(uri, text)
+    [diagnostic] = server.diagnostics(uri)["diagnostics"]
+    assert diagnostic["message"] == "'missing' is not defined"
+    assert server.definition(uri, inside(text, "area(2)")) == {
+        "uri": uri, "range": name(text, "fun |area|")}
+    assert server.definition(uri, inside(text, "r * r")) == {
+        "uri": uri, "range": name(text, "(|r| :")}
+    # The name that did not resolve has no declaration to answer with.
+    assert server.definition(uri, inside(text, "missing")) is None
+
+
+def test_an_undefined_name_in_an_imported_file_leaves_the_document_its_definitions(
+        server: Server, tmp_path: Path) -> None:
+    helper = tmp_path / "Helper.gob"
+    helper.write_text("export (twice)\n\nfun twice(n : Int) -> Int = n * missing\n")
+    server.initialize()
+    uri = (tmp_path / "main.gob").as_uri()
+    text = "import Helper (twice)\n\nfun main() {\n\tprint(twice(2))\n}\n"
+    server.open(uri, text)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    [diagnostic] = server.diagnostics(helper.as_uri())["diagnostics"]
+    assert diagnostic["message"] == "'missing' is not defined"
+    assert server.definition(uri, inside(text, "twice(2)")) == {
+        "uri": helper.as_uri(), "range": name(helper.read_text(), "fun |twice|")}
+    assert server.definition(uri, inside(text, "print")) is not None
+
+
 def test_a_document_that_does_not_parse_has_no_definitions(
         server: Server, tmp_path: Path) -> None:
     server.initialize()
@@ -1353,3 +1506,183 @@ def test_a_position_past_the_end_of_a_line_is_at_its_end(
             "uri": uri, "range": declared}, character
     # The same past the end of a line that ends in no name.
     assert server.definition(uri, position(0, 200)) is None
+
+
+CREATED, CHANGED, DELETED = 1, 2, 3
+USES_B = "import B (b)\n\nfun main() {\n\tprint(b())\n}\n"
+GOOD_B = "export (b)\n\nfun b() -> Int = 1\n"
+
+
+def test_a_definition_follows_a_file_that_changes_on_disk(server: Server, tmp_path: Path) -> None:
+    file = tmp_path / "B.gob"
+    file.write_text(GOOD_B)
+    server.initialize(watching=True)
+    uri = (tmp_path / "A.gob").as_uri()
+    server.open(uri, USES_B)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    assert server.definition(uri, inside(USES_B, "b()")) == {
+        "uri": file.as_uri(), "range": name(GOOD_B, "fun |b|")}
+    # The declaration moves down two lines, and nothing is said about `A`.
+    moved = "export (b)\n\n-- One.\n-- Two.\nfun b() -> Int = 1\n"
+    file.write_text(moved)
+    server.watched((file, CHANGED))
+    assert server.definition(uri, inside(USES_B, "b()")) == {
+        "uri": file.as_uri(), "range": name(moved, "fun |b|")}
+
+
+def test_a_file_fixed_on_disk_is_cleared(server: Server, tmp_path: Path) -> None:
+    file = tmp_path / "B.gob"
+    file.write_text('export (b)\n\nfun b() -> Int = "one"\n')
+    server.initialize(watching=True)
+    uri = (tmp_path / "A.gob").as_uri()
+    server.open(uri, USES_B)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    assert len(server.diagnostics(file.as_uri())["diagnostics"]) == 1
+    file.write_text(GOOD_B)
+    server.watched((file, CHANGED))
+    assert server.diagnostics(file.as_uri()) == {"uri": file.as_uri(), "diagnostics": []}
+    # And broken again, which only the file's reader is checked for.
+    other = (tmp_path / "other.gob").as_uri()
+    server.open(other, FIXED)
+    assert server.diagnostics(other)["diagnostics"] == []
+    file.write_text('export (b)\n\nfun b() -> Int = "one"\n')
+    server.watched((file, CHANGED))
+    assert len(server.diagnostics(file.as_uri())["diagnostics"]) == 1
+
+
+def test_a_file_that_appears_or_goes_is_noticed(server: Server, tmp_path: Path) -> None:
+    file = tmp_path / "B.gob"
+    server.initialize(watching=True)
+    uri = (tmp_path / "A.gob").as_uri()
+    server.open(uri, USES_B)
+    [diagnostic] = server.diagnostics(uri)["diagnostics"]
+    assert "cannot find module 'B'" in diagnostic["message"]
+    file.write_text(GOOD_B)
+    server.watched((file, CREATED))
+    assert server.diagnostics(uri)["diagnostics"] == []
+    file.unlink()
+    server.watched((file, DELETED))
+    [diagnostic] = server.diagnostics(uri)["diagnostics"]
+    assert "cannot find module 'B'" in diagnostic["message"]
+
+
+def test_a_file_that_appears_may_come_before_the_module_a_program_read(
+        server: Server, tmp_path: Path) -> None:
+    server.initialize(watching=True)
+    uri = (tmp_path / "A.gob").as_uri()
+    text = "import Data.Set as Set\n\nfun main() {\n\tprint(len(Set.elements(Set.new())))\n}\n"
+    server.open(uri, text)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    # The program's own `Data.Set`, which its latest check read no file for.
+    (tmp_path / "Data").mkdir()
+    own = tmp_path / "Data" / "Set.gob"
+    own.write_text("export (one)\n\nfun one() -> Int = 1\n")
+    server.watched((own, CREATED))
+    assert len(server.diagnostics(uri)["diagnostics"]) >= 1
+
+
+def test_a_change_on_disk_to_an_open_document_is_ignored(server: Server, tmp_path: Path) -> None:
+    file = tmp_path / "B.gob"
+    file.write_text(GOOD_B)
+    other = tmp_path / "C.gob"
+    other.write_text("export (c)\n\nfun c() -> Int = 1\n")
+    server.initialize(watching=True)
+    uri = (tmp_path / "A.gob").as_uri()
+    text = "import B (b)\nimport C (c)\n\nfun main() {\n\tprint(b() + c())\n}\n"
+    server.open(uri, text)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    server.open(file.as_uri(), GOOD_B)
+    assert server.diagnostics(file.as_uri())["diagnostics"] == []
+    # Opening `B` has `A` checked again, which this waits for.
+    settled(server, uri)
+    # `C` breaks on disk and nothing says so, which a check of `A` would
+    # find and publish. The change that is reported is to the file of an
+    # open document, whose text is what is read, so no check follows it:
+    # `A` is answered from the check it has, with nothing published first.
+    other.write_text('export (c)\n\nfun c() -> Int = "one"\n')
+    file.write_text("this is not a program\n")
+    server.watched((file, CHANGED))
+    assert server.definition(uri, inside(text, "b()")) == {
+        "uri": file.as_uri(), "range": name(GOOD_B, "fun |b|")}
+    # The same report of `C` has `A` checked.
+    server.watched((other, CHANGED))
+    assert len(server.diagnostics(other.as_uri())["diagnostics"]) == 1
+
+
+def test_a_directory_that_goes_or_appears_is_noticed(server: Server, tmp_path: Path) -> None:
+    directory = tmp_path / "Lib"
+    directory.mkdir()
+    (directory / "B.gob").write_text(GOOD_B)
+    server.initialize(watching=True)
+    uri = (tmp_path / "A.gob").as_uri()
+    text = "import Lib.B (b)\n\nfun main() {\n\tprint(b())\n}\n"
+    server.open(uri, text)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    # A client may report a directory alone, and none of the files in it.
+    # One that goes has the documents checked that read a file under it.
+    shutil.rmtree(directory)
+    server.watched((directory, DELETED))
+    [diagnostic] = server.diagnostics(uri)["diagnostics"]
+    assert "cannot find module 'Lib.B'" in diagnostic["message"]
+    # One that appears, where modules of the program could be.
+    directory.mkdir()
+    (directory / "B.gob").write_text(GOOD_B)
+    server.watched((directory, CREATED))
+    assert server.diagnostics(uri)["diagnostics"] == []
+    # A file that is no module's, and a directory no file was read from,
+    # have nothing checked again: `A` would be found broken if it were.
+    (directory / "B.gob").write_text("this is not a program\n")
+    (tmp_path / "notes.txt").write_text("notes\n")
+    (tmp_path / "Other").mkdir()
+    (tmp_path / "Other").rmdir()
+    server.watched((tmp_path / "notes.txt", CREATED), (tmp_path / "notes.txt", CHANGED),
+                   (tmp_path / "Other", DELETED))
+    assert server.definition(uri, inside(text, "b()")) == {
+        "uri": (directory / "B.gob").as_uri(), "range": name(GOOD_B, "fun |b|")}
+
+
+def test_a_client_that_does_not_watch_is_asked_nothing(server: Server, tmp_path: Path) -> None:
+    # `initialize` reads no registration here, and the next message read is
+    # the answer to a request.
+    server.initialize()
+    assert server.definition((tmp_path / "A.gob").as_uri(), position(0, 0)) is None
+
+
+def test_a_client_may_refuse_to_watch(server: Server, tmp_path: Path) -> None:
+    server.request("initialize", {"processId": None, "rootUri": None, "capabilities": {
+        "workspace": {"didChangeWatchedFiles": {"dynamicRegistration": True}}}})
+    server.notify("initialized", {})
+    asked = server.receive()
+    server.send({"jsonrpc": "2.0", "id": asked["id"],
+                 "error": {"code": -32601, "message": "no"}})
+    uri = (tmp_path / "main.gob").as_uri()
+    server.open(uri, FIXED)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    assert server.finish() == 0
+    # The standard error is read to its end on another thread.
+    for _ in range(200):
+        if server.errors:
+            break
+        time.sleep(0.05)
+    assert b"the client refused a request" in server.errors
+
+
+def test_an_editors_own_files_have_nothing_checked_again(server: Server, tmp_path: Path) -> None:
+    server.initialize(watching=True)
+    uri = (tmp_path / "A.gob").as_uri()
+    server.open(uri, USES_B)
+    [diagnostic] = server.diagnostics(uri)["diagnostics"]
+    assert "cannot find module 'B'" in diagnostic["message"]
+    # The module is there now and nothing says so, which a check of `A`
+    # would find and publish. What is reported is what an editor leaves
+    # around a write: a probe file and a swap file, made and removed, and a
+    # directory where no module of the program could be.
+    (tmp_path / "B.gob").write_text(GOOD_B)
+    (tmp_path / ".cache").mkdir()
+    server.watched((tmp_path / "4913", CREATED), (tmp_path / "4913", DELETED),
+                   (tmp_path / ".A.gob.swp", DELETED), (tmp_path / ".cache", CREATED),
+                   (tmp_path / ".cache", DELETED), (tmp_path / "build" / "Out", DELETED))
+    assert server.definition(uri, position(0, 0)) is None
+    # A directory that goes where its modules could be has it checked.
+    server.watched((tmp_path / "Lib", DELETED))
+    assert server.diagnostics(uri)["diagnostics"] == []

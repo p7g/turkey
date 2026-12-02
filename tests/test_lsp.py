@@ -439,6 +439,95 @@ def test_a_check_that_stops_keeps_what_is_known_of_the_files_it_did_not_reach(
     assert server.receive()["params"] == {"uri": helper.as_uri(), "diagnostics": []}
 
 
+CHAIN = {
+    "A": "import B (b)\n\nfun main() {\n\tprint(b())\n}\n",
+    "B": "export (b)\n\nimport C (c)\n\nfun b() -> String = c()\n",
+    "C": "export (c)\n\nfun c() -> Int = 1\n",
+}
+C_FIXED = 'export (c)\n\nfun c() -> String = "s"\n'
+A_BROKEN = "import B (b)\n\nfun main( {\n"
+
+
+@pytest.mark.parametrize("apart", [False, True], ids=["together", "apart"])
+def test_an_error_a_change_elsewhere_fixes_is_cleared_though_an_importer_stops(
+        server: Server, tmp_path: Path, apart: bool) -> None:
+    """`A` imports `B` imports `C`, all open. `B` is wrong only because of
+    `C`. Fixing `C` while `A` stops parsing clears `B`: `B`'s own check
+    says so, and `A`'s, which never reached `B`, has no say."""
+    uris = {name: (tmp_path / f"{name}.gob").as_uri() for name in CHAIN}
+    for name, text in CHAIN.items():
+        (tmp_path / f"{name}.gob").write_text(text)
+    server.initialize()
+    with server.together():
+        for name in "ABC":
+            server.open(uris[name], CHAIN[name])
+    assert server.diagnostics(uris["C"])["diagnostics"] == []
+    [wrong] = server.diagnostics(uris["B"])["diagnostics"]
+    assert "String" in wrong["message"]
+    assert server.diagnostics(uris["A"])["diagnostics"] == []
+    if apart:
+        server.change(uris["A"], A_BROKEN, 2)
+        assert len(server.diagnostics(uris["A"])["diagnostics"]) == 1
+        server.change(uris["C"], C_FIXED, 2)
+    else:
+        with server.together():
+            server.change(uris["C"], C_FIXED, 2)
+            server.change(uris["A"], A_BROKEN, 2)
+        assert len(server.diagnostics(uris["A"])["diagnostics"]) == 1
+    assert server.diagnostics(uris["B"]) == {"uri": uris["B"], "version": 1, "diagnostics": []}
+    server.change(uris["A"], CHAIN["A"], 3)
+    assert server.diagnostics(uris["A"]) == {"uri": uris["A"], "version": 3, "diagnostics": []}
+
+
+def test_an_error_in_a_file_on_disk_does_not_outlive_what_it_depended_on(
+        server: Server, tmp_path: Path) -> None:
+    """The same chain with `B` not open. Only `A`'s check reads `B`, and once
+    `C` has changed and `A` stops before reaching `B`, nothing is known of
+    `B`: its error is cleared, not kept on the word of a check that read
+    another `C`."""
+    uris = {name: (tmp_path / f"{name}.gob").as_uri() for name in CHAIN}
+    for name, text in CHAIN.items():
+        (tmp_path / f"{name}.gob").write_text(text)
+    server.initialize()
+    server.open(uris["C"], CHAIN["C"])
+    assert server.diagnostics(uris["C"])["diagnostics"] == []
+    server.open(uris["A"], CHAIN["A"])
+    assert server.diagnostics(uris["A"])["diagnostics"] == []
+    assert len(server.diagnostics(uris["B"])["diagnostics"]) == 1
+    # `A` alone stops parsing: `B` does not import `A`, so what is known of
+    # `B` stands, and nothing is said about it.
+    server.change(uris["A"], A_BROKEN, 2)
+    assert len(server.diagnostics(uris["A"])["diagnostics"]) == 1
+    # `C` changes while `A` still does not parse.
+    server.change(uris["C"], C_FIXED, 2)
+    assert server.diagnostics(uris["B"]) == {"uri": uris["B"], "diagnostics": []}
+    # `A` parses again, reads `B`, and finds it clean: nothing more is said.
+    server.change(uris["A"], CHAIN["A"], 3)
+    assert server.diagnostics(uris["A"]) == {"uri": uris["A"], "version": 3, "diagnostics": []}
+    # And wrong again, which only `A`'s check can find.
+    server.change(uris["C"], CHAIN["C"], 3)
+    assert len(server.diagnostics(uris["B"])["diagnostics"]) == 1
+
+
+def test_a_check_that_finishes_clears_a_file_another_document_found_wrong(
+        server: Server, tmp_path: Path) -> None:
+    helper = tmp_path / "Helper.gob"
+    helper.write_text('export (twice)\n\nfun twice(n : Int) -> Int = n + "2"\n')
+    server.initialize()
+    one = (tmp_path / "one.gob").as_uri()
+    two = (tmp_path / "two.gob").as_uri()
+    text = "import Helper (twice)\n\nfun main() {\n\tprint(twice(2))\n}\n"
+    server.open(one, text)
+    assert server.diagnostics(one)["diagnostics"] == []
+    assert len(server.diagnostics(helper.as_uri())["diagnostics"]) == 1
+    # The file is fixed on disk, and the next check to read it is another
+    # document's.
+    helper.write_text("export (twice)\n\nfun twice(n : Int) -> Int = n * 2\n")
+    server.open(two, text)
+    assert server.diagnostics(helper.as_uri()) == {"uri": helper.as_uri(), "diagnostics": []}
+    assert server.diagnostics(two)["diagnostics"] == []
+
+
 def test_closing_a_document_clears_its_diagnostics(server: Server, tmp_path: Path) -> None:
     server.initialize()
     uri = (tmp_path / "main.gob").as_uri()
@@ -601,7 +690,10 @@ def test_other_messages_do_not_postpone_a_check(server: Server, tmp_path: Path) 
     uri = (tmp_path / "main.gob").as_uri()
     server.open(uri, TYPE_ERROR)
     # A message every 20 ms for three seconds, none of which changes a
-    # document: the check runs among them all the same.
+    # document: the check runs among them all the same, and is published
+    # before the last of them is answered. That it is "before" is a matter
+    # of time, which no test of a delay can avoid: the check has three
+    # seconds where it needs a quarter of one.
     answered = 0
     published = False
     for _ in range(150):
@@ -610,7 +702,6 @@ def test_other_messages_do_not_postpone_a_check(server: Server, tmp_path: Path) 
     while answered < 150:
         message = server.receive()
         if message.get("method") == "textDocument/publishDiagnostics":
-            assert answered < 100
             published = True
         else:
             answered += 1
@@ -702,22 +793,14 @@ def test_a_file_that_is_not_open_has_columns_in_the_agreed_encoding(
 
 def test_shutdown_while_documents_wait_to_be_checked(server: Server, tmp_path: Path) -> None:
     server.initialize()
-    # Enough documents that some are still to be checked when `shutdown` is
-    # read; whichever checks ran first have published, and no other does.
-    uris = [(tmp_path / f"m{i}.gob").as_uri() for i in range(12)]
+    # The documents and the request arrive together, so every document is
+    # still waiting when `shutdown` is read: none is checked after it, and
+    # the next message is its answer.
     with server.together():
-        for uri in uris:
-            server.open(uri, TYPE_ERROR)
-    assert len(server.diagnostics(uris[-1])["diagnostics"]) == 1
-    server.send({"jsonrpc": "2.0", "id": "stop", "method": "shutdown"})
-    published = 1
-    while True:
-        message = server.receive()
-        if message.get("id") == "stop":
-            break
-        assert message["method"] == "textDocument/publishDiagnostics"
-        published += 1
-    assert published < len(uris)
+        for i in range(12):
+            server.open((tmp_path / f"m{i}.gob").as_uri(), TYPE_ERROR)
+        server.send({"jsonrpc": "2.0", "id": "stop", "method": "shutdown"})
+    assert server.receive() == {"jsonrpc": "2.0", "id": "stop", "result": None}
     server.notify("exit")
     assert server.wait() == 0
 

@@ -17,9 +17,14 @@ import System.IO (Line(..))
 type Incoming
 	--- A message's content, which is JSON but need not be a JSON-RPC message.
 	= Message(JSON)
-	--- A message that cannot be read, and why. Its bytes are consumed: the
-	--- next `receive` reads what follows it.
+	--- A message that cannot be read, and why. Its header gave its length, so
+	--- its bytes are consumed: the next `receive` reads what follows it.
 	| Malformed(String)
+	--- A header that gives no length, and why. Where its content ends, if it
+	--- has any, cannot be known, nor where the next message starts: content
+	--- does not end in a line break, so reading on by lines would join its
+	--- end to the next header. Nothing read after this is a message.
+	| Unframed(String)
 	--- The input has ended, or cannot be read, and holds no further message.
 	| Closed
 
@@ -33,12 +38,14 @@ let maxHeaderLine = 4096
 
 --- Reads the next message from the standard input, waiting for it. Never
 --- panics on what it reads: input that is not a message comes to `Malformed`
---- or `Closed`.
+--- `Unframed` or `Closed`.
 ---
---- Header lines are read up to the next empty line. Without a
---- `Content-Length` among them that is a decimal number, the lines are
---- dropped and the result is `Malformed`, so text that is no message at all
---- is skipped an empty line at a time. A line may end in LF alone.
+--- Header lines are read up to the next empty line; empty lines before the
+--- first are skipped. A line may end in LF alone. The content is as long as
+--- the last `Content-Length` that is a decimal number says. With such a
+--- length, a header that is wrong in any other way has its content read and
+--- dropped, and the result is `Malformed`. Without one the result is
+--- `Unframed`.
 fun receive() -> Incoming {
 	let input = IO.stdin()
 	let line = IO.buffer(maxHeaderLine)
@@ -84,14 +91,18 @@ fun receive() -> Incoming {
 			}
 		}
 	}
-	let n = match (problem, length) {
-		(Some(why), _)  -> return Malformed(why)
-		(None, None)    -> return Malformed("the header has no Content-Length")
-		(None, Some(n)) -> n
+	let n = match length {
+		Some(n) -> n
+		None    -> return Unframed(Option.unwrapOr(problem, "the header has no Content-Length"))
 	}
-	if n > maxContentLength {
+	let refused = if n > maxContentLength {
+		Some("the content is longer than ${maxContentLength} bytes")
+	} else {
+		problem
+	}
+	if let Some(why) = refused {
 		if !skip(input, n) { return Closed }
-		return Malformed("the content is longer than ${maxContentLength} bytes")
+		return Malformed(why)
 	}
 	let content = IO.buffer(n)
 	if let Left(_) = IO.readExact(input, content, n) { return Closed }

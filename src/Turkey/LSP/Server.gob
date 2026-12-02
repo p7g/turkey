@@ -1,4 +1,4 @@
-export (Config(..), serve, quiet)
+export (Config(..), serve)
 
 --- The language server: `turkey lsp`. Speaks the Language Server Protocol on
 --- the standard input and output, checks the documents the client has open,
@@ -24,6 +24,17 @@ export (Config(..), serve, quiet)
 --- says nothing about the files it did not reach, and what an earlier check
 --- of the same document reported about those is kept until a check finishes
 --- or the file changes.
+---
+--- A file is published only when its diagnostics change, and an open
+--- document's carry the version its check read. So after an edit that
+--- leaves a document's diagnostics as they were, the client keeps the ones it
+--- has, under the earlier version.
+---
+--- **Input that is not the protocol.** A message whose header gives its
+--- length and is wrong in some other way, or whose content is not JSON, is
+--- answered with an error and skipped. A header that gives no length ends
+--- the session, with an error response first: where the next message starts
+--- cannot be known (`Turkey.LSP.Transport.Unframed`).
 
 import Data.Set as Set
 import JSON (JSON(..))
@@ -60,10 +71,10 @@ type Config = Config {
 	settings : Settings
 }
 
---- How long the server waits after a document changes for another message
---- before it starts a check, in milliseconds. A check started on every
---- keystroke would report on text the next keystroke replaces, and holds up
---- everything behind it until it ends.
+-- How long the server waits after a document changes for another message
+-- before it starts a check, in milliseconds. A check started on every
+-- keystroke would report on text the next keystroke replaces, and holds up
+-- everything behind it until it ends.
 let quiet = 100
 
 type Phase
@@ -103,11 +114,14 @@ type Report = Report {
 	-- when the latest check did not load the whole program, and what it
 	-- would read is not known.
 	var reads : Option (Set.Set String)
+	-- The version of the document the latest check read.
+	var version : Int
 }
 
 --- Serves one client on the standard input and output, and ends the
---- process when the client asks it to or the input ends: with status 0 after
---- a `shutdown` request, and 1 otherwise. Writes only protocol messages to
+--- process when the client asks it to, the input ends, or a header gives
+--- no length: with status 0 when it ends after a `shutdown` request, and 1
+--- otherwise. Writes only protocol messages to
 --- the standard output, and what it cannot tell the client to the standard
 --- error.
 ---
@@ -145,7 +159,7 @@ fun read(inbox : Sync.Mutex (Vec Incoming), arrived : Sync.Condition (Vec Incomi
 		let incoming = Transport.receive()
 		Sync.withLock(inbox, Vec.push(_, incoming))
 		Sync.notifyAll(arrived)
-		if let Closed = incoming { return }
+		if let Closed | Unframed(_) = incoming { return }
 	}
 }
 
@@ -162,6 +176,10 @@ fun run(
 			-- Once the queue has been quiet since the last change, the checks
 			-- still pending follow each other without waiting again.
 			let wait = if server.settled { 0 } else { quiet }
+			-- With one worker the reading task runs only while this one
+			-- waits, and a wait that is over at once is no wait: let it
+			-- queue what arrived during the last check.
+			if server.settled { Task.yield() }
 			Option.unwrapOr(Sync.waitFor(arrived, Duration.millis(wait), take), [])
 		}
 		for incoming in batch { handle(server, incoming) }
@@ -196,7 +214,12 @@ fun handle(server : Server, incoming : Incoming) -> Unit = match incoming {
 			_        -> 1
 		},
 	)
-	Malformed(why)            -> fail(JNull, parseError, why)
+	Malformed(why) -> fail(JNull, parseError, why)
+	Unframed(why) -> {
+		fail(JNull, parseError, why)
+		log("${why}, so the next message cannot be found; the session ends")
+		Diag.exit(1)
+	}
 	Message(JObject(members)) -> dispatch(server, members)
 	Message(_)                -> fail(JNull, invalidRequest, "a message must be a JSON object")
 }
@@ -542,11 +565,12 @@ fun record(server : Server, document : Document, checking : Checking) -> Unit {
 	let report = match Map.get(server.reports, document.uri) {
 		Some(report) -> report
 		None -> {
-			let report = Report { found = Map.new(), reads = None }
+			let report = Report { found = Map.new(), reads = None, version = document.version }
 			Map.put(server.reports, document.uri, report)
 			report
 		}
 	}
+	report.version = document.version
 	if Option.isSome(checking.checked) {
 		report.found = found
 	} else {
@@ -723,8 +747,12 @@ fun publish(server : Server) -> Unit {
 
 fun announce(server : Server, uri : String, diagnostics : Vec JSON) -> Unit {
 	let members = [("uri", JString(uri))]
-	if let Some(document) = Documents.find(server.documents, uri) {
-		Vec.push(members, ("version", JInt(document.version)))
+	-- The version the document's own check read, which a change not yet
+	-- checked has left behind.
+	if Option.isSome(Documents.find(server.documents, uri)) {
+		if let Some(report) = Map.get(server.reports, uri) {
+			Vec.push(members, ("version", JInt(report.version)))
+		}
 	}
 	Vec.push(members, ("diagnostics", JArray(diagnostics)))
 	notify("textDocument/publishDiagnostics", JSON.object(members))
@@ -747,7 +775,17 @@ fun formatting(server : Server, id : JSON, params : JSON) -> Unit {
 		Format.format(Source { name = uri, text = document.text }, 2)
 	})
 	match formatted.answer {
-		Unparsed     -> respond(id, JArray([]))
+		Unparsed -> respond(id, JArray([]))
+		-- The formatter's own fault, which its diagnostics describe.
+		Misprinted -> fail(
+			id,
+			requestFailed,
+			"the formatter refuses this document: the formatted text does not parse: "
+				+ String.join(
+					Vec.map(formatted.diagnostics, fun(p) = Diag.render(p.diag, p.file)),
+					"\n",
+				),
+		)
 		Refused(why) -> fail(id, requestFailed, "the formatter refuses this document: ${why}")
 		Formatted(text) -> if text == document.text {
 			respond(id, JArray([]))

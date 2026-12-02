@@ -1,0 +1,83 @@
+export (Encoding(..), negotiate, name, Lines, lines, position, range, end)
+
+--- Positions as the Language Server Protocol counts them, from positions as
+--- the compiler counts them.
+---
+--- The compiler's lines and columns start at 1 and a column counts code
+--- points (`Turkey.Source.Span`). The protocol's lines and characters start
+--- at 0, and what a character counts is the encoding the client and server
+--- agreed on: UTF-16 code units unless both know another.
+
+import JSON (JSON(..))
+import Turkey.Source (Span(..))
+
+--- What a position's `character` counts within its line: UTF-16 code units,
+--- of which a code point above U+FFFF is two, or code points.
+type Encoding = UTF16 | UTF32
+
+--- Returns the encoding to use with a client whose
+--- `general.positionEncodings` lists `offered`: `UTF32` if it is listed, since
+--- it is what the compiler counts, and otherwise `UTF16`, which every client
+--- must support and which a client that lists nothing uses.
+fun negotiate(offered : Vec String) -> Encoding =
+	if Vec.contains(offered, "utf-32") { UTF32 } else { UTF16 }
+
+--- Returns the protocol's name for `encoding`.
+fun name(encoding : Encoding) -> String = match encoding {
+	UTF16 -> "utf-16"
+	UTF32 -> "utf-32"
+}
+
+--- A text's lines, for converting positions in it.
+type Lines = Lines { lines : Vec String }
+
+--- Returns the lines of `text`. A line ends at a line feed, as the compiler's
+--- lines do.
+fun lines(text : String) -> Lines = Lines { lines = String.split(text, "\n") }
+
+--- Returns the protocol's position for line `line`, column `col` of the text
+--- `within` holds the lines of, both counted as the compiler counts them. A
+--- position outside the text is converted as if no character before it
+--- were above U+FFFF.
+fun position(encoding : Encoding, within : Lines, line : Int, col : Int) -> JSON {
+	let before = if col > 1 { col - 1 } else { 0 }
+	let character = match encoding {
+		UTF32 -> before
+		UTF16 -> if line >= 1 && line <= len(within.lines) {
+			before + wide(within.lines[line - 1], before)
+		} else {
+			before
+		}
+	}
+	JSON.object([
+		("line", JInt(if line > 1 { line - 1 } else { 0 })),
+		("character", JInt(character)),
+	])
+}
+
+-- How many of the first `count` code points of `line` are above U+FFFF.
+fun wide(line : String, count : Int) -> Int {
+	var seen = 0
+	var found = 0
+	for c in String.codePoints(line) {
+		if seen == count { break }
+		if Char.toInt(c) > 0xFFFF { found = found + 1 }
+		seen = seen + 1
+	}
+	found
+}
+
+--- Returns the protocol's range for `span`, which lies in the text `within`
+--- holds the lines of.
+fun range(encoding : Encoding, within : Lines, span : Span) -> JSON = JSON.object([
+	("start", position(encoding, within, span.line, span.col)),
+	("end", position(encoding, within, span.endLine, span.endCol)),
+])
+
+--- Returns the protocol's position for the end of the text `within` holds
+--- the lines of.
+fun end(encoding : Encoding, within : Lines) -> JSON {
+	let last = len(within.lines)
+	let length = Iter.count(String.codePoints(within.lines[last - 1]), fun(_) = True)
+	position(encoding, within, last, length + 1)
+}

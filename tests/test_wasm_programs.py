@@ -1275,7 +1275,7 @@ def test_a_task_panic_traces_the_task(stress):
         "panic: boom",
         "  at error (Control/Panic.gob:8:36)",
         "  at down (Main.gob:6:5)",
-        "  at spawn (System/Task.gob:88:15)",
+        "  at spawn (System/Task.gob:94:15)",
         "  at start (Turkey/Coroutine.gob:160:3)",
     ]
 
@@ -1286,7 +1286,7 @@ def test_a_deep_task_panic_counts_the_frames_left_out():
     assert result.returncode == 1, result.stderr
     lines = result.stderr.splitlines()
     assert lines[50] == "  ... 41 more frames"
-    assert lines[-3:] == ["  at down (Main.gob:8:5)", "  at spawn (System/Task.gob:88:15)",
+    assert lines[-3:] == ["  at down (Main.gob:8:5)", "  at spawn (System/Task.gob:94:15)",
                           "  at start (Turkey/Coroutine.gob:160:3)"]
 
 

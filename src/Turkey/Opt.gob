@@ -2013,6 +2013,10 @@ fun specialized(d : DeclTable, groups : Map String Variant, j : Core) -> Option 
 -- Only constructors `unfoldable` admits: one with a `var` field has identity,
 -- and no `match` on it can be decided from its arguments, so splitting it
 -- would gain nothing.
+--
+-- A constructor that hides types is split only where every jump hides the
+-- same ones (`hidesAlike`), since the fields' parameters get one type each,
+-- and only where every `match` that opens the parameter is then decided.
 fun flattenJoin(r : Reducer, e : Core) -> Option Core = match e.kind {
 	CJoin(name, id, params, body, rest, recursive) -> {
 		let jumps = joinJumps(rest, id)
@@ -2028,7 +2032,12 @@ fun flattenJoin(r : Reducer, e : Core) -> Option Core = match e.kind {
 				if shapeOf(r, jumpArgs(j)[i]) != shape { same = False }
 			}
 			Vec.push(flat, same)
-			found = found || same
+		}
+		for var i = 0; i < len(params); i = i + 1 {
+			if flat[i] && !hidesAlike(r, i, params[i], first[i], jumps, body) {
+				flat[i] = False
+			}
+			found = found || flat[i]
 		}
 		if !found { return None }
 
@@ -2048,6 +2057,16 @@ fun flattenJoin(r : Reducer, e : Core) -> Option Core = match e.kind {
 		}
 		let split = fun(j) = Some(mkCore(j.ty, j.span, CJump(ById(id), flatArgs(flat, j))))
 		var made = if recursive { replaceJumps(body, id, split) } else { body }
+		-- Decide each `match` that opens a flattened parameter here, rather
+		-- than leave it to `knownLet`. Its arm passes fields typed at the
+		-- constants it opened to jumps whose parameters now have `first`'s
+		-- types, so the body is well typed only once the opening is gone.
+		for (p, value) in lets {
+			made = match openedAt(r, made, p.id, value) {
+				Some(m) -> m
+				None    -> return None
+			}
+		}
 		for var i = len(lets) - 1; i >= 0; i = i - 1 {
 			let (p, value) = lets[i]
 			made = mkCore(body.ty, value.span, CLet(p.name, p.id, p.ty, value, made, []))
@@ -2061,6 +2080,106 @@ fun flattenJoin(r : Reducer, e : Core) -> Option Core = match e.kind {
 		)
 	}
 	_ -> None
+}
+
+-- Returns whether every jump passes, at position `at`, a build that hides
+-- the types `first` hides, so that the parameter `p` can be passed as fields
+-- typed as `first`'s are. True for a constructor that hides none.
+--
+-- A jump from the join's own body usually repacks fields it opened from `p`,
+-- at the constants that opening made. Those stand for the types `first`
+-- hides, by induction: every value `p` takes is built by one of these
+-- jumps. So compare each jump's hidden types with the constants opened from
+-- `p` replaced by `first`'s. A constant opened from anything else, a copy of
+-- `p` included, is not replaced, and the jump that passes it disagrees.
+fun hidesAlike(
+	r : Reducer,
+	at : Int,
+	p : CParam,
+	first : Core,
+	jumps : Vec Core,
+	body : Core,
+) -> Bool {
+	let name = match constructorName(r.decls, first) {
+		Some(n) -> n
+		None    -> return True
+	}
+	let info = match Decls.con(r.decls, name) {
+		Some(i) -> i
+		None    -> return False
+	}
+	if len(info.exists) == 0 { return True }
+	let hidden = match hiddenOf(r.decls, name, first) {
+		Some(h) -> h
+		None    -> return False
+	}
+	let fromP = Map.new()
+	let openings = Vec.new(2)
+	openingsOf(body, p.id, openings)
+	for o in openings {
+		if len(o.skolems) != len(hidden) { return False }
+		for var k = 0; k < len(hidden); k = k + 1 {
+			Map.put(fromP, o.skolems[k].uid, hidden[k])
+		}
+	}
+	for j in jumps {
+		let theirs = match hiddenOf(r.decls, name, jumpArgs(j)[at]) {
+			Some(h) -> h
+			None    -> return False
+		}
+		for var k = 0; k < len(hidden); k = k + 1 {
+			if !Ty.sameType(replaceSkolems(theirs[k], fromP), hidden[k]) { return False }
+		}
+	}
+	True
+}
+
+-- Adds to `out` what each arm of each `match` on the binder `id` in `e` opens.
+fun openingsOf(e : Core, id : Int, out : Vec Opened) -> Unit {
+	if let CMatch(scrutinee, alts) = e.kind {
+		if let CVar(ById(read)) = scrutinee.kind {
+			if read == id {
+				for a in alts {
+					if let ACon(_, _, Some(o)) = a.alt { Vec.push(out, o) }
+				}
+			}
+		}
+	}
+	eachKid(e.kind, openingsOf(_, id, out))
+}
+
+-- Returns `e` with each `match` on the binder `id` that opens an existential
+-- replaced by the arm the build `value` selects, or `None` if one is not
+-- decided.
+fun openedAt(r : Reducer, e : Core, id : Int, value : Core) -> Option Core {
+	var decided = True
+	let out = openedIn(r, e, id, value, fun() { decided = False })
+	if decided { Some(out) } else { None }
+}
+
+fun openedIn(r : Reducer, e : Core, id : Int, value : Core, undecided : fun() -> Unit) -> Core {
+	-- Children first, so that an arm selected here carries no opening of `id`
+	-- with it.
+	let kids = mkCore(
+		e.ty,
+		e.span,
+		mapKind(e.kind, Mapper {
+			expr  = openedIn(r, _, id, value, undecided)
+			type_ = fun(t) = t
+			bind  = fun(b) = withValue(b, openedIn(r, b.value, id, value, undecided))
+		}),
+	)
+	if let CMatch(scrutinee, alts) = kids.kind {
+		if let CVar(ById(read)) = scrutinee.kind {
+			if read == id && !takesApart(alts) {
+				match selectArm(r, kids, value, scrutinee, alts) {
+					Some(made) -> return made
+					None       -> undecided()
+				}
+			}
+		}
+	}
+	kids
 }
 
 -- The constructor and arity `flattenJoin` needs every jump to agree on, or
@@ -2364,13 +2483,34 @@ fun decide(
 -- Records in `witnesses` the type each constant `o` opened stands for in the
 -- application `known` of the constructor `name`, and returns whether every
 -- one was found.
+fun hiddenTypes(
+	d : DeclTable,
+	name : String,
+	known : Core,
+	o : Opened,
+	witnesses : Map Int Ty.Type,
+) -> Bool {
+	let hidden = match hiddenOf(d, name, known) {
+		Some(h) -> h
+		None    -> return False
+	}
+	if len(o.skolems) != len(hidden) { return False }
+	for var i = 0; i < len(hidden); i = i + 1 {
+		Map.put(witnesses, o.skolems[i].uid, hidden[i])
+	}
+	True
+}
+
+-- Returns the types the application `known` of the constructor `name` hides,
+-- in the order its declaration quantifies them, or `None` where its type does
+-- not determine one.
 --
 -- Match the constructor's declared field types against the ones `known`
 -- applies it at. Skip the evidence parameters before the fields: the type
 -- checker refuses a hidden type that a constraint mentions and no field
 -- does, so the fields determine every hidden type that has a dictionary.
 --
--- Two cases leave a witness unfound, and the arm undecided:
+-- Two cases leave a hidden type undetermined:
 --
 -- * Any field type that applies an associated type, whether or not it
 --   mentions a hidden type. One-way matching fails on one outright, and
@@ -2379,44 +2519,39 @@ fun decide(
 -- * A hidden type with no constraint that appears in no field, as in
 --   `type Q = Q[a](Int)`.
 --
--- A witness that is itself a type variable, in a body that monomorphization
--- left polymorphic, is found and substituted. It is the type the constructor
--- was applied at, in the scope of the `match`, so the body stays well typed.
-fun hiddenTypes(
-	d : DeclTable,
-	name : String,
-	known : Core,
-	o : Opened,
-	witnesses : Map Int Ty.Type,
-) -> Bool {
+-- A hidden type that is itself a type variable, in a body that
+-- monomorphization left polymorphic, is returned like any other. It is the
+-- type the constructor was applied at, in scope wherever `known` is, so a
+-- body it is substituted into stays well typed.
+fun hiddenOf(d : DeclTable, name : String, known : Core) -> Option (Array Ty.Type) {
 	let info = match Decls.con(d, name) {
 		Some(i) -> i
-		None    -> return False
+		None    -> return None
 	}
-	if len(o.skolems) != len(info.exists) { return False }
 	let applied = match known.kind {
 		CApp(fn, _) -> Ty.prune(fn.ty)
-		_           -> return False
+		_           -> return None
 	}
 	let (declared, at) = match (info.scheme.body, applied) {
 		(TFun(want, _), TFun(got, _)) -> {
 			let skip = len(info.scheme.preds)
-			if len(got) != skip + len(want) { return False }
+			if len(got) != skip + len(want) { return None }
 			(want, Array.slice(got, skip, len(got)))
 		}
-		_ -> return False
+		_ -> return None
 	}
 	let mapping = match Classes.match_(TTuple(declared), TTuple(at)) {
 		Some(m) -> m
-		None    -> return False
+		None    -> return None
 	}
-	for var i = 0; i < len(info.exists); i = i + 1 {
-		match Map.get(mapping, info.exists[i].id) {
-			Some(t) -> Map.put(witnesses, o.skolems[i].uid, t)
-			None    -> return False
+	let out = Vec.new(len(info.exists))
+	for v in info.exists {
+		match Map.get(mapping, v.id) {
+			Some(t) -> Vec.push(out, t)
+			None    -> return None
 		}
 	}
-	True
+	Some(Vec.toArray(out))
 }
 
 fun bindParts(

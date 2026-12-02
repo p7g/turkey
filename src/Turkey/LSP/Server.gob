@@ -44,10 +44,16 @@ export (Config(..), serve)
 --- text the document has now. When the document, or a document its program
 --- reads, has changed since, the request does not wait out the pause: the
 --- document is checked at once, as it stands when the request is read, and
---- the answer comes from that check. So an answer is never about a text other
---- than the one the client asked about, and a request waits for at most one
---- check. A document whose check stopped before every module was resolved
---- has nothing to answer from, and the answer is `null`.
+--- the answer comes from that check. So an answer is about the open
+--- documents as they stand when the request is read, and never about an
+--- earlier text of one. A file that is not open is another matter: the
+--- server is not told when one changes on disk, so an answer that points
+--- into one is where the latest check read the declaration, until a change
+--- or a save in an open document has the program checked again. A request
+--- is read only once the check running when it arrives has ended, so it
+--- waits for that check, if there is one, and then for its own, if its
+--- document needs one. A document whose check stopped before every module
+--- was resolved has nothing to answer from, and the answer is `null`.
 ---
 --- **Input that is not the protocol.** A message whose header gives its
 --- length and is wrong in some other way, or whose content is not JSON, is
@@ -765,9 +771,9 @@ fun placeOf(printed : Printed, entry : String) -> (String, Option Span) = match 
 fun fileOr(file : String, entry : String) -> String = if file == "" { entry } else { file }
 
 -- The lines of the file `uri`, read once for each check or request, which
--- `texts` lasts for: an open document's from its text and any other file's
--- from disk. Only UTF-16 positions need them, and a file that cannot be read
--- converts as if it held no character above U+FFFF.
+-- `texts` lasts for and may already hold: an open document's from its text
+-- and any other file's from disk. Only UTF-16 positions need them, and a file
+-- that cannot be read converts as if it held no character above U+FFFF.
 fun linesOf(server : Server, texts : Map String Lines, uri : String) -> Lines {
 	if let Some(known) = Map.get(texts, uri) { return known }
 	let text = match server.encoding {
@@ -931,7 +937,9 @@ fun formatting(server : Server, id : JSON, params : JSON) -> Unit {
 -- -- definitions ---------------------------------------------------------------------
 
 -- Answers with where the name at a position is declared: `null` when the
--- position is on no name, or on one whose declaration is not known.
+-- position is on no name, or on one whose declaration is not known, or the
+-- document is not open. A request may be read after the `didClose` it was
+-- sent before, and an error would be shown to a user who did nothing wrong.
 --
 -- A name with one declaration is answered with it alone, and a name that
 -- means two things, as a punned field does, with both. A client that takes
@@ -953,9 +961,7 @@ fun definition(server : Server, id : JSON, params : JSON) -> Unit {
 			"'textDocument/definition' needs the document's URI and a position",
 		)
 	}
-	let Some(document) = Documents.find(server.documents, uri) else {
-		return fail(id, invalidParams, "the document '${uri}' is not open")
-	}
+	let Some(document) = Documents.find(server.documents, uri) else { return respond(id, JNull) }
 	-- A document that waits to be checked has changed, or something its
 	-- program reads has, since the check its definitions came from.
 	if Vec.contains(server.pending, uri) {
@@ -963,13 +969,12 @@ fun definition(server : Server, id : JSON, params : JSON) -> Unit {
 		check(server, document)
 	}
 	let Some(known) = Map.get(server.definitions, uri) else { return respond(id, JNull) }
+	-- The end of a line bounds a position in either encoding, so the
+	-- document's lines are needed even when no character is converted.
+	let lines = Positions.lines(document.text)
 	let texts = Map.new()
-	let (atLine, atCol) = Positions.column(
-		server.encoding,
-		linesOf(server, texts, uri),
-		line,
-		character,
-	)
+	Map.put(texts, uri, lines)
+	let (atLine, atCol) = Positions.column(server.encoding, lines, line, character)
 	let found = definitionsAt(known, atLine, atCol)
 	if len(found) == 0 { return respond(id, JNull) }
 	let targets = []

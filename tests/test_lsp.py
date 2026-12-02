@@ -1045,7 +1045,7 @@ def test_a_position_on_no_name_has_no_definition(server: Server, tmp_path: Path)
     indentation = position(in_comment["line"], 0)
     for at in [in_comment, in_string, indentation, position(1, 0), position(3, 11),
                inside(SHAPES, "fun"), inside(SHAPES, "match"),
-               # Past the end of a line, and past the end of the text.
+               # Past the end of an empty line, and past the end of the text.
                position(1, 40), position(400, 0)]:
         assert server.definition(uri, at) is None, at
     # A number and a declaration's own name mean nothing else either.
@@ -1311,9 +1311,45 @@ def test_a_document_that_does_not_parse_has_no_definitions(
     assert server.receive() == {"jsonrpc": "2.0", "id": "after", "result": None}
 
 
-def test_a_definition_request_that_names_no_open_document_is_an_error(server: Server) -> None:
+def test_a_malformed_definition_request_is_an_error(server: Server) -> None:
     server.initialize()
     for params in [None, [1, 2], {"textDocument": {"uri": "untitled:None"}},
-                   {"textDocument": {"uri": "untitled:None"}, "position": position(0, 0)},
+                   {"textDocument": {"uri": "untitled:None"}, "position": {"line": 0}},
                    {"position": position(0, 0)}]:
         assert server.request("textDocument/definition", params)["error"]["code"] == -32602
+
+
+def test_a_definition_in_a_document_that_is_not_open_is_none(server: Server) -> None:
+    server.initialize()
+    uri = "untitled:Untitled-1"
+    assert server.definition(uri, position(0, 0)) is None
+    # A request sent before the document closed and read after it.
+    server.open(uri, FIXED)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    at = inside(FIXED, "(n)")
+    assert server.definition(uri, at) is not None
+    with server.together():
+        server.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+        server.send({"jsonrpc": "2.0", "id": "late", "method": "textDocument/definition",
+                     "params": {"textDocument": {"uri": uri}, "position": at}})
+    assert server.receive() == {"jsonrpc": "2.0", "id": "late", "result": None}
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])
+@pytest.mark.parametrize("ending", ["\n", "\r\n"], ids=["lf", "crlf"])
+def test_a_position_past_the_end_of_a_line_is_at_its_end(
+        server: Server, encoding: str, ending: str) -> None:
+    server.initialize([encoding])
+    uri = "untitled:Untitled-1"
+    text = "export (same)\n\nfun same(count : Int) -> Int = count\n".replace("\n", ending)
+    server.open(uri, text)
+    assert server.diagnostics(uri)["diagnostics"] == []
+    declared = name(text, "count", 0)
+    end = name(text, "count", 1)["end"]
+    # The end of the line, the character after it, which a line that ends in
+    # CRLF has and is no part of the line, and one far past both.
+    for character in [end["character"], end["character"] + 1, 200]:
+        assert server.definition(uri, position(end["line"], character)) == {
+            "uri": uri, "range": declared}, character
+    # The same past the end of a line that ends in no name.
+    assert server.definition(uri, position(0, 200)) is None

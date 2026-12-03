@@ -12,6 +12,8 @@ export (
 	newDeclTable,
 	head,
 	registerAll,
+	declareForeign,
+	defineForeign,
 	settleKinds,
 	star,
 	toType,
@@ -63,7 +65,7 @@ import Data.Set as Set
 import Turkey.Ast (..)
 import Turkey.Deps as Deps
 import Turkey.Diag as Diag
-import Turkey.Source (Span(..))
+import Turkey.Source (Span(..), showSpan)
 import Turkey.Ssa as Ssa
 import Turkey.Types as Ty
 -- The *constructors* of the semantic type, without the name itself: in this
@@ -203,12 +205,6 @@ type DeclTable = DeclTable {
 	--- Filled in by the class table, before any signature is resolved, since a
 	--- method's type may mention a family of a class declared further down.
 	families : Map String FamilyInfo
-	--- Short name -> the qualified name that claimed it first. Two modules may
-	--- each declare a `Node`; this is what notices, so that both print qualified
-	--- rather than both printing `Node`. It is also what the
-	--- class and family namespaces are checked against, since a class name is
-	--- global and unqualified.
-	shorts : Map String String
 	--- Registration order, for anything that has to walk the table the way it
 	--- was built. A `Map` here is insertion-ordered, but the primitives and
 	--- `Prim.Array` are in it before any module is read.
@@ -258,7 +254,6 @@ fun newDeclTable() -> DeclTable {
 		constructors      = Map.new()
 		heads             = Map.new()
 		families          = Map.new()
-		shorts            = Map.new()
 		order             = Vec.new(16)
 		foreigns          = Map.new()
 		definitions       = Map.new()
@@ -282,7 +277,6 @@ fun newDeclTable() -> DeclTable {
 			kind      = KStar
 			derives   = []
 		})
-		Map.put(t.shorts, name, name)
 		Vec.push(t.order, name)
 	}
 	let rawKind = KFun(KStar, KStar)
@@ -474,14 +468,6 @@ fun registerAll(t : DeclTable, decls : Vec TypeDecl) -> Unit {
 		})
 		Map.put(t.heads, d.name, Ty.tcon(d.name, kind, Ty.noScope))
 		Vec.push(t.order, d.name)
-		match Map.get(t.shorts, short) {
-			Some(claimed) -> if claimed != d.name {
-				-- Two modules declare this short name. Neither may keep it.
-				Ty.qualify(claimed)
-				Ty.qualify(d.name)
-			}
-			None -> Map.put(t.shorts, short, d.name)
-		}
 	}
 	-- Cycles first: a constructor field or an alias body that mentions a
 	-- recursive alias would otherwise expand it for ever.
@@ -1530,6 +1516,128 @@ fun undeclared() -> VarCell =
 -- Reports a type error and returns, for a check that can skip what it was
 -- checking and carry on. Registration goes on past an error so that every
 -- declaration reports, and the generator stops once it is done.
+-- -- foreign symbols -----------------------------------------------------------------
+--
+-- A C symbol is the program's, not a module's: two modules that have nothing
+-- to do with each other still link into one executable. So what a `foreign`
+-- declaration or definition may clash with is every one the table holds,
+-- whichever module it came from, and the checks are made here, where one is
+-- added, for whoever adds it.
+
+--- Adds the `foreign` declaration `info` to `t`, and reports what it clashes
+--- with among those `t` holds: another declaration of its name, a block that
+--- names its library with another version, a declaration that takes its
+--- symbol from another library, or a definition of its symbol. Each is
+--- reported at `info`'s own site, naming the earlier one's.
+---
+--- The earlier ones are those already in `t`, in the order they were added.
+--- `reported` holds the blocks whose version is already reported, so that
+--- the rest of a block's declarations say nothing more; pass one set for the
+--- declarations of one component.
+fun declareForeign(t : DeclTable, info : ForeignInfo, reported : Set.Set String) -> Unit {
+	if Map.contains(t.foreigns, info.name) {
+		Ty.typeError("'" + info.name + "' is declared more than once", info.span)
+	}
+	checkLibrary(t, info, reported)
+	for (_, other) in Map.entries(t.definitions) {
+		if other.symbol == info.symbol { symbolClaimed(info.symbol, other, info.span) }
+	}
+	Map.put(t.foreigns, info.name, info)
+}
+
+--- Adds the `foreign` definition `info` to `t`, and reports a declaration or
+--- another definition among those `t` holds that claims its symbol, which
+--- the linker would otherwise report, later and less clearly.
+fun defineForeign(t : DeclTable, info : ForeignInfo) -> Unit {
+	for (_, other) in Map.entries(t.foreigns) {
+		if other.symbol == info.symbol { symbolClaimed(info.symbol, other, info.span) }
+	}
+	for (_, other) in Map.entries(t.definitions) {
+		if other.symbol == info.symbol { symbolClaimed(info.symbol, other, info.span) }
+	}
+	Map.put(t.definitions, info.name, info)
+}
+
+fun checkLibrary(t : DeclTable, d : ForeignInfo, reported : Set.Set String) -> Unit {
+	if let Some(library) = d.library {
+		let here = site(library.span)
+		if !Set.contains(reported, here) {
+			for (_, other) in Map.entries(t.foreigns) {
+				let Some(earlier) = other.library else { continue }
+				if earlier.name == library.name && !sameKind(earlier.kind, library.kind) {
+					Set.add(reported, here)
+					Ty.typeError(
+						"library '"
+							+ library.name
+							+ "' is declared here "
+							+ kindText(library.kind)
+							+ ", and "
+							+ kindText(earlier.kind)
+							+ " at "
+							+ site(earlier.span)
+							+ "; a program can load only one version of a library",
+						Some(library.span),
+					)
+					break
+				}
+			}
+		}
+	}
+	let from = libraryName(d.library)
+	for (_, other) in Map.entries(t.foreigns) {
+		if other.symbol == d.symbol && libraryName(other.library) != from {
+			let at = match other.span {
+				Some(s) -> " at " + site(s)
+				None    -> ""
+			}
+			Ty.typeError(
+				"'"
+					+ d.symbol
+					+ "' is declared here from "
+					+ from
+					+ ", and from "
+					+ libraryName(other.library)
+					+ at
+					+ "; a symbol can come from only one library",
+				d.span,
+			)
+			break
+		}
+	}
+}
+
+-- The library a declaration's block names, as a message names it.
+fun libraryName(library : Option ForeignLibrary) -> String = match library {
+	Some(ForeignLibrary { name, kind = WasmImports, .. }) -> "wasm module '" + name + "'"
+	Some(l)                                               -> "library '" + l.name + "'"
+	None                                                  -> "the C library"
+}
+
+fun sameKind(a : LibraryKind, b : LibraryKind) -> Bool = match (a, b) {
+	(Shared(m), Shared(n))     -> m == n
+	(WasmImports, WasmImports) -> True
+	_                          -> False
+}
+
+-- A block's version, as the version check's message gives it.
+fun kindText(kind : LibraryKind) -> String = match kind {
+	Shared(n)   -> "with version " + Int.toString(n)
+	WasmImports -> "as a wasm module"
+}
+
+fun site(s : Span) -> String = s.file + ":" + showSpan(s)
+
+fun symbolClaimed(symbol : String, other : ForeignInfo, where : Option Span) -> Unit =
+	Ty.typeError(
+		"the C symbol '"
+			+ symbol
+			+ "' is already declared or defined by '"
+			+ Ty.shortName(other.name)
+			+ "'; a C symbol can be declared or defined "
+			+ "only once",
+		where,
+	)
+
 fun report(message : String, where : Option Span) -> Unit = match where {
 	None    -> Diag.report(Diag.whole("type error", message))
 	Some(s) -> Diag.report(Diag.at("type error", message, s))

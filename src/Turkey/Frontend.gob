@@ -258,10 +258,9 @@ fun resolveSource(
 	-- against that scope would report every use of them again.
 	if Diag.stopsOnErrors() { return (None, None) }
 	Lint.begin(settings.levels)
-	let operators = Resolve.operators(loader.order, Resolve.arities(loader.order))
 	let binders = Binders.newTable()
 	if settings.recordingDefinitions { Definitions.record(binders.definitions) }
-	Resolve.declare(loader.order, binders)
+	Resolve.primitives(binders)
 	let checking = checkingBinders()
 	for group in loader.groups {
 		-- A component is resolved whole before any of it is checked or
@@ -269,8 +268,10 @@ fun resolveSource(
 		-- another does (`Modules.importUses`), which the other's resolved
 		-- tree says (`Modules.summarize`), and the modules of a component
 		-- import each other.
+		Resolve.declare(group, binders)
+		Resolve.operators(group)
 		for m in group {
-			Resolve.program(m, operators, binders)
+			Resolve.program(m, binders)
 			Modules.summarize(m)
 		}
 		for m in group {
@@ -386,9 +387,21 @@ fun checkLoaded(loaded : Loaded, file : String) -> Option Checked {
 	}
 	checked.classes = Classes.newClassTable(checked.decls)
 	let homes = methodHomes(groups, binders, checked.classes)
+	let byName = Map.new()
+	let all = []
+	for group in groups {
+		for m in group {
+			Map.put(byName, m.name, m.interface)
+			Vec.push(all, m.interface)
+		}
+	}
 	-- A component of modules is checked in one run: their bindings may use
 	-- each other, so they are inferred together.
 	for group in groups {
+		-- What a message about this component qualifies depends on the
+		-- component and what it imports, and not on which other modules the
+		-- program holds.
+		Ty.qualifyOnly(sharedShortNames(importClosure(byName, group)))
 		let programs = Vec.new(len(group))
 		let visibleByFile = Map.new()
 		for m in group {
@@ -397,6 +410,7 @@ fun checkLoaded(loaded : Loaded, file : String) -> Option Checked {
 			Vec.push(programs, (m.name, m.program))
 			Map.put(visibleByFile, m.file, visibleConstructors(m))
 		}
+		let bound = len(checked.env.defined)
 		let g = Infer.newGenerator(
 			checked.decls,
 			checked.env,
@@ -431,13 +445,75 @@ fun checkLoaded(loaded : Loaded, file : String) -> Option Checked {
 		if Diag.stopsOnErrors() { return None }
 		Evidence.run(checked.classes, solver.uses, g.instanceChecks)
 		for item in Infer.evaluationOrder(g, items) { Vec.push(checked.ordered, item) }
+		let sealed = isSealed(checked.env, bound)
+		for m in group { m.interface.sealed = sealed }
 		if Diag.stopsOnErrors() { return None }
 	}
+	-- From here a message is about the program.
+	Ty.qualifyOnly(sharedShortNames(all))
 	if checkingBinders() { Binders.checkInferred(binders, file) }
 	checkMain(entry, checked.env, checked.classes)
 	if Diag.stopsOnErrors() { return None }
 	Diag.stopCollecting()
 	Some(checked)
+}
+
+-- Returns whether every binding defined in `env` after its first `bound`
+-- definitions has a settled scheme (`Ty.settled`): whether the component
+-- that defined them left nothing for a later one to decide.
+fun isSealed(env : Constraints.Env, bound : Int) -> Bool {
+	for var i = bound; i < len(env.defined); i = i + 1 {
+		if let Some(binding) = Constraints.lookup_(env, env.defined[i]) {
+			if !Ty.settled(binding.scheme) { return False }
+		}
+	}
+	True
+}
+
+-- The modules of the component `group` and every module they import,
+-- directly or through another, each once. `byName` is every module of the
+-- program.
+fun importClosure(
+	byName : Map String Modules.Interface,
+	group : Vec Modules.Module,
+) -> Vec Modules.Interface {
+	let seen = Set.new()
+	let out = []
+	-- Desugaring may write the constructors of this module's type into any
+	-- module, which no import says.
+	let pending = [Prelude.flowModule]
+	for m in group { Vec.push(pending, m.name) }
+	while let Some(name) = Vec.pop(pending) {
+		if Set.contains(seen, name) { continue }
+		Set.add(seen, name)
+		let Some(m) = Map.get(byName, name) else { continue }
+		Vec.push(out, m)
+		for next in Map.values(m.imported) { Vec.push(pending, next) }
+	}
+	out
+}
+
+-- The types of `modules`, by internal name, that share their short name
+-- with another of them or with a primitive type, and those primitives. A
+-- message that named two such types by their short names would not say
+-- which is which, so each prints qualified.
+fun sharedShortNames(modules : Vec Modules.Interface) -> Vec String {
+	let first : Map String String = Map.new()
+	let out = []
+	for name in Ty.primitives() { Map.put(first, name, name) }
+	for m in modules {
+		for t in m.types {
+			let short = Ty.shortName(t)
+			match Map.get(first, short) {
+				Some(claimed) -> if claimed != t {
+					Vec.push(out, claimed)
+					Vec.push(out, t)
+				}
+				None -> Map.put(first, short, t)
+			}
+		}
+	}
+	out
 }
 
 --- Returns every finding of the checks on `checked`, the syntactic checks'

@@ -8,7 +8,9 @@
 -- `-o`, or without it to the working directory, named after the entry file
 -- (`openSink`). `doc` checks the modules it is given and writes what each
 -- exports as JSON (`Turkey.Doc`), or with `--html DIR` as a website
--- (`Turkey.DocSite`). `format` rewrites the files it is given in the one style
+-- (`Turkey.DocSite`). `run` builds the program, or the one on standard input,
+-- to the user's cache and replaces this process with it (`runProgram`).
+-- `format` rewrites the files it is given in the one style
 -- (`Turkey.Format`), or under `--check` names the files it would change and
 -- writes nothing. `check` and `build` each
 -- take `--dump STAGE,...` to print what a stage produced, which is how a pass
@@ -116,6 +118,7 @@ import Turkey.Ast (
 	unparsed,
 )
 import Turkey.JSON as ScriptJSON
+import Hash.SHA256 as SHA256
 import JSON (JSON(..))
 import Turkey.Libraries as Libraries
 import Turkey.LSP.Server as Server
@@ -322,9 +325,14 @@ fun drive() -> Unit {
 
 fun run() {
 	let p = Args.parser(Env.args())
+	var running = False
 	let building = match Args.next(p) {
-		Right(Some(Value("check")))     -> False
-		Right(Some(Value("build")))     -> True
+		Right(Some(Value("check"))) -> False
+		Right(Some(Value("build"))) -> True
+		Right(Some(Value("run"))) -> {
+			running = True
+			True
+		}
 		Right(Some(Value("doc")))       -> return doc(p)
 		Right(Some(Value("format")))    -> return format(p)
 		Right(Some(Value("highlight"))) -> return highlight(p)
@@ -333,7 +341,7 @@ fun run() {
 			"unknown command '"
 				+ other
 				+ "'; the commands are 'check', "
-				+ "'build', 'doc', 'format', 'highlight' and 'lsp'",
+				+ "'build', 'run', 'doc', 'format', 'highlight' and 'lsp'",
 		)
 		_ -> usage()
 	}
@@ -351,6 +359,7 @@ fun run() {
 	var fixing = False
 	let dumps = Set.new()
 	let paths = []
+	var programArgs = None
 	loop {
 		match Args.next(p) {
 			Left(message) -> die(message)
@@ -408,12 +417,26 @@ fun run() {
 					Some(b) -> { build = b }
 					None    -> die(Args.unexpected(arg))
 				}
-				Value(path) -> Vec.push(paths, path)
-				Short(_)    -> die(Args.unexpected(arg))
+				Value(path) -> {
+					Vec.push(paths, path)
+					-- Every argument after the program's file is the
+					-- program's own, whatever it looks like.
+					if running {
+						programArgs = match Args.rest(p) {
+							Left(message) -> die(message)
+							Right(rest)   -> Some(rest)
+						}
+						break
+					}
+				}
+				Short(_) -> die(Args.unexpected(arg))
 			}
 		}
 	}
 	if len(paths) == 0 { usage() }
+	if running {
+		refuseForRun(output, format, fixing, typesFormat, len(Set.elements(dumps)) > 0, target)
+	}
 	if fixing && building {
 		die("'turkey build' does not fix; use 'turkey check --fix'")
 	}
@@ -435,6 +458,9 @@ fun run() {
 		recordingDefinitions = False
 		documenting          = False
 	}
+	if let Some(args) = programArgs {
+		return runProgram(settings, paths[0], args)
+	}
 	let sink = if building {
 		Some(openSink(settings, output, format, paths, len(Set.elements(dumps)) > 0))
 	} else {
@@ -452,7 +478,11 @@ fun run() {
 	let listing = Encode.newListing()
 	for path in paths {
 		Diag.compiling(path)
-		if fixing { fix(settings, path) } else { compile(settings, b, path, dumps, listing, sink) }
+		if fixing {
+			fix(settings, path)
+		} else {
+			compile(settings, b, readOrDie(path), dumps, listing, sink)
+		}
 		-- A stopped compile has printed all it will, and the next file is not
 		-- compiled.
 		if Diag.stopped() { return }
@@ -460,6 +490,131 @@ fun run() {
 	write(String.build(b))
 	if let Some(Sink { to = ToAssembly(pending), .. }) = sink { finishAssembly(pending) }
 }
+
+-- Refuses what `turkey run` cannot do. It writes one executable, to the
+-- cache (`runExecutable`), for this machine, and then runs it, so there is
+-- no output to name, no other format or target to write, and nothing to fix
+-- or list.
+fun refuseForRun(
+	output : Option String,
+	format : Format,
+	fixing : Bool,
+	typesFormat : Option TypesFormat,
+	dumping : Bool,
+	target : Target.Target,
+) -> Unit {
+	if let Some(_) = output {
+		die("'turkey run' takes no -o; use 'turkey build -o PATH' to keep the executable")
+	}
+	if let Assembly = format { die("'turkey run' takes no -S; use 'turkey build -S'") }
+	if fixing { die("'turkey run' does not fix; use 'turkey check --fix'") }
+	if let Some(_) = typesFormat { die("only 'turkey check' takes --types") }
+	if dumping { die("'turkey run' takes no --dump; use 'turkey build --dump'") }
+	if target.spelling != Target.host().spelling {
+		die(
+			"'turkey run' runs the program on this machine, which is '"
+				+ Target.host().spelling
+				+ "'; use 'turkey build --target "
+				+ target.spelling
+				+ "' to build for another",
+		)
+	}
+}
+
+-- `turkey run [OPTIONS] FILE [ARG...]`: compiles the program in `path`, or the
+-- text on standard input when `path` is `-`, writes its executable to the
+-- cache, and replaces this process with it, given `args`. From then on the
+-- process is the program's: its exit status, its signals, its standard
+-- streams and its terminal. A program that does not compile ends this
+-- process as `build` would.
+fun runProgram(settings : Settings, path : String, args : Array String) -> Unit {
+	let source = if path == "-" { standardInput() } else { readOrDie(path) }
+	let (executable, name) = runExecutable(path, source, len(args))
+	Diag.compiling(source.name)
+	let sink = Sink {
+		to     = opened(executable, executable, Executable)
+		format = Executable
+		name   = name
+	}
+	compile(settings, String.builder(), source, Set.new(), Encode.newListing(), Some(sink))
+	if Diag.stopped() { return }
+	match Platform.os {
+		Wasi           -> die("'turkey run' cannot start a program on wasm32-wasi")
+		Darwin | Linux -> die(Children.replaceWith(executable, args))
+	}
+}
+
+-- The program on standard input, named `<stdin>` in what is reported about it.
+-- Its imports are looked for in the working directory, as for a file there.
+fun standardInput() -> Source {
+	let bytes = match IO.readAll(IO.stdin()) {
+		Right(b) -> b
+		Left(e)  -> die("cannot read standard input: " + message(e))
+	}
+	match String.fromBytes(bytes) {
+		Some(text) -> Source { name = "<stdin>", text = text }
+		None       -> die("standard input is not valid UTF-8")
+	}
+}
+
+-- Where `turkey run` writes the executable for `source`, read from `path`,
+-- and the name it is built under: `turkey/run/KEY/NAME` in the user's cache
+-- directory, which is made if it is missing. NAME is the entry file's name
+-- without its extension, or `main` for standard input, so that the
+-- program's `argv[0]` ends in it. `programArgs` is how many arguments at the
+-- end of the command line are the program's.
+--
+-- KEY is a SHA-256 of everything that decides what is built: the command
+-- line up to the program's file, and the file's resolved path, or for
+-- standard input the working directory, where its imports are looked for,
+-- and the text. So a run overwrites the executable an earlier run of the same
+-- build left, and the cache holds one executable per file and set of flags.
+-- Two runs of one KEY at once may each start the executable the other
+-- wrote, which is the same program unless the file changed between them.
+-- Keying standard input by its text keeps two programs piped in at once
+-- apart, at the cost of an executable for every program piped in.
+fun runExecutable(path : String, source : Source, programArgs : Int) -> (String, String) {
+	let all = Env.args()
+	let flags = Array.slice(all, 0, len(all) - programArgs - 1)
+	let identity = if path == "-" {
+		let here = Option.unwrapOr(Env.currentDirectory(), ".")
+		"stdin\0" + here + "\0" + source.text
+	} else {
+		match Env.resolvedPath(path) {
+			Some(resolved) -> "file\0" + resolved
+			None           -> die("cannot find the absolute path of '" + path + "'")
+		}
+	}
+	let key = SHA256.ofText(String.join(flags, "\0") + "\0" + identity)
+	let directory = cacheDirectory() + "/turkey/run/" + key
+	if let Left(e) = File.createDirAll(directory) {
+		die("cannot make '" + directory + "': " + Error.describe(e))
+	}
+	let base = baseName(path)
+	let name = match String.rsplitOnce(base, ".") {
+		Some((stem, _)) -> stem
+		None            -> base
+	}
+	-- Standard input has no name, and neither has a file named `.gob`.
+	let name = if path == "-" || name == "" { "main" } else { name }
+	(directory + "/" + name, name)
+}
+
+-- The user's cache directory: `$XDG_CACHE_HOME`, or else `$HOME/.cache`, as
+-- the XDG Base Directory Specification says. It also says a relative
+-- `$XDG_CACHE_HOME` is to be ignored.
+fun cacheDirectory() -> String {
+	if let Some(cache) = Env.get("XDG_CACHE_HOME") {
+		if String.startsWith(cache, "/") { return cache }
+	}
+	match Env.get("HOME") {
+		Some(home) -> if home == "" { noCache() } else { home + "/.cache" }
+		None       -> noCache()
+	}
+}
+
+fun noCache() -> a =
+	die("cannot find a cache directory for 'turkey run'; set HOME or XDG_CACHE_HOME")
 
 fun valueOf(p : Args.Parser) -> String = match Args.value(p) {
 	Left(message) -> die(message)
@@ -1172,11 +1327,12 @@ fun finishAssembly(pending : Pending) -> Unit {
 fun compile(
 	settings : Settings,
 	b : String.Builder,
-	path : String,
+	source : Source,
 	dumps : Set.Set String,
 	listing : Encode.Listing,
 	sink : Option Sink,
 ) -> Unit {
+	let path = source.name
 	let wants = Set.contains(dumps, _)
 	var reach = position(checkedThrough)
 	for stage in Set.elements(dumps) {
@@ -1190,7 +1346,7 @@ fun compile(
 	var at = Stopwatch.start()
 	-- Only this load records definitions: the dumps above discard theirs.
 	let checking = if wants("definitions") { withDefinitions(settings) } else { settings }
-	let Some((checked, entry, groups)) = checkFile(checking, readOrDie(path)) else { return }
+	let Some((checked, entry, groups)) = checkFile(checking, source) else { return }
 	at = lap(settings, "check", at)
 	if wants("types") { dumpTypes(b, checked, entry) }
 	if wants("definitions") { dumpDefinitions(b, checked, groups) }
@@ -1670,9 +1826,13 @@ fun loaderFor(settings : Settings, source : Source) -> (Modules.Loader, Bool) {
 -- it in a Turkey checkout. Any other program in the checkout, such as the
 -- tests under `tests/`, has the library as a dependency, so nothing is
 -- reported inside it.
+--
+-- Only the entry's directory is resolved, as for the module the entry is
+-- loaded as: an entry is where it was found, whatever its file links to, and
+-- standard input, which is no file, is in the working directory.
 fun buildsLibrary(entry : String, library : String) -> Bool {
 	let root = realPath(library)
-	let real = realPath(entry)
+	let real = realPath(directoryOf(entry)) + "/"
 	String.startsWith(real, root + "/") || String.startsWith(real, parentOf(root) + "/src/")
 }
 
@@ -3339,6 +3499,8 @@ fun usage() -> a =
 			+ "       turkey lsp\n"
 			+ "       turkey build [OPTIONS] [-o PATH] [-S] [-g] [--debug=lines|full]\n"
 			+ "                    FILE...\n"
+			+ "       turkey run [OPTIONS] [-g] [--debug=lines|full] FILE [ARG...]\n"
+			+ "       turkey run [OPTIONS] [-g] [--debug=lines|full] - [ARG...]\n"
 			+ "options: --target TARGET  --dump STAGE,...  --timings  --gc-verify"
 			+ "  --gc-stats  --export-runtime\n"
 			+ "         --allow CHECK,...  --warn CHECK,...  --deny CHECK,...  --deny-warnings\n"

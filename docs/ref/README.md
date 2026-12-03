@@ -103,6 +103,10 @@ turkey build hello.gob
 ./hello
 ```
 
+`turkey run hello.gob` does both at once: it builds the program and runs it,
+giving it every argument after the file. With `-` in place of the file it
+reads the program from standard input.
+
 The executable is signed on a Mac, and on Linux it runs on glibc 2.34 or
 later. It loads the shared libraries the program calls into, as
 [Foreign functions](declarations.md#foreign-functions) describes. `-o PATH`

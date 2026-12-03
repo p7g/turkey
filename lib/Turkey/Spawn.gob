@@ -1,4 +1,4 @@
-export (Started(..), start, killGroup)
+export (Started(..), start, exec, killGroup)
 
 --- Starting a program with its standard output and error on pipes the caller
 --- reads, through `posix_spawn`.
@@ -32,6 +32,7 @@ export (Started(..), start, killGroup)
 --- handler to the default, `Signal`'s among them, and the runtime blocks no
 --- signal and ignores none.
 
+import System.Env as Env
 import Turkey.IO as IO
 import Turkey.Libc as Libc
 import Turkey.Os as Os
@@ -158,6 +159,101 @@ fun start(
 		return Left(-failure)
 	}
 	Right(Started { pid = child, stdout = outRead, stderr = errRead })
+}
+
+--- Replace this process with `argv[0]`, searched for on `PATH` if it has no
+--- slash, given `argv`, in `directory` if given, and with the environment
+--- `start` would give a child. Every descriptor open without close-on-exec,
+--- standard input, output and error among them, is the program's.
+---
+--- Returns only if no program replaced this one: the negated `errno` of the
+--- change of directory, or of the last attempt to start the program. The
+--- working directory is then as it was before the call.
+fun exec(
+	argv : Array String,
+	directory : Option String,
+	environment : Array (String, String),
+) -> Int {
+	if len(argv) == 0 || argv[0] == "" { return -Sys.enoent }
+	let blocks = []
+	let failure = execWith(argv, directory, environment, blocks)
+	for block in blocks { Os.free(block) }
+	failure
+}
+
+-- `exec`, with every block it allocates added to `blocks`.
+fun execWith(
+	argv : Array String,
+	directory : Option String,
+	environment : Array (String, String),
+	blocks : Vec Ptr,
+) -> Int {
+	let argvBlock = pointers(Array.map(argv, fun(a) = cString(a, blocks)), blocks)
+	let envBlock = pointers(environmentWith(environment, blocks), blocks)
+	let candidates = Vec.map(programPaths(argv[0]), fun(path) = cString(path, blocks))
+	if Ptr.isNull(argvBlock) || Ptr.isNull(envBlock) || Iter.any(candidates, Ptr.isNull) {
+		return -Sys.enomem
+	}
+	-- Change directory last, once nothing but the `execve` itself can fail,
+	-- so that a failure has as little as possible to undo. The descriptor of
+	-- the directory left is close-on-exec, so the program does not inherit
+	-- it.
+	let back = match directory {
+		None -> -1
+		Some(d) -> {
+			let target = cString(d, blocks)
+			if Ptr.isNull(target) { return -Sys.enomem }
+			let here = cString(".", blocks)
+			if Ptr.isNull(here) { return -Sys.enomem }
+			let flags = Sys.readOnly | Sys.directoryOnly() | Sys.closeOnExec()
+			let opened = Sys.cResult(Os.open(here, flags, 0))
+			if opened < 0 { return opened }
+			let moved = Sys.cResult(Libc.chdir(target))
+			if moved < 0 {
+				let _ = IO.close(opened)
+				return moved
+			}
+			opened
+		}
+	}
+	let failure = attempt(candidates, argvBlock, envBlock)
+	if back >= 0 {
+		let _ = Libc.fchdir(back)
+		let _ = IO.close(back)
+	}
+	failure
+}
+
+-- `execve` each of `candidates` in turn, as `execvp` does: a program missing
+-- from one directory, or not allowed to run from it, is looked for in the
+-- next, and any other failure ends the search. The negated `errno` that
+-- describes the search: `EACCES` if a candidate was found but refused and no
+-- other failure ended the search, or else the last failure.
+fun attempt(candidates : Vec Ptr, argv : Ptr, envp : Ptr) -> Int {
+	var denied = False
+	var last = -Sys.enoent
+	for candidate in candidates {
+		last = Sys.cResult(Libc.execve(candidate, argv, envp))
+		if last == -Sys.eacces {
+			denied = True
+		} else if last != -Sys.enoent && last != -Sys.enotdir {
+			return last
+		}
+	}
+	if denied { -Sys.eacces } else { last }
+}
+
+-- The paths to try for `program`, in order: itself if it has a slash, or else
+-- it under each directory on `PATH`, an empty entry meaning the working
+-- directory. With no `PATH`, the directories are the system's own, as for
+-- `posix_spawnp`.
+fun programPaths(program : String) -> Vec String {
+	if String.contains(program, "/") { return [program] }
+	let search = Option.unwrapOr(Env.get("PATH"), "/usr/bin:/bin")
+	Vec.map(
+		String.split(search, ":"),
+		fun(directory) = if directory == "" { program } else { directory + "/" + program },
+	)
 }
 
 --- Kill the process group `pid` leads, which is every process the child

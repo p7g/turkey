@@ -94,7 +94,7 @@ names the library instead. The working directory is never searched, so a
 `lib/` in your own project cannot stand in for it. Rebuilding updates what
 `turkey` runs; after moving the checkout, run `install.sh` again.
 
-Besides `doc` ("Library documentation" below), the compiler has two commands.
+Besides `doc` ("Library documentation" below), the compiler has three commands.
 `build` writes the program as an executable that runs as it is, with no
 assembler and no linker. Without `-o`, it goes to the working directory, named
 after the entry file without its extension; `-o PATH` names it, and `-o -`
@@ -127,6 +127,16 @@ Homebrew's (`brew install openssl@3`), since the system's own
 `/usr/lib/libcrypto.dylib` ends any process that loads it. The tests find it
 the same way, or under `$TURKEY_OPENSSL` if it is set, and
 make their certificates with that installation's `openssl`.
+
+`run` builds the program and runs it, as `build` and then the executable
+would: `build/stages/turkey run rectangles.gob ARG...` hands every argument
+after the file to the program, whatever it looks like, and the program's exit
+status is `run`'s. `-` in place of the file reads the program from standard
+input, with its imports looked for in the working directory. The executable
+goes to `turkey/run/` in `$XDG_CACHE_HOME`, or `~/.cache` if that is unset,
+one for each file and set of flags, and one for each program read from
+standard input; `run` then becomes the program, so nothing is left running to
+remove it. `run` takes `build`'s options but `-o`, `-S` and `--target`.
 
 `check` compiles as far as the last stage that can reject a program and
 writes nothing. Either command takes `--dump STAGE,...` to print what a stage

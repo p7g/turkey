@@ -24,6 +24,8 @@ export (
 	Mapper(..),
 	mapKind,
 	letSpine,
+	rebuildLets,
+	relet,
 	bindValue,
 	altBody,
 	namesOf,
@@ -647,10 +649,58 @@ fun letSpine(e : Core, each : fun(Core, Ty.Type, Core) -> Unit) -> Core {
 	at
 }
 
+--- Returns the `let` chain starting at `e` rebuilt. Calls `each` with every
+--- `let` in the chain, outermost first, and with its bound type and value, and
+--- `rest` with the first body that is not a `let`; then applies the function
+--- each call of `each` returned to the rebuilt body of its `let`, innermost
+--- first. Takes constant stack space whatever the length of the chain.
+fun rebuildLets(
+	e : Core,
+	each : fun(Core, Ty.Type, Core) -> fun(Core) -> Core,
+	rest : fun(Core) -> Core,
+) -> Core {
+	-- `each` does the work a recursive rebuild does before it reaches the
+	-- body, such as mapping the value, and returns what it does after.
+	let builds = []
+	var at = e
+	while let CLet(_, _, bound, value, body, _) = at.kind {
+		Vec.push(builds, each(at, bound, value))
+		at = body
+	}
+	var out = rest(at)
+	while let Some(build) = Vec.pop(builds) { out = build(out) }
+	out
+}
+
+--- Returns the `let` `l` with its node type, bound type, value and body
+--- replaced, and its name, binder and generalized variables kept. Returns `l`
+--- unchanged if it is not a `let`.
+fun relet(l : Core, ty : Ty.Type, bound : Ty.Type, value : Core, body : Core) -> Core =
+	match l.kind {
+		CLet(name, id, _, _, _, binders) -> mkCore(
+			ty,
+			l.span,
+			CLet(name, id, bound, value, body, binders),
+		)
+		_ -> l
+	}
+
 --- Returns whether a variable in `e` refers to the binder `id`, stopping at the
 --- first that does. A binder id is bound at most once in a program, so every
 --- such variable is one the binder scopes over, and none is shadowed.
-fun mentions(e : Core, id : Int) -> Bool = match e.kind {
+fun mentions(whole : Core, id : Int) -> Bool {
+	-- Along a `let` chain in a loop, as `letSpine` does, so that a long
+	-- function costs no stack.
+	var e = whole
+	while let CLet(_, _, _, value, body, _) = e.kind {
+		if mentions(value, id) { return True }
+		e = body
+	}
+	mentionsAt(e, id)
+}
+
+-- Whether `e`, which is not a `let`, mentions `id`.
+fun mentionsAt(e : Core, id : Int) -> Bool = match e.kind {
 	CVar(r)                              -> r == ById(id)
 	CLit(_) | CUnit | CCon(_) | CPrim(_) -> False
 	CTuple(elems)                        -> anyMentions(elems, id)
@@ -663,7 +713,7 @@ fun mentions(e : Core, id : Int) -> Bool = match e.kind {
 	CApp(fn, args)                       -> mentions(fn, id) || anyMentions(args, id)
 	CTyLam(_, body)                      -> mentions(body, id)
 	CTyApp(fn, _)                        -> mentions(fn, id)
-	CLet(_, _, _, value, body, _)        -> mentions(value, id) || mentions(body, id)
+	CLet(_, _, _, _, _, _)               -> mentions(e, id)
 	CLetRec(binds, body) -> {
 		for b in binds { if mentions(bindValue(b), id) { return True } }
 		mentions(body, id)
@@ -704,7 +754,12 @@ type Refs = Refs {
 	seen : Set.Set Ref
 }
 
-fun referencesInto(e : Core, r : Refs) -> Unit = match e.kind {
+fun referencesInto(whole : Core, r : Refs) -> Unit {
+	let e = letSpine(whole, fun(_, _, value) = referencesInto(value, r))
+	referencesAt(e, r)
+}
+
+fun referencesAt(e : Core, r : Refs) -> Unit = match e.kind {
 	CVar(ref) -> if !Set.contains(r.seen, ref) {
 		Set.add(r.seen, ref)
 		Vec.push(r.out, ref)
@@ -724,12 +779,9 @@ fun referencesInto(e : Core, r : Refs) -> Unit = match e.kind {
 		referencesInto(fn, r)
 		for a in args { referencesInto(a, r) }
 	}
-	CTyLam(_, body) -> referencesInto(body, r)
-	CTyApp(fn, _)   -> referencesInto(fn, r)
-	CLet(_, _, _, value, body, _) -> {
-		referencesInto(value, r)
-		referencesInto(body, r)
-	}
+	CTyLam(_, body)        -> referencesInto(body, r)
+	CTyApp(fn, _)          -> referencesInto(fn, r)
+	CLet(_, _, _, _, _, _) -> referencesInto(e, r)
 	CLetRec(binds, body) -> {
 		for b in binds { referencesInto(bindValue(b), r) }
 		referencesInto(body, r)
@@ -789,7 +841,12 @@ fun namesOf(e : Core) -> Set.Set String {
 	out
 }
 
-fun namesInto(e : Core, out : Set.Set String) -> Unit = match e.kind {
+fun namesInto(whole : Core, out : Set.Set String) -> Unit {
+	let e = letSpine(whole, fun(_, _, value) = namesInto(value, out))
+	namesAt(e, out)
+}
+
+fun namesAt(e : Core, out : Set.Set String) -> Unit = match e.kind {
 	CVar(BySpelling(name)) -> Set.add(out, name)
 	CVar(ById(_))          -> {}
 	CLit(_)                -> {}
@@ -813,12 +870,9 @@ fun namesInto(e : Core, out : Set.Set String) -> Unit = match e.kind {
 			Set.add(out, codeAddressName(symbol))
 		}
 	}
-	CTyLam(_, body) -> namesInto(body, out)
-	CTyApp(fn, _)   -> namesInto(fn, out)
-	CLet(_, _, _, value, body, _) -> {
-		namesInto(value, out)
-		namesInto(body, out)
-	}
+	CTyLam(_, body)        -> namesInto(body, out)
+	CTyApp(fn, _)          -> namesInto(fn, out)
+	CLet(_, _, _, _, _, _) -> namesInto(e, out)
 	CLetRec(binds, body) -> {
 		for b in binds { namesInto(bindValue(b), out) }
 		namesInto(body, out)
@@ -963,6 +1017,30 @@ fun generatedParts(name : String) -> Option (String, String) {
 
 fun pad(indent : Int) -> String = String.repeat("  ", indent)
 
+-- A `let` chain starting at `e`, one `let` after another at `indent`, then
+-- the first body that is not a `let`. A loop, so that a long function costs
+-- no stack.
+fun showLets(e : Core, indent : Int, n : Namer, a : Aliases) -> String {
+	let p = pad(indent)
+	let out = []
+	var at = e
+	while let CLet(name, id, bound, value, body, binders) = at.kind {
+		let forall = if len(binders) == 0 {
+			""
+		} else {
+			" forall " + String.join(Array.map(binders, \Ty.showAt(TVar(_), n, 0)), " ") + "."
+		}
+		Vec.push(
+			out,
+			p + "let " + alias(a, name, id) + " :" + forall + " " + Ty.showAt(bound, n, 0) + " =",
+		)
+		Vec.push(out, showExpr(value, indent + 1, n, a))
+		at = body
+	}
+	Vec.push(out, showExpr(at, indent, n, a))
+	String.join(out, "\n")
+}
+
 --- A readable rendering, for the `core` dump and for tests.
 ---
 --- Types are shown where they are decided -- at a binder, at a type application
@@ -970,6 +1048,7 @@ fun pad(indent : Int) -> String = String.repeat("  ", indent)
 --- The checker reads the tree, not this.
 fun showExpr(e : Core, indent : Int, n : Namer, a : Aliases) -> String {
 	let p = pad(indent)
+	if let CLet(_, _, _, _, _, _) = e.kind { return showLets(e, indent, n, a) }
 	match e.kind {
 		CLit(l)       -> p + showLit(l)
 		CUnit         -> p + "()"
@@ -1019,24 +1098,7 @@ fun showExpr(e : Core, indent : Int, n : Namer, a : Aliases) -> String {
 			let as_ = Array.map(args, Ty.showAt(_, n, 0))
 			p + flat(fn, n, a) + "[" + String.join(as_, ", ") + "]"
 		}
-		CLet(name, id, bound, value, body, binders) -> {
-			let forall = if len(binders) == 0 {
-				""
-			} else {
-				" forall " + String.join(Array.map(binders, \Ty.showAt(TVar(_), n, 0)), " ") + "."
-			}
-			p
-				+ "let "
-				+ alias(a, name, id)
-				+ " :"
-				+ forall
-				+ " "
-				+ Ty.showAt(bound, n, 0)
-				+ " =\n"
-				+ showExpr(value, indent + 1, n, a)
-				+ "\n"
-				+ showExpr(body, indent, n, a)
-		}
+		CLet(_, _, _, _, _, _) -> showLets(e, indent, n, a)
 		CLetRec(binds, body) -> {
 			let out = Vec.new(len(binds) * 2 + 2)
 			Vec.push(out, p + "letrec")

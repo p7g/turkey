@@ -1071,7 +1071,18 @@ fun markDiverging(program : CProgram, sigs : Map String Signature) -> Unit {
 -- Whether evaluating `e` always ends in a panic. Conservative in the
 -- direction of answering false, which costs a block left reachable rather
 -- than a caller cut short.
-fun neverReturns(sigs : Map String Signature, e : Core) -> Bool = match e.kind {
+fun neverReturns(sigs : Map String Signature, whole : Core) -> Bool {
+	-- Along a `let` chain in a loop, so that a long function costs no stack.
+	var e = whole
+	while let CLet(_, _, _, value, body, _) = e.kind {
+		if neverReturns(sigs, value) { return True }
+		e = body
+	}
+	neverReturnsAt(sigs, e)
+}
+
+-- `neverReturns` of a node that is not a `let`.
+fun neverReturnsAt(sigs : Map String Signature, e : Core) -> Bool = match e.kind {
 	CApp(fn, args)                -> divergingCall(sigs, e, fn, args)
 	CLet(_, _, _, value, body, _) -> neverReturns(sigs, value) || neverReturns(sigs, body)
 	CJoin(_, _, _, _, rest, _)    -> neverReturns(sigs, rest)
@@ -1486,13 +1497,33 @@ fun localPosition(l : Lower, e : Core, index : Int) -> Option (Int, Rep) =
 
 -- Lower `e`, sending its value to `dest`, with the builder's source position
 -- on it for the duration, as `value` has.
-fun lower(l : Lower, e : Core, dest : Dest) -> Unit {
+fun lower(l : Lower, whole : Core, dest : Dest) -> Unit {
 	let outer = L.place(l.b)
+	-- Along a `let` chain in a loop, so that a long function costs no stack:
+	-- each `let` binds its local as `lowerHere` would, and the body after it
+	-- goes to the same destination.
+	var e = whole
+	while let CLet(name, id, ty, bound, body, _) = e.kind {
+		if Option.isSome(l.stopped) { break }
+		if let Some(_) = e.span {
+			L.setSpan(l.b, e.span)
+		}
+		bindLet(l, name, id, ty, bound)
+		e = body
+	}
 	if let Some(_) = e.span {
 		L.setSpan(l.b, e.span)
 	}
 	lowerHere(l, e, dest)
 	L.setPlace(l.b, outer)
+}
+
+-- Binds the local a `let` names to its lowered value.
+fun bindLet(l : Lower, name : String, id : Int, ty : Ty.Type, bound : Core) -> Unit {
+	let local = idOf(name, id)
+	let v = localBinding(l, local, bound)
+	Map.put(l.env, local, v)
+	named(l, name, ty, L.here(l.b), False, v)
 }
 
 fun lowerHere(l : Lower, e : Core, dest : Dest) -> Unit {
@@ -1516,10 +1547,7 @@ fun lowerHere(l : Lower, e : Core, dest : Dest) -> Unit {
 			}
 		}
 		CLet(name, id, ty, bound, body, _) -> {
-			let local = idOf(name, id)
-			let v = localBinding(l, local, bound)
-			Map.put(l.env, local, v)
-			named(l, name, ty, L.here(l.b), False, v)
+			bindLet(l, name, id, ty, bound)
 			lower(l, body, dest)
 		}
 		-- A join is a block, and a jump to it is a jump. This is the case the
@@ -2454,13 +2482,28 @@ fun retagged(l : Lower, v : Value, want : Rep) -> Value =
 -- duration, so an allocation this node lowers to is recorded against the
 -- construct that asked for it (`Func.origins`). A node with no span of its own
 -- -- one the compiler made -- keeps its parent's.
-fun value(l : Lower, e : Core) -> Value {
+fun value(l : Lower, whole : Core) -> Value {
 	let outer = L.place(l.b)
+	-- Along a `let` chain in a loop, so that a long function costs no stack:
+	-- each `let` binds its local as `valueHere` would, and on the way back up
+	-- the body's value is adopted at each `let`'s layout, innermost first.
+	let entered = []
+	var e = whole
+	while let CLet(name, id, ty, bound, body, _) = e.kind {
+		if Option.isSome(l.stopped) { break }
+		if let Some(_) = e.span {
+			L.setSpan(l.b, e.span)
+		}
+		Vec.push(entered, (e.ty, heldOf(l, e.ty)))
+		bindLet(l, name, id, ty, bound)
+		e = body
+	}
 	if let Some(_) = e.span {
 		L.setSpan(l.b, e.span)
 	}
 	let held = if Option.isSome(l.stopped) { Ssa.Layout { slots = [] } } else { heldOf(l, e.ty) }
-	let v = adopted(l, e.ty, held, valueHere(l, e, held))
+	var v = adopted(l, e.ty, held, valueHere(l, e, held))
+	while let Some((ty, outerHeld)) = Vec.pop(entered) { v = adopted(l, ty, outerHeld, v) }
 	L.setPlace(l.b, outer)
 	v
 }
@@ -2603,10 +2646,7 @@ fun valueHere(l : Lower, e : Core, held : Ssa.Layout) -> Value {
 		-- One path in and one out, so no block is needed for its value, and
 		-- a value of several slots keeps the form its body gave it.
 		CLet(name, id, ty, bound, body, _) -> {
-			let local = idOf(name, id)
-			let v = localBinding(l, local, bound)
-			Map.put(l.env, local, v)
-			named(l, name, ty, L.here(l.b), False, v)
+			bindLet(l, name, id, ty, bound)
 			value(l, body)
 		}
 		CJoin(_, _, _, _, _, _) -> control(l, e, held)

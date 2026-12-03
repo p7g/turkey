@@ -344,3 +344,68 @@ fun main() {
     assert result.code == 0, result.stderr
     *listed, held, _ = result.stdout.split("\n")
     assert int(held) > 8 and held not in listed
+
+
+@WORKERS
+def test_exec_replaces_the_program_after_writing_out_what_it_printed(workers, tmp_path):
+    (tmp_path / "sub").mkdir()
+    # Standard output is a pipe here, so "before" is still in the buffer when
+    # `exec` is called, and is lost unless `exec` writes it out first.
+    result = run(HEADER + """
+import System.Task as Task
+
+fun main() {
+    print("before")
+    let cmd = Process.withEnvironment(
+        Process.inDirectory(sh("pwd; echo $TURKEY_PROCESS_A; read line; echo got $line; exit 7"), "sub"),
+        "TURKEY_PROCESS_A", "one")
+    -- From a task, whose worker is not the program's first thread.
+    let e = Task.runScope(do {
+        let t = Task.spawn(fun() = Process.exec(cmd))?
+        pure(Task.join(t))
+    })
+    print(e)
+}
+""", env={"TURKEY_WORKERS": workers}, cwd=tmp_path, stdin="typed\n")
+    assert result.code == 7, result.stderr
+    assert result.stdout.split("\n") == [
+        "before", os.path.realpath(tmp_path / "sub"), "one", "got typed", ""]
+
+
+@WORKERS
+def test_exec_searches_the_path(workers):
+    result = run(HEADER + """
+fun main() {
+    print(Process.exec(Process.command(["echo", "found", "on", "the", "path"])))
+}
+""", env={"TURKEY_WORKERS": workers})
+    assert result.code == 0, result.stderr
+    assert result.stdout == "found on the path\n"
+
+
+@WORKERS
+def test_an_exec_that_fails_returns_and_restores_the_directory(workers, tmp_path):
+    (tmp_path / "sub").mkdir()
+    out = lines("""
+import System.Env as Env
+
+fun main() {
+    let here = Env.currentDirectory()
+    print(Process.exec(Process.command(["/no/such/program"])))
+    print(Process.exec(Process.inDirectory(Process.command(["/no/such/program"]), "sub")))
+    print(Env.currentDirectory() == here)
+    print(Process.exec(Process.inDirectory(Process.command(["/bin/echo"]), "/no/such/directory")))
+    print(Process.exec(Process.command(["nonexistent-program-name"])))
+    print(Process.exec(Process.command([])))
+    print("still here")
+}
+""", workers, cwd=tmp_path)
+    assert out == [
+        "exec /no/such/program: no such file or directory",
+        "exec /no/such/program: no such file or directory",
+        "True",
+        "exec /bin/echo: no such file or directory",
+        "exec nonexistent-program-name: no such file or directory",
+        "exec : no such file or directory",
+        "still here",
+    ]

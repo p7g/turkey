@@ -18,6 +18,7 @@ import System.Env as Env
 import System.IO as IO
 
 fun main() {
+    print("name " + show(Env.programName()))
     print("args " + show(Env.args()))
     print("area " + show(Circle.area(2)))
     match IO.readAll(IO.stdin()) {
@@ -56,7 +57,7 @@ def test_a_file_runs_with_every_argument_after_it_and_its_own_status(tmp_path: P
     (tmp_path / "main.gob").write_text(PROGRAM)
     result = turkey_run(tmp_path, "main.gob", "-x", "--", "--y", "z", stdin="abc\n")
     assert result.returncode == 7, result.stderr
-    assert result.stdout == 'args ["-x", "--", "--y", "z"]\narea 12\nstdin 4\n'
+    assert result.stdout == 'name Some("./main")\nargs ["-x", "--", "--y", "z"]\narea 12\nstdin 4\n'
     assert cached(tmp_path) == ["main"]
     # The same file again overwrites the executable it left.
     assert turkey_run(tmp_path, "main.gob").returncode == 7
@@ -67,7 +68,7 @@ def test_standard_input_is_a_program_in_the_working_directory(tmp_path: Path) ->
     result = turkey_run(tmp_path, "-", "a", stdin=PROGRAM)
     assert result.returncode == 7, result.stderr
     # The program's standard input was its text, all read by `turkey`.
-    assert result.stdout == 'args ["a"]\narea 12\nstdin 0\n'
+    assert result.stdout == 'name Some("./main")\nargs ["a"]\narea 12\nstdin 0\n'
     assert cached(tmp_path) == ["main"]
 
 

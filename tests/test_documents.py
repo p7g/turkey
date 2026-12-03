@@ -119,7 +119,7 @@ fun run() {
             let entry = "import Helper (g)\\nfun main() = print(g())\\n"
             let _ = Modules.loadEntry(l, Source { name = root + "/Main.gob", text = entry })
             Diag.stopOnErrors()
-            match Map.get(l.modules, "Helper") {
+            match Iter.find(l.order, fun(m) = m.name == "Helper") {
                 Some(helper) -> print(helper.file + "|" + helper.text)
                 None -> error("Helper was not loaded")
             }

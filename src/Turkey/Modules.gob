@@ -9,6 +9,9 @@ export (
 	isOperatorName,
 	isDotDot,
 	Module(..),
+	Interface(..),
+	Instance(..),
+	summarize,
 	Loader(..),
 	newLoader,
 	openDocument,
@@ -129,7 +132,7 @@ type Scope = Scope {
 	--- brings -- and the value is every module under it, each once. In a
 	--- module's exports the key is the qualifier as its importers get it, and
 	--- names one module.
-	qualifiers : Map String (Vec Module)
+	qualifiers : Map String (Vec Interface)
 	--- What each dotted name `lookupName` has read means, by namespace, in
 	--- the order of `spaces`. Filled on use, so it is meaningful only once
 	--- the modules `qualifiers` names have their exports.
@@ -289,7 +292,7 @@ fun readings(s : Scope, space : Namespace, name : String) -> Vec String {
 -- Read `parts` from index `at` on, starting in `m`'s exports, and add what
 -- the last component means there to `out`.
 fun stepThrough(
-	m : Module,
+	m : Interface,
 	parts : Vec String,
 	at : Int,
 	space : Namespace,
@@ -314,9 +317,9 @@ fun stepThrough(
 }
 
 -- Add `m` to the modules the qualifier `q` names in `s`, unless it is one.
-fun mergeQualifier(s : Scope, q : String, m : Module) -> Unit {
+fun mergeQualifier(s : Scope, q : String, m : Interface) -> Unit {
 	match Map.get(s.qualifiers, q) {
-		Some(modules) -> if !Iter.any(modules, fun(x : Module) = x.name == m.name) {
+		Some(modules) -> if !Iter.any(modules, fun(x : Interface) = x.name == m.name) {
 			Vec.push(modules, m)
 		}
 		None -> Map.put(s.qualifiers, q, [m])
@@ -326,7 +329,7 @@ fun mergeQualifier(s : Scope, q : String, m : Module) -> Unit {
 --- Returns every module a dotted name written in `s` can reach: the modules
 --- its qualifiers name, and the modules those export as qualifiers, and so on.
 --- Each module appears once.
-fun reachable(s : Scope) -> Vec Module {
+fun reachable(s : Scope) -> Vec Interface {
 	let seen = Set.new()
 	let out = Vec.new(16)
 	let pending = Vec.new(16)
@@ -357,15 +360,13 @@ fun mergeName(s : Scope, space : Namespace, name : String, target : String) -> U
 	}
 }
 
+--- A module the compiler is reading: its text and tree, and what it sees.
+--- Only the module's own stages read these. What a module that imports it
+--- reads of it is its `interface`.
 type Module = Module {
-	--- The name it is loaded under, which starts the internal name of each
-	--- of its declarations and is no other loaded module's. It is the name
-	--- the module is imported by, except for a program's module that shares
-	--- that name with a library module (`Turkey.Prelude.programModule`).
+	--- The name it is loaded under, as `Interface.name` says.
 	name : String
-	--- The module each import means, by the name the import writes:
-	--- `name` of the module it brings. An implicit Prelude import is here as
-	--- one written out would be.
+	--- The module each import means, as `Interface.imported` says.
 	imported : Map String String
 	--- The path it was read from, as a span names it.
 	file : String
@@ -374,8 +375,63 @@ type Module = Module {
 	program   : Program
 	library   : Bool
 	var scope : Scope
-	--- The part of that scope an importer gets.
+	--- What the modules that import this one read of it.
+	interface : Interface
+}
+
+--- What a module's importers, and a pass over the whole program, read of
+--- it. It holds no tree: everything here is a name, a place or a table made
+--- from the module's tree, so a module can be known by this alone.
+---
+--- `exports`, `fields` and `values` are complete when the loader finishes
+--- the module's component. What `summarize` fills is complete once the
+--- module is resolved.
+type Interface = Interface {
+	--- The name the module is loaded under, which starts the internal name
+	--- of each of its declarations and is no other loaded module's. It is
+	--- the name the module is imported by, except for a program's module
+	--- that shares that name with a library module
+	--- (`Turkey.Prelude.programModule`).
+	name : String
+	--- The module each import means, by the name the import writes:
+	--- `name` of the module it brings. An implicit Prelude import is here as
+	--- one written out would be.
+	imported : Map String String
+	--- The path it was read from, as a span names it.
+	file    : String
+	library : Bool
+	--- Whether the module has an export declaration, which only an entry
+	--- may omit.
+	exportList : Bool
+	--- The part of the module's scope an importer gets.
 	var exports : Scope
+	--- The labels of each record constructor the module declares, in the
+	--- order it declares them, by the constructor's name as written.
+	fields : Map String (Vec String)
+	--- The names, as written, of the values the module declares at its top
+	--- level, other than its classes' methods.
+	values : Set.Set String
+	--- The head of what each alias the module declares stands for, when
+	--- that is a named type: both are internal names.
+	aliases : Map String String
+	--- The instances the module declares.
+	instances : Vec Instance
+	--- Whether loading the module can do something a program that does not
+	--- use its names would notice: it has a `foreign` definition with a
+	--- body, a top-level statement, or a binding whose value is not a
+	--- literal or a function. False until `summarize` has read the module.
+	var acts : Bool
+	--- Whether `summarize` has read the module.
+	var summarized : Bool
+}
+
+--- An instance a module declares, as much as tells which modules it is
+--- about.
+type Instance = Instance {
+	--- The class, by its internal name.
+	cls : String
+	--- Every type constructor the instance's head names, by internal name.
+	types : Vec String
 }
 
 -- -- the loader ---------------------------------------------------------------------
@@ -388,7 +444,7 @@ type Loader = Loader {
 	--- library's and any that is the library's directory by another path.
 	own : Vec String
 	--- Every finished module, by the name it is loaded under.
-	modules : Map String Module
+	modules : Map String Interface
 	--- What each name means when a module of the program imports it.
 	targets : Map String String
 	--- Every module, in the order they finished loading, which is dependency
@@ -638,7 +694,11 @@ fun loadEntry(l : Loader, source : Source) -> Option Module {
 	-- and finished nothing after it.
 	if Diag.stopped() { return None }
 	learnWellKnown(l)
-	Some(moduleNamed(l, name))
+	-- The entry's component is the last to finish.
+	for m in l.groups[len(l.groups) - 1] {
+		if m.name == name { return Some(m) }
+	}
+	bug("the entry '" + name + "' was not loaded")
 }
 
 -- The name the entry `file` is loaded under, and whether it is a library
@@ -1106,21 +1166,35 @@ fun finish(l : Loader, names : Vec String) -> Unit {
 			o.library,
 			Source.span(o.source.name, 1, 1),
 		)
-		let m = Module {
-			name     = o.name
-			imported = o.imported
-			file     = o.source.name
-			text     = o.source.text
-			program  = o.program
-			library  = o.library
-			scope    = newScope()
-			exports  = newScope()
+		let interface = Interface {
+			name       = o.name
+			imported   = o.imported
+			file       = o.source.name
+			library    = o.library
+			exportList = Option.isSome(o.program.exportDecl)
+			exports    = newScope()
+			fields     = Map.new()
+			values     = Set.new()
+			aliases    = Map.new()
+			instances  = []
+			acts       = False
+			summarized = False
 		}
-		Map.put(l.modules, o.name, m)
-		Vec.push(modules, m)
+		Map.put(l.modules, o.name, interface)
+		Vec.push(modules, Module {
+			name      = o.name
+			imported  = o.imported
+			file      = o.source.name
+			text      = o.source.text
+			program   = o.program
+			library   = o.library
+			scope     = newScope()
+			interface = interface
+		})
 	}
 	for name in names { discard(Map.delete(l.open, name)) }
 	if !settleParses(l, members, modules) { return }
+	for m in modules { noteDeclarations(m) }
 	if together { settleTables(l, modules) }
 	-- The last round reports what is wrong, and is the only round of a
 	-- component of one module.
@@ -1136,7 +1210,7 @@ fun finish(l : Loader, names : Vec String) -> Unit {
 		let strict = !Diag.hasErrors()
 		let before = Diag.errorCount()
 		m.scope = scopeOf(l, m, strict)
-		m.exports = exportsOf(l, m, strict && Diag.errorCount() == before)
+		m.interface.exports = exportsOf(l, m, strict && Diag.errorCount() == before)
 	}
 	for m in modules { Vec.push(l.order, m) }
 	Vec.push(l.groups, modules)
@@ -1159,8 +1233,8 @@ fun settleTables(l : Loader, modules : Vec Module) -> Unit {
 		for m in modules { m.scope = scopeOf(l, m, False) }
 		for m in modules {
 			let next = exportsOf(l, m, False)
-			if !sameNames(next, m.exports) { changed = True }
-			m.exports = next
+			if !sameNames(next, m.interface.exports) { changed = True }
+			m.interface.exports = next
 		}
 	}
 }
@@ -1186,15 +1260,15 @@ fun sameNames(a : Scope, b : Scope) -> Bool {
 	Iter.all(ms, Set.contains(b.methods, _))
 }
 
-fun moduleNames(modules : Vec Module) -> Vec String =
-	Vec.sort(Vec.map(modules, fun(m : Module) = m.name))
+fun moduleNames(modules : Vec Interface) -> Vec String =
+	Vec.sort(Vec.map(modules, fun(m : Interface) = m.name))
 
 -- The modules' names as a diagnostic writes them.
-fun shownNames(modules : Vec Module) -> Vec String =
+fun shownNames(modules : Vec Interface) -> Vec String =
 	Vec.map(moduleNames(modules), Prelude.display)
 
 -- A module's name as a diagnostic writes it.
-fun shown(m : Module) -> String = Prelude.display(m.name)
+fun shown(m : Interface) -> String = Prelude.display(m.name)
 
 -- A module's name as its importers write it, to compare with one.
 fun written(m : Module) -> String = Prelude.writtenName(m.name)
@@ -1343,13 +1417,13 @@ fun scopeOf(l : Loader, m : Module, strict : Bool) -> Scope {
 	scope
 }
 
-fun moduleNamed(l : Loader, name : String) -> Module = match Map.get(l.modules, name) {
+fun moduleNamed(l : Loader, name : String) -> Interface = match Map.get(l.modules, name) {
 	Some(m) -> m
 	None    -> bug("module '" + name + "' was not loaded")
 }
 
 -- The module `m`'s import of `name` brings.
-fun importedBy(l : Loader, m : Module, name : String) -> Module =
+fun importedBy(l : Loader, m : Module, name : String) -> Interface =
 	match Map.get(m.imported, name) {
 		Some(module_) -> moduleNamed(l, module_)
 		None          -> bug("module '" + m.name + "' has no import of '" + name + "'")
@@ -1371,7 +1445,7 @@ fun bareOf(imp : ImportDecl) -> Bare = match imp.items {
 fun bring(
 	l : Loader,
 	scope : Scope,
-	dep : Module,
+	dep : Interface,
 	alias : String,
 	where : Option Span,
 	bare : Bare,
@@ -1380,7 +1454,7 @@ fun bring(
 	-- Checked here rather than when `dep` is loaded, so that the error points
 	-- at an import. Only the entry may omit the declaration, and the entry
 	-- cannot be imported.
-	if strict && Option.isNone(dep.program.exportDecl) {
+	if strict && !dep.exportList {
 		-- And nothing is brought: every item of the list would be reported
 		-- as missing from the exports the module does not declare.
 		return report(
@@ -1424,7 +1498,7 @@ fun bring(
 -- and at `where` otherwise.
 fun listed(
 	l : Loader,
-	dep : Module,
+	dep : Interface,
 	items : Vec ImportItem,
 	rest : Bool,
 	where : Option Span,
@@ -1487,7 +1561,7 @@ fun listed(
 -- `C(..)`'s methods -- rather than the item itself.
 fun itemNames(
 	l : Loader,
-	dep : Module,
+	dep : Interface,
 	item : ExportItem,
 	where : Option Span,
 	strict : Bool,
@@ -1531,7 +1605,7 @@ fun itemNames(
 
 fun checkImportedMember(
 	l : Loader,
-	dep : Module,
+	dep : Interface,
 	item : ExportItem,
 	sub : String,
 	where : Option Span,
@@ -1601,7 +1675,7 @@ fun namedAnywhere(s : Scope, name : String) -> Bool {
 }
 
 -- The members `T(..)` or `C(..)` names, given what `T` or `C` is here.
-fun subsOf(l : Loader, dep : Module, item : ExportItem) -> Vec String =
+fun subsOf(l : Loader, dep : Interface, item : ExportItem) -> Vec String =
 	match Map.get(dep.exports.classes, item.name) {
 		Some(cls) -> subsFrom(item, membersOf(l, cls))
 		None      -> subsFrom(item, variantsOf(l, Map.get(dep.exports.types, item.name)))
@@ -1823,7 +1897,7 @@ fun exportQualifier(m : Module, item : ExportItem, out : Scope, strict : Bool) -
 
 -- The one module the qualifier a `module` entry names means in `m`. `None`
 -- when it names none or several, which is reported in a round that reports.
-fun qualifierModule(m : Module, item : ExportItem, strict : Bool) -> Option Module {
+fun qualifierModule(m : Module, item : ExportItem, strict : Bool) -> Option Interface {
 	match Map.get(m.scope.qualifiers, item.name) {
 		Some(modules) -> {
 			if len(modules) == 1 { return Some(modules[0]) }
@@ -1841,7 +1915,7 @@ fun qualifierModule(m : Module, item : ExportItem, strict : Bool) -> Option Modu
 		None -> if strict {
 			report(
 				"module '"
-					+ shown(m)
+					+ shown(m.interface)
 					+ "' exports 'module "
 					+ item.name
 					+ "', but no qualifier '"
@@ -1944,7 +2018,7 @@ fun exported(
 	if strict && Option.isNone(found) {
 		report(
 			"module '"
-				+ shown(m)
+				+ shown(m.interface)
 				+ "' exports '"
 				+ item.name
 				+ "', which is not defined or imported here",
@@ -2068,7 +2142,7 @@ fun settleParses(l : Loader, members : Vec Opened, modules : Vec Module) -> Bool
 		-- read again may be in them, and a cycle of exports would keep it.
 		for m in modules {
 			m.scope = newScope()
-			m.exports = newScope()
+			m.interface.exports = newScope()
 		}
 	}
 	for o in members {
@@ -2317,7 +2391,7 @@ fun importUses(l : Loader, m : Module) -> Vec ImportUse {
 	-- A qualifier brings every constructor of the module, so a field read
 	-- may need it as `readAs` says.
 	let through =
-		fun(q : String, dep : Module) = Set.contains(scope.readThrough, q + " " + dep.name)
+		fun(q : String, dep : Interface) = Set.contains(scope.readThrough, q + " " + dep.name)
 			|| Iter.any(
 				Map.values(dep.exports.cons),
 				fun(target) = Iter.any(fieldsOf(l, target), Set.contains(scope.readFields, _)),
@@ -2411,7 +2485,7 @@ fun preludeClosure(l : Loader) -> Set.Set String {
 
 -- Whether no import of `dep` changes what a program runs, as `ImportUse`'s
 -- `inert` says. `always` is the modules every program loads.
-fun isInertModule(l : Loader, dep : Module, always : Set.Set String) -> Bool {
+fun isInertModule(l : Loader, dep : Interface, always : Set.Set String) -> Bool {
 	-- What would not be loaded without `dep`, at most. Another import may
 	-- load some of it anyway, which only makes the answer more cautious.
 	let alone = Set.new()
@@ -2429,33 +2503,16 @@ fun isInertModule(l : Loader, dep : Module, always : Set.Set String) -> Bool {
 		Some(owner) -> !Set.contains(alone, owner)
 		None        -> True
 	}
-	fun typesOutside(t : Type) -> Bool = match t.kind {
-		TECon(name, args) -> outside(name) && Iter.all(args, typesOutside)
-		TEApp(head, args) -> typesOutside(head) && Iter.all(args, typesOutside)
-		TETuple(ts)       -> Iter.all(ts, typesOutside)
-		TEFun(ps, r)      -> Iter.all(ps, typesOutside) && typesOutside(r)
-		TEParen(x)        -> typesOutside(x)
-		TEVar(_)          -> True
-		TEError(where)    -> unparsed("a type", "module loading", where)
-	}
 	for name in alone {
 		let m = match Map.get(l.modules, name) {
 			Some(m) -> m
 			None    -> return False
 		}
-		for d in m.program.decls {
-			match d {
-				DStmt(s) -> match s.kind {
-					-- A `foreign` definition with a body is called by its
-					-- symbol, which nothing else would define.
-					SFun(fd) -> if Option.isSome(fd.symbol) { return False }
-					SLet(_, value) | SVar(_, value) -> if !isInert(value) { return False }
-					SLetElse(_, _, _, _) | SAssign(_, _) | SExpr(_) -> return False
-				}
-				DInstance(i) -> if outside(i.cls) && typesOutside(i.head) { return False }
-				DType(_) | DClass(_) | DForeign(_) | DInfix(_) -> {}
-				DError(where) -> unparsed("a declaration", "module loading", where)
-			}
+		-- A module not read yet is one of `dep`'s own component, which says
+		-- nothing of itself so far.
+		if !m.summarized || m.acts { return False }
+		for i in m.instances {
+			if outside(i.cls) && Iter.all(i.types, outside) { return False }
 		}
 	}
 	True
@@ -2464,25 +2521,82 @@ fun isInertModule(l : Loader, dep : Module, always : Set.Set String) -> Bool {
 -- The fields of the record constructor `target`, an internal name, or none
 -- for a constructor that is not a record's.
 fun fieldsOf(l : Loader, target : String) -> Vec String {
-	let owner = match Prelude.moduleOf(target) {
-		Some(name) -> name
-		None       -> return []
+	let Some((owner, short)) = String.splitOnce(target, "#") else { return [] }
+	match Map.get(l.modules, owner) {
+		Some(m) -> Map.getOr(m.fields, short, [])
+		None    -> []
 	}
-	let m = match Map.get(l.modules, owner) {
-		Some(m) -> m
-		None    -> return []
-	}
-	let short = Option.unwrapOr(Option.map(String.splitOnce(target, "#"), fun((_, s)) = s), target)
+}
+
+-- Records in `m`'s interface what its tree declares that the loader's own
+-- tables do not hold: its record constructors' fields and its top-level
+-- values. The tree is as the parser read it, with every name as written.
+fun noteDeclarations(m : Module) -> Unit {
 	for d in m.program.decls {
 		if let DType(t) = d {
 			for c in Option.unwrapOr(t.variants, []) {
-				if c.name == target || c.name == short {
-					return Vec.map(Option.unwrapOr(c.fields, []), fun((name, _)) = name)
+				if let Some(fields) = c.fields {
+					Map.put(m.interface.fields, c.name, Vec.map(fields, fun((name, _)) = name))
 				}
 			}
 		}
 	}
-	[]
+	-- A class's method is a value too, under the class's name, and is not
+	-- one of these.
+	for (short, target) in Map.entries(ownScope(m.name, m.program).values) {
+		if target == Prelude.internal(m.name, short) { Set.add(m.interface.values, short) }
+	}
+}
+
+--- Records in `m`'s interface what its resolved tree says that a module
+--- importing it, or a pass over the program, reads: what each alias stands
+--- for, the instances it declares, and whether loading it acts
+--- (`Interface.acts`). Call it once `Turkey.Resolve` has resolved `m`, and
+--- before anything rewrites its tree.
+fun summarize(m : Module) -> Unit {
+	let i = m.interface
+	for d in m.program.decls {
+		match d {
+			DType(t) -> if let Some(body) = t.alias {
+				if let TECon(head, _) = body.kind { Map.put(i.aliases, t.name, head) }
+			}
+			DStmt(s) -> match s.kind {
+				-- A `foreign` definition with a body is called by its
+				-- symbol, which nothing else would define.
+				SFun(fd) -> if Option.isSome(fd.symbol) { i.acts = True }
+				SLet(_, value) | SVar(_, value) -> if !isInert(value) { i.acts = True }
+				SLetElse(_, _, _, _) | SAssign(_, _) | SExpr(_) -> { i.acts = True }
+			}
+			DInstance(inst) -> {
+				let types = []
+				typeNames(inst.head, types)
+				Vec.push(i.instances, Instance { cls = inst.cls, types = types })
+			}
+			DClass(_) | DForeign(_) | DInfix(_) -> {}
+			DError(where) -> unparsed("a declaration", "module loading", where)
+		}
+	}
+	i.summarized = True
+}
+
+-- Adds to `out` every type constructor `t` names.
+fun typeNames(t : Type, out : Vec String) -> Unit = match t.kind {
+	TECon(name, args) -> {
+		Vec.push(out, name)
+		for a in args { typeNames(a, out) }
+	}
+	TEApp(head, args) -> {
+		typeNames(head, out)
+		for a in args { typeNames(a, out) }
+	}
+	TETuple(ts) -> for x in ts { typeNames(x, out) }
+	TEFun(ps, r) -> {
+		for x in ps { typeNames(x, out) }
+		typeNames(r, out)
+	}
+	TEParen(x)     -> typeNames(x, out)
+	TEVar(_)       -> {}
+	TEError(where) -> unparsed("a type", "module loading", where)
 }
 
 -- -- diagnostics --------------------------------------------------------------------

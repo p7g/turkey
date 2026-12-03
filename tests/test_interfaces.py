@@ -115,13 +115,35 @@ def test_a_binding_its_importer_decides_leaves_its_module_unsealed(
     assert _sealed(driver, tmp_path) == ["Shelves sealed=False", "Main sealed=True"]
 
 
-def test_a_type_variable_of_undecided_kind_leaves_its_module_unsealed(
-        driver: Path, tmp_path: Path) -> None:
-    """`first` writes no types, and nothing in `Picks` decides the kind of the
-    type of the parameter it drops. The first module to use `first` does."""
+def test_a_function_that_writes_no_types_is_sealed(driver: Path, tmp_path: Path) -> None:
+    """`first` writes no types, and nothing uses the parameter it drops. That
+    parameter's type is a value's type all the same, so its kind is decided
+    and no importer has a say in the type of `first`."""
     (tmp_path / "Picks.gob").write_text(
         "export (first)\n\nfun first(x, y) = x\n", encoding="utf-8")
     (tmp_path / "Main.gob").write_text(
         "import Picks (first)\n\nfun main() {\n    print(first(1, \"one\"))\n}\n",
         encoding="utf-8")
-    assert _sealed(driver, tmp_path) == ["Picks sealed=False", "Main sealed=True"]
+    assert _sealed(driver, tmp_path) == ["Picks sealed=True", "Main sealed=True"]
+
+
+def test_a_function_that_writes_its_types_is_sealed(driver: Path, tmp_path: Path) -> None:
+    (tmp_path / "Picks.gob").write_text(
+        "export (first)\n\nfun first(x : a, y : b) -> a = x\n", encoding="utf-8")
+    (tmp_path / "Main.gob").write_text(
+        "import Picks (first)\n\nfun main() {\n    print(first(1, \"one\"))\n}\n",
+        encoding="utf-8")
+    assert _sealed(driver, tmp_path) == ["Picks sealed=True", "Main sealed=True"]
+
+
+def test_a_type_variable_of_undecided_kind_leaves_its_module_unsealed(
+        driver: Path, tmp_path: Path) -> None:
+    """`same` takes an `f a`, and nothing in `Wraps` decides what kind of type
+    `a` is: no value has the type `a`. `Main` uses it at a type constructor."""
+    (tmp_path / "Wraps.gob").write_text(
+        "export (same)\n\nfun same(x : f a) -> f a = x\n", encoding="utf-8")
+    (tmp_path / "Main.gob").write_text(
+        "import Wraps (same)\n\ntype Over g = Over(g Int)\n\n"
+        "fun main() {\n    let Over(inner) = same(Over(Some(3)))\n    print(inner)\n}\n",
+        encoding="utf-8")
+    assert _sealed(driver, tmp_path) == ["Wraps sealed=False", "Main sealed=True"]

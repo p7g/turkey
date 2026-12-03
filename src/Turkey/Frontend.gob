@@ -8,6 +8,7 @@ export (
 	Loaded(..),
 	Resolved(..),
 	checkLoaded,
+	qualifyAcross,
 	lint,
 	checkDocuments,
 	loadSource,
@@ -388,12 +389,8 @@ fun checkLoaded(loaded : Loaded, file : String) -> Option Checked {
 	checked.classes = Classes.newClassTable(checked.decls)
 	let homes = methodHomes(groups, binders, checked.classes)
 	let byName = Map.new()
-	let all = []
 	for group in groups {
-		for m in group {
-			Map.put(byName, m.name, m.interface)
-			Vec.push(all, m.interface)
-		}
+		for m in group { Map.put(byName, m.name, m.interface) }
 	}
 	-- A component of modules is checked in one run: their bindings may use
 	-- each other, so they are inferred together.
@@ -450,7 +447,7 @@ fun checkLoaded(loaded : Loaded, file : String) -> Option Checked {
 		if Diag.stopsOnErrors() { return None }
 	}
 	-- From here a message is about the program.
-	Ty.qualifyOnly(sharedShortNames(all))
+	qualifyAcross(groups)
 	if checkingBinders() { Binders.checkInferred(binders, file) }
 	checkMain(entry, checked.env, checked.classes)
 	if Diag.stopsOnErrors() { return None }
@@ -479,9 +476,11 @@ fun importClosure(
 ) -> Vec Modules.Interface {
 	let seen = Set.new()
 	let out = []
-	-- Desugaring may write the constructors of this module's type into any
-	-- module, which no import says.
-	let pending = [Prelude.flowModule]
+	-- A module's types meet types no import of it brings: desugaring writes
+	-- the constructors of one module's type into any module, and the checker
+	-- names the well-known types, as it does `Bool` for a condition, which
+	-- the module of the well-known names imports.
+	let pending = [Prelude.flowModule, Prelude.wellKnownName]
 	for m in group { Vec.push(pending, m.name) }
 	while let Some(name) = Vec.pop(pending) {
 		if Set.contains(seen, name) { continue }
@@ -491,6 +490,16 @@ fun importClosure(
 		for next in Map.values(m.imported) { Vec.push(pending, next) }
 	}
 	out
+}
+
+--- Makes a message name a type by its qualified name exactly when two
+--- modules of `groups`, a whole program, declare types of its short name.
+fun qualifyAcross(groups : Vec (Vec Modules.Module)) -> Unit {
+	let all = []
+	for group in groups {
+		for m in group { Vec.push(all, m.interface) }
+	}
+	Ty.qualifyOnly(sharedShortNames(all))
 }
 
 -- The types of `modules`, by internal name, that share their short name

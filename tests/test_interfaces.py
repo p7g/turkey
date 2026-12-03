@@ -113,3 +113,15 @@ def test_a_binding_its_importer_decides_leaves_its_module_unsealed(
         "import Shelves (shelf)\n\nfun main() {\n    Vec.push(shelf, 1)\n    print(len(shelf))\n}\n",
         encoding="utf-8")
     assert _sealed(driver, tmp_path) == ["Shelves sealed=False", "Main sealed=True"]
+
+
+def test_a_type_variable_of_undecided_kind_leaves_its_module_unsealed(
+        driver: Path, tmp_path: Path) -> None:
+    """`first` writes no types, and nothing in `Picks` decides the kind of the
+    type of the parameter it drops. The first module to use `first` does."""
+    (tmp_path / "Picks.gob").write_text(
+        "export (first)\n\nfun first(x, y) = x\n", encoding="utf-8")
+    (tmp_path / "Main.gob").write_text(
+        "import Picks (first)\n\nfun main() {\n    print(first(1, \"one\"))\n}\n",
+        encoding="utf-8")
+    assert _sealed(driver, tmp_path) == ["Picks sealed=False", "Main sealed=True"]

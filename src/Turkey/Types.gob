@@ -23,8 +23,8 @@ export (
 	tvar,
 	shortName,
 	bareName,
-	qualify,
-	qualifyAll,
+	qualifyOnly,
+	settled,
 	clearQualified,
 	display,
 	tInt,
@@ -491,9 +491,9 @@ fun qualified(name : String) -> String {
 -- as more than one `TCon` value, so it cannot live on the type.
 let qualifySet = Set.new()
 
-fun qualify(name : String) -> Unit = Set.add(qualifySet, name)
-
-fun qualifyAll(names : Array String) -> Unit {
+--- Makes `names` the internal names that print qualified, and no others.
+fun qualifyOnly(names : Vec String) -> Unit {
+	clearQualified()
 	for n in names { Set.add(qualifySet, n) }
 }
 
@@ -1635,6 +1635,44 @@ fun varsWalk(t : Type, out : Vec VarCell, seen : Set.Set Int) -> Unit =
 		TTuple(elems) -> for e in elems { varsWalk(e, out, seen) }
 		_             -> {}
 	}
+
+--- Returns whether nothing checked later can change what `s` is: its body
+--- and context mention no type variable but the ones it quantifies, no
+--- rigid type a signature or a pattern made, and no kind left undecided.
+--- A scheme that is not settled holds a cell that unifying against a use of
+--- it may still fill.
+fun settled(s : Scheme) -> Bool {
+	let quantified = Set.new()
+	for v in s.quantified {
+		if !kindSettled(v.kind) { return False }
+		Set.add(quantified, v.id)
+	}
+	for p in s.preds {
+		for a in p.args {
+			if !typeSettled(a, quantified) { return False }
+		}
+	}
+	typeSettled(s.body, quantified)
+}
+
+fun typeSettled(t : Type, quantified : Set.Set Int) -> Bool = match prune(t) {
+	TVar(cell) -> Set.contains(quantified, cell.id)
+	TCon(con)  -> con.uid == 0 && kindSettled(con.kind)
+	TApp(fn, arg, k) -> kindSettled(k)
+		&& typeSettled(fn, quantified)
+		&& typeSettled(arg, quantified)
+	TFam(_, arg, k) -> kindSettled(k) && typeSettled(arg, quantified)
+	TFun(params, ret) -> Iter.all(params, typeSettled(_, quantified))
+		&& typeSettled(ret, quantified)
+	TTuple(elems) -> Iter.all(elems, typeSettled(_, quantified))
+	_             -> True
+}
+
+fun kindSettled(k : Kind) -> Bool = match kprune(k) {
+	KStar      -> True
+	KFun(a, b) -> kindSettled(a) && kindSettled(b)
+	KVar(_)    -> False
+}
 
 fun freeVars(t : Type) -> Set.Set Int {
 	let out = Set.new()

@@ -1,6 +1,6 @@
 export (
 	program,
-	arities,
+	primitives,
 	operators,
 	declare,
 	protocolMethod,
@@ -108,10 +108,8 @@ type R = R {
 	scope : Scope
 	-- Innermost last, each mapping a name to the binder it means there. A
 	-- name in any frame is local and is left alone.
-	locals : Vec (Map String Int)
-	-- The program's operators, as `operators` makes them.
-	operators : Map String (Group, String)
-	binders   : Binders.Table
+	locals  : Vec (Map String Int)
+	binders : Binders.Table
 	-- The owner the locals being walked are minted into.
 	var owner : Int
 	-- The table of what each name means, `binders.definitions`.
@@ -137,14 +135,13 @@ type R = R {
 	moduleName : String
 }
 
---- `operators` is the table `operators` makes, and `binders` the one `declare`
---- filled.
-fun program(m : Module, operators : Map String (Group, String), binders : Binders.Table) -> Unit {
+--- Resolves `m` in place. `binders` is the table `declare` filled for `m`'s
+--- component, after `operators` read it.
+fun program(m : Module, binders : Binders.Table) -> Unit {
 	let p = m.program
 	let r = R {
 		scope          = m.scope
 		locals         = Vec.new(4)
-		operators      = operators
 		binders        = binders
 		owner          = 0
 		defs           = binders.definitions
@@ -180,13 +177,13 @@ fun program(m : Module, operators : Map String (Group, String), binders : Binder
 	p.names = Map.new()
 }
 
---- Every module's top-level functions and class methods, by the internal names
---- resolution gives them, with their arities. Taken before any module is
---- resolved, while every declaration still has the name it was written with,
---- so that an operator may mean a function from any module it can see.
-fun arities(modules : Vec Module) -> Map String Int {
-	let out = Map.new()
+-- Records in each of `modules`' interfaces the arity of each top-level
+-- function and class method it declares, by the internal name resolution
+-- gives it. Taken before any of them is resolved, while every declaration
+-- still has the name it was written with.
+fun noteArities(modules : Vec Module) -> Unit {
 	for m in modules {
+		let out = m.interface.arities
 		for decl in m.program.decls {
 			match decl {
 				DStmt(s) -> if let SFun(d) = s.kind {
@@ -203,20 +200,10 @@ fun arities(modules : Vec Module) -> Map String Int {
 			}
 		}
 	}
-	out
 }
 
---- Declares in `binders` every primitive, and every module's top-level
---- binders and class methods, under the internal names resolution gives them,
---- and records each binding occurrence. Run this before any module is
---- resolved, for the reason `operators` gives.
----
---- Also registers the owner of every top-level declaration whose body has
---- locals: each statement, class method, instance method and foreign
---- definition gets one, and a `let` or `var` puts every name it binds in its
---- own. The walk reads them back through `enter`, so this is the one place
---- that decides what an owner is.
-fun declare(modules : Vec Module, binders : Binders.Table) -> Unit {
+--- Declares every primitive in `binders`. Call it once, before `declare`.
+fun primitives(binders : Binders.Table) -> Unit {
 	for b in Prims.all {
 		let name = Prims.spelling(b)
 		discard(
@@ -230,6 +217,23 @@ fun declare(modules : Vec Module, binders : Binders.Table) -> Unit {
 			),
 		)
 	}
+}
+
+--- Declares in `binders` the top-level binders and class methods of
+--- `modules`, a component, under the internal names resolution gives them,
+--- and records each binding occurrence. Also records each one's arity in its
+--- module's interface (`Interface.arities`). Run this before any of
+--- `modules` is resolved, and after every component they import from is: a
+--- use in one module of the component may mean a declaration in another,
+--- and in its own module a use may precede its declaration.
+---
+--- Also registers the owner of every top-level declaration whose body has
+--- locals: each statement, class method, instance method and foreign
+--- definition gets one, and a `let` or `var` puts every name it binds in its
+--- own. The walk reads them back through `enter`, so this is the one place
+--- that decides what an owner is.
+fun declare(modules : Vec Module, binders : Binders.Table) -> Unit {
+	noteArities(modules)
 	for m in modules {
 		for decl in m.program.decls {
 			match decl {
@@ -350,16 +354,15 @@ fun declarePattern(
 	}
 }
 
---- Returns every module's `infix` declarations, keyed by the name the operator
---- namespace maps a symbol to, `M#<>`. Each entry is the operator's group and
---- the resolved name of the function it means. Resolves each target in place,
---- in the scope of the module that declares it.
+--- Records in each of `modules`' interfaces its `infix` declarations
+--- (`Interface.operators`): each operator's group and the resolved name of
+--- the function it means, by the name the operator namespace maps the symbol
+--- to, `M#<>`. Resolves each target in place, in the scope of the module
+--- that declares it.
 ---
---- `arities` is the table `arities` makes. Run this before any module is
---- resolved, because a use in one module may mean a declaration in another,
---- and in its own module a use may precede its declaration.
-fun operators(modules : Vec Module, arities : Map String Int) -> Map String (Group, String) {
-	let out = Map.new()
+--- `modules` is a component. Run this after `declare` has read it and before
+--- any of it is resolved, for the reason `declare` gives.
+fun operators(modules : Vec Module) -> Unit {
 	for m in modules {
 		let seen = Set.new()
 		for decl in m.program.decls {
@@ -368,15 +371,19 @@ fun operators(modules : Vec Module, arities : Map String Int) -> Map String (Gro
 					report("the operator '" + d.op + "' is declared twice", d.span)
 				}
 				Set.add(seen, d.op)
-				let target = infixTarget(m.scope, d, arities)
-				Map.put(out, Prelude.internal(m.name, d.op), (d.group, target))
+				let target = infixTarget(m.scope, d)
+				Map.put(m.interface.operators, Prelude.internal(m.name, d.op), (d.group, target))
 			}
 		}
 	}
-	out
 }
 
-fun infixTarget(scope : Scope, d : InfixDecl, arities : Map String Int) -> String {
+-- The interface of the module that declares `name`, an internal name, among
+-- the modules `scope` can name.
+fun declarer(scope : Scope, name : String) -> Option Interface =
+	Map.get(scope.modules, Prelude.moduleOf(name)?)
+
+fun infixTarget(scope : Scope, d : InfixDecl) -> String {
 	-- An undefined target is reported and left as written, and one of the
 	-- wrong arity is reported and resolved anyway. Either way `loadProgram`
 	-- stops before anything calls it.
@@ -387,7 +394,11 @@ fun infixTarget(scope : Scope, d : InfixDecl, arities : Map String Int) -> Strin
 			return d.target
 		}
 	}
-	match Map.get(arities, target) {
+	let arity = match declarer(scope, target) {
+		Some(owner) -> Map.get(owner.arities, target)
+		None        -> None
+	}
+	match arity {
 		Some(2) -> {}
 		Some(n) -> report(
 			"'"
@@ -1180,7 +1191,7 @@ fun declared(r : R, op : String, where : Span) -> Option (Group, String) {
 	}
 	Modules.noteOperator(r.scope, op)
 	match Map.get(r.scope.operators, op) {
-		Some(id) -> Map.get(r.operators, id)
+		Some(id) -> Map.get(declarer(r.scope, id)?.operators, id)
 		None     -> None
 	}
 }
@@ -1340,7 +1351,7 @@ fun fileOf(m : Interface) -> Target = ToSpan(Source.span(m.file, 1, 1))
 -- declares it, or else the first.
 fun readThrough(modules : Vec Interface, short : String, internal : String) -> Interface {
 	for m in modules {
-		for space in Modules.spaces(m.exports) {
+		for space in Modules.exportSpaces(m.exports) {
 			if Map.get(space, short) == Some(internal) { return m }
 		}
 	}
@@ -1450,7 +1461,7 @@ fun renameSites(m : Module) -> Map String (Vec Rename) {
 -- The exports of the module named `name`, one that `m` can reach.
 fun exportsOf(m : Module, name : String) -> Option Scope {
 	for found in Modules.reachable(m.scope) {
-		if found.name == name { return Some(found.exports) }
+		if found.name == name { return Some(Modules.exportsScope(m.scope.modules, found.exports)) }
 	}
 	None
 }
@@ -1640,7 +1651,13 @@ fun moduleLines(
 		found(out, imp.nameSpan, imp.name, file)
 		if let (Some(alias), Some(at)) = (imp.alias, imp.aliasSpan) { found(out, at, alias, file) }
 		for entry in Option.unwrapOr(imp.items, []) {
-			listItem(binders, entry.item, target.exports, Map.new(), out)
+			listItem(
+				binders,
+				entry.item,
+				Modules.exportsScope(m.scope.modules, target.exports),
+				Map.new(),
+				out,
+			)
 		}
 	}
 	if let Some(e) = m.program.exportDecl {
@@ -1674,7 +1691,13 @@ fun listItem(
 		}
 		found(out, item.nameSpan, item.name, means)
 		for entry in Option.unwrapOr(item.list, []) {
-			listItem(binders, entry.item, modules[0].exports, Map.new(), out)
+			listItem(
+				binders,
+				entry.item,
+				Modules.exportsScope(scope.modules, modules[0].exports),
+				Map.new(),
+				out,
+			)
 		}
 		return
 	}

@@ -10,6 +10,9 @@ export (
 	isDotDot,
 	Module(..),
 	Interface(..),
+	Exports(..),
+	exportSpaces,
+	exportsScope,
 	Instance(..),
 	summarize,
 	Loader(..),
@@ -62,6 +65,7 @@ import URL as URL
 import Data.Set as Set
 import Turkey.Deps as Deps
 import Turkey.Diag as Diag
+import Turkey.Fixity (Group)
 import Turkey.ParseCheck as ParseCheck
 import Turkey.Parser as Parser
 import Turkey.Prelude as Prelude
@@ -150,6 +154,10 @@ type Scope = Scope {
 	--- depends on the record's type, and a field is readable only where the
 	--- record's constructor is in scope, which an import may be there for.
 	readFields : Set.Set String
+	--- Every finished module of the program, by the name it is loaded
+	--- under: what the names `Exports.qualifiers` holds mean. Empty in a
+	--- scope the loader has not made (`scopeOf`).
+	var modules : Map String Interface
 }
 
 fun newScope() -> Scope = Scope {
@@ -166,6 +174,108 @@ fun newScope() -> Scope = Scope {
 	readThrough = Set.new()
 	readMethods = Set.new()
 	readFields  = Set.new()
+	modules     = Map.new()
+}
+
+--- What a module's importers can name: the part of its scope it exports. It
+--- holds names alone, and nothing of the modules that read it.
+type Exports = Exports {
+	values    : Map String String
+	types     : Map String String
+	cons      : Map String String
+	classes   : Map String String
+	operators : Map String String
+	--- The internal names of the class methods the module exports, as
+	--- `Scope.methods` holds them.
+	methods : Set.Set String
+	--- The modules each qualifier the module exports names, by the names
+	--- they are loaded under.
+	qualifiers : Map String (Vec String)
+}
+
+fun noExports() -> Exports = Exports {
+	values     = Map.new()
+	types      = Map.new()
+	cons       = Map.new()
+	classes    = Map.new()
+	operators  = Map.new()
+	methods    = Set.new()
+	qualifiers = Map.new()
+}
+
+--- Returns the five namespaces of `e`, in the order of `spaces`: the
+--- exports' own tables.
+fun exportSpaces(e : Exports) -> Array (Map String String) =
+	[e.values, e.types, e.cons, e.classes, e.operators]
+
+fun exportSpaceAt(e : Exports, space : Namespace) -> Map String String = match space {
+	ValueSpace       -> e.values
+	TypeSpace        -> e.types
+	ConstructorSpace -> e.cons
+	ClassSpace       -> e.classes
+	OperatorSpace    -> e.operators
+}
+
+-- Returns the exports that the scope `s`, which `exportsOf` made, stands
+-- for. The tables are `s`'s own.
+fun exportsFrom(s : Scope) -> Exports {
+	let qualifiers = Map.new()
+	for (q, modules) in Map.entries(s.qualifiers) {
+		Map.put(qualifiers, q, Vec.map(modules, fun(m : Interface) = m.name))
+	}
+	Exports {
+		values     = s.values
+		types      = s.types
+		cons       = s.cons
+		classes    = s.classes
+		operators  = s.operators
+		methods    = s.methods
+		qualifiers = qualifiers
+	}
+}
+
+--- Returns `e` as a scope to read names in, with each qualifier naming the
+--- modules of `modules` it means. The namespaces are `e`'s own tables, so
+--- the scope must not be written to.
+fun exportsScope(modules : Map String Interface, e : Exports) -> Scope {
+	let qualifiers = Map.new()
+	for (q, names) in Map.entries(e.qualifiers) {
+		Map.put(qualifiers, q, named(modules, names))
+	}
+	Scope {
+		values      = e.values
+		types       = e.types
+		cons        = e.cons
+		classes     = e.classes
+		operators   = e.operators
+		methods     = e.methods
+		qualifiers  = qualifiers
+		resolved    = [Map.new(), Map.new(), Map.new(), Map.new(), Map.new()]
+		conflicts   = [Map.new(), Map.new(), Map.new(), Map.new(), Map.new()]
+		readBare    = [Set.new(), Set.new(), Set.new(), Set.new(), Set.new()]
+		readThrough = Set.new()
+		readMethods = Set.new()
+		readFields  = Set.new()
+		modules     = modules
+	}
+}
+
+-- A map of its own with `m`'s entries, in their order.
+fun copied(m : Map String String) -> Map String String {
+	let out = Map.new()
+	for (k, v) in Map.entries(m) { Map.put(out, k, v) }
+	out
+}
+
+-- The modules of `modules` that `names` names, in that order. A name of a
+-- module not finished yet names none: only a module of a component still
+-- being settled is one.
+fun named(modules : Map String Interface, names : Vec String) -> Vec Interface {
+	let out = Vec.new(len(names))
+	for name in names {
+		if let Some(m) = Map.get(modules, name) { Vec.push(out, m) }
+	}
+	out
 }
 
 --- The five, in a fixed order, so that a rule which applies to all of them is
@@ -281,7 +391,7 @@ fun readings(s : Scope, space : Namespace, name : String) -> Vec String {
 		if let Some(modules) = Map.get(s.qualifiers, prefix) {
 			for m in modules {
 				let before = len(out)
-				stepThrough(m, parts, k + 1, space, out)
+				stepThrough(s.modules, m, parts, k + 1, space, out)
 				if len(out) > before { Set.add(s.readThrough, prefix + " " + m.name) }
 			}
 		}
@@ -292,6 +402,7 @@ fun readings(s : Scope, space : Namespace, name : String) -> Vec String {
 -- Read `parts` from index `at` on, starting in `m`'s exports, and add what
 -- the last component means there to `out`.
 fun stepThrough(
+	modules : Map String Interface,
 	m : Interface,
 	parts : Vec String,
 	at : Int,
@@ -299,7 +410,7 @@ fun stepThrough(
 	out : Vec String,
 ) -> Unit {
 	if at == len(parts) - 1 {
-		return if let Some(target) = Map.get(spaceAt(m.exports, space), parts[at]) {
+		return if let Some(target) = Map.get(exportSpaceAt(m.exports, space), parts[at]) {
 			if !Vec.contains(out, target) { Vec.push(out, target) }
 		}
 	}
@@ -308,9 +419,9 @@ fun stepThrough(
 	var q = ""
 	for var end = at; end < len(parts) - 1; end = end + 1 {
 		q = if end == at { parts[at] } else { q + "." + parts[end] }
-		if let Some(modules) = Map.get(m.exports.qualifiers, q) {
-			for next in modules {
-				stepThrough(next, parts, end + 1, space, out)
+		if let Some(names) = Map.get(m.exports.qualifiers, q) {
+			for next in named(modules, names) {
+				stepThrough(modules, next, parts, end + 1, space, out)
 			}
 		}
 	}
@@ -340,8 +451,8 @@ fun reachable(s : Scope) -> Vec Interface {
 		if !Set.contains(seen, m.name) {
 			Set.add(seen, m.name)
 			Vec.push(out, m)
-			for modules in Map.values(m.exports.qualifiers) {
-				for next in modules { Vec.push(pending, next) }
+			for names in Map.values(m.exports.qualifiers) {
+				for next in named(s.modules, names) { Vec.push(pending, next) }
 			}
 		}
 	}
@@ -404,7 +515,9 @@ type Interface = Interface {
 	--- may omit.
 	exportList : Bool
 	--- The part of the module's scope an importer gets.
-	var exports : Scope
+	var exports : Exports
+	--- The types the module declares, by their internal names.
+	types : Vec String
 	--- The labels of each record constructor the module declares, in the
 	--- order it declares them, by the constructor's name as written.
 	fields : Map String (Vec String)
@@ -416,6 +529,14 @@ type Interface = Interface {
 	aliases : Map String String
 	--- The instances the module declares.
 	instances : Vec Instance
+	--- How many parameters each top-level function and class method the
+	--- module declares takes, by internal name. Filled by
+	--- `Turkey.Resolve.declare`, before the module is resolved.
+	arities : Map String Int
+	--- The group and the function each operator the module declares means,
+	--- by the operator's internal name, `M#<>`. Filled by
+	--- `Turkey.Resolve.operators`, before the module is resolved.
+	operators : Map String (Group, String)
 	--- Whether loading the module can do something a program that does not
 	--- use its names would notice: it has a `foreign` definition with a
 	--- body, a top-level statement, or a binding whose value is not a
@@ -423,6 +544,12 @@ type Interface = Interface {
 	var acts : Bool
 	--- Whether `summarize` has read the module.
 	var summarized : Bool
+	--- Whether nothing checked after the module's component can change the
+	--- type of anything the component declares (`Turkey.Types.settled`).
+	--- False until the component's types are checked, and for a component
+	--- that leaves the type of a top-level binding to the modules that use
+	--- it, as the value restriction lets it.
+	var sealed : Bool
 }
 
 --- An instance a module declares, as much as tells which modules it is
@@ -1168,17 +1295,21 @@ fun finish(l : Loader, names : Vec String) -> Unit {
 		)
 		let interface = Interface {
 			name       = o.name
-			imported   = o.imported
+			imported   = copied(o.imported)
 			file       = o.source.name
 			library    = o.library
 			exportList = Option.isSome(o.program.exportDecl)
-			exports    = newScope()
+			exports    = noExports()
+			types      = []
 			fields     = Map.new()
 			values     = Set.new()
 			aliases    = Map.new()
 			instances  = []
+			arities    = Map.new()
+			operators  = Map.new()
 			acts       = False
 			summarized = False
+			sealed     = False
 		}
 		Map.put(l.modules, o.name, interface)
 		Vec.push(modules, Module {
@@ -1210,7 +1341,7 @@ fun finish(l : Loader, names : Vec String) -> Unit {
 		let strict = !Diag.hasErrors()
 		let before = Diag.errorCount()
 		m.scope = scopeOf(l, m, strict)
-		m.interface.exports = exportsOf(l, m, strict && Diag.errorCount() == before)
+		m.interface.exports = exportsFrom(exportsOf(l, m, strict && Diag.errorCount() == before))
 	}
 	for m in modules { Vec.push(l.order, m) }
 	Vec.push(l.groups, modules)
@@ -1232,16 +1363,16 @@ fun settleTables(l : Loader, modules : Vec Module) -> Unit {
 		changed = False
 		for m in modules { m.scope = scopeOf(l, m, False) }
 		for m in modules {
-			let next = exportsOf(l, m, False)
+			let next = exportsFrom(exportsOf(l, m, False))
 			if !sameNames(next, m.interface.exports) { changed = True }
 			m.interface.exports = next
 		}
 	}
 }
 
-fun sameNames(a : Scope, b : Scope) -> Bool {
-	let xs = spaces(a)
-	let ys = spaces(b)
+fun sameNames(a : Exports, b : Exports) -> Bool {
+	let xs = exportSpaces(a)
+	let ys = exportSpaces(b)
 	for var i = 0; i < len(xs); i = i + 1 {
 		if len(xs[i]) != len(ys[i]) { return False }
 		for (k, v) in Map.entries(xs[i]) {
@@ -1249,9 +1380,9 @@ fun sameNames(a : Scope, b : Scope) -> Bool {
 		}
 	}
 	if len(a.qualifiers) != len(b.qualifiers) { return False }
-	for (q, modules) in Map.entries(a.qualifiers) {
+	for (q, names) in Map.entries(a.qualifiers) {
 		match Map.get(b.qualifiers, q) {
-			Some(others) -> if moduleNames(modules) != moduleNames(others) { return False }
+			Some(others) -> if Vec.sort(names) != Vec.sort(others) { return False }
 			None         -> return False
 		}
 	}
@@ -1331,6 +1462,7 @@ fun visible(b : Prims.Builtin, m : Module) -> Bool = match b {
 
 fun scopeOf(l : Loader, m : Module, strict : Bool) -> Scope {
 	let scope = newScope()
+	scope.modules = l.modules
 	-- `Prim.*` is spellable only from a library module, which is what keeps the
 	-- machine operations out of the language: the environment holds them for
 	-- every module, and this is the stage that says no.
@@ -1470,7 +1602,7 @@ fun bring(
 	-- only place one is given.
 	mergeQualifier(scope, alias, dep)
 	let chosen = match bare {
-		AllBare             -> dep.exports
+		AllBare             -> exportsScope(l.modules, dep.exports)
 		NoBare              -> newScope()
 		Listed(items, rest) -> listed(l, dep, items, rest, where, False, strict)
 	}
@@ -1508,12 +1640,12 @@ fun listed(
 	let result = newScope()
 	let chosen = spaces(result)
 	if rest {
-		let available = spaces(dep.exports)
+		let available = exportSpaces(dep.exports)
 		for var i = 0; i < len(chosen); i = i + 1 {
 			for (k, v) in Map.entries(available[i]) { Map.put(chosen[i], k, v) }
 		}
-		for (q, modules) in Map.entries(dep.exports.qualifiers) {
-			Map.put(result.qualifiers, q, modules)
+		for (q, names) in Map.entries(dep.exports.qualifiers) {
+			Map.put(result.qualifiers, q, named(l.modules, names))
 		}
 	}
 	for entry in items {
@@ -1524,9 +1656,9 @@ fun listed(
 		let at = if atEntry { Some(entry.item.span) } else { where }
 		if entry.item.qualifier {
 			match Map.get(dep.exports.qualifiers, entry.item.name) {
-				Some(modules) -> {
+				Some(names) -> {
 					discard(Map.delete(result.qualifiers, entry.item.name))
-					if under != "_" { Map.put(result.qualifiers, under, modules) }
+					if under != "_" { Map.put(result.qualifiers, under, named(l.modules, names)) }
 				}
 				None -> if strict {
 					report(
@@ -1570,7 +1702,7 @@ fun itemNames(
 		report("module '" + shown(dep) + "' does not export " + quoted(item.name), where)
 		return []
 	}
-	let available = spaces(dep.exports)
+	let available = exportSpaces(dep.exports)
 	let out = Vec.new(4)
 	for space in namespaces {
 		let i = namespaceIndex(space)
@@ -1667,8 +1799,8 @@ fun constructorMember(
 
 fun quoted(name : String) -> String = "'" + name + "'"
 
-fun namedAnywhere(s : Scope, name : String) -> Bool {
-	for space in spaces(s) {
+fun namedAnywhere(e : Exports, name : String) -> Bool {
+	for space in exportSpaces(e) {
 		if Map.contains(space, name) { return True }
 	}
 	False
@@ -2142,7 +2274,7 @@ fun settleParses(l : Loader, members : Vec Opened, modules : Vec Module) -> Bool
 		-- read again may be in them, and a cycle of exports would keep it.
 		for m in modules {
 			m.scope = newScope()
-			m.interface.exports = newScope()
+			m.interface.exports = noExports()
 		}
 	}
 	for o in members {
@@ -2432,14 +2564,14 @@ fun importUses(l : Loader, m : Module) -> Vec ImportUse {
 		}
 		if imp.rest {
 			var used = False
-			let exported = spaces(dep.exports)
+			let exported = exportSpaces(dep.exports)
 			for i in Int.range(0, len(exported)) {
 				for (short, target) in Map.entries(exported[i]) {
 					if readAs(i, short, target) { used = True }
 				}
 			}
-			for (q, modules) in Map.entries(dep.exports.qualifiers) {
-				for under in modules {
+			for (q, names) in Map.entries(dep.exports.qualifiers) {
+				for under in named(l.modules, names) {
 					if through(q, under) { used = True }
 				}
 			}
@@ -2449,7 +2581,10 @@ fun importUses(l : Loader, m : Module) -> Vec ImportUse {
 			let under = Option.unwrapOr(entry.rename, entry.item.name)
 			if under == "_" { continue }
 			if entry.item.qualifier {
-				let modules = Map.getOr(dep.exports.qualifiers, entry.item.name, [])
+				let modules = named(
+					l.modules,
+					Map.getOr(dep.exports.qualifiers, entry.item.name, []),
+				)
 				use(Entry(entry), Iter.any(modules, through(under, _)), False)
 				continue
 			}
@@ -2537,6 +2672,7 @@ fun fieldsOf(l : Loader, target : String) -> Vec String {
 fun noteDeclarations(m : Module) -> Unit {
 	for d in m.program.decls {
 		if let DType(t) = d {
+			Vec.push(m.interface.types, Prelude.internal(m.name, t.name))
 			for c in Option.unwrapOr(t.variants, []) {
 				if let Some(fields) = c.fields {
 					Map.put(m.interface.fields, c.name, Vec.map(fields, fun((name, _)) = name))

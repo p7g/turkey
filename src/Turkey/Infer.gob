@@ -6,6 +6,7 @@ export (
 	bindMethods,
 	checkExhaustiveness,
 	evaluationOrder,
+	recordDefaultRuns,
 )
 
 --- Constraint generation.
@@ -44,6 +45,7 @@ import Turkey.Classes as Classes
 import Turkey.Classes (
 	ClassTable(..),
 	ClassInfo(..),
+	DefaultRuns(..),
 	InstInfo(..),
 	MethodInfo(..),
 	MethodImpl(..),
@@ -191,6 +193,9 @@ type Generator = Generator {
 	--- Each instance declaration's own obligations, whose evidence
 	--- `Turkey.Evidence` reads into its plan once solving is over.
 	instanceChecks : Vec InstanceCheck
+	--- Each default body elaborated for a class of the component, with its
+	--- class and its method's name.
+	defaults : Vec (ClassInfo, String, MethodImpl)
 	--- Every hole, reported once solving is over (`reportGoals`).
 	goals : Vec Goal
 }
@@ -223,6 +228,7 @@ fun newGenerator(
 		partialHeaders = Map.new()
 		openings       = Vec.new(4)
 		instanceChecks = Vec.new(8)
+		defaults       = []
 		goals          = []
 	}
 }
@@ -688,6 +694,10 @@ fun letElseSurvived(s : Stmt) -> a =
 --- with a complete signature while types are inferred, and solving has since
 --- made each call a reference to the function it calls, so the references
 --- now give every dependency, and no guessed one.
+---
+--- Reads what each default method an instance of the component takes does
+--- with its dictionary (`ClassInfo.defaultRuns`), so `recordDefaultRuns` has
+--- run for this component and every earlier one.
 fun evaluationOrder(g : Generator, items : Vec Stmt) -> Vec Stmt {
 	let byKey = Map.new()
 	let ownerOf = Map.new()
@@ -708,8 +718,19 @@ fun evaluationOrder(g : Generator, items : Vec Stmt) -> Vec Stmt {
 	-- instance.
 	let order = Order { g = g, ownerOf = ownerOf, methods = Set.new(), self = None }
 	for check in g.instanceChecks {
-		for m in check.inst.decl.methods { Set.add(order.methods, methodKey(check.inst, m.name)) }
+		for m in check.methods { Set.add(order.methods, methodKey(check.inst, m.name)) }
 		for (name, _) in check.defaults { Set.add(order.methods, methodKey(check.inst, name)) }
+	}
+	-- What a default body of a class of the group references apart from
+	-- the dictionary it is defaulted into is the same in every instance, so
+	-- each body is read once. The body of an earlier component's default
+	-- references nothing of this group. What either does with that
+	-- dictionary is on its class (`recordDefaultRuns`).
+	let defaultEdges = Map.new()
+	for (info, name, impl) in g.defaults {
+		let edges = Set.new()
+		addReferences(order, ChFun(impl.decl), edges)
+		Map.put(defaultEdges, defaultKey(info.name, name), edges)
 	}
 	let graph = Map.new()
 	for var i = 0; i < len(items); i = i + 1 {
@@ -731,28 +752,26 @@ fun evaluationOrder(g : Generator, items : Vec Stmt) -> Vec Stmt {
 			))
 			Set.add(whole, key)
 		}
-		for m in inst.decl.methods {
+		for m in check.methods {
 			let edges = Set.new()
 			addReferences(order, ChFun(m), edges)
 			addMethod(m.name, edges)
 		}
-		let defaults = match Map.get(g.classes.classes, inst.cls) {
-			Some(info) -> info.defaults
+		let runs = match Map.get(g.classes.classes, inst.cls) {
+			Some(info) -> info.defaultRuns
 			None       -> Map.new()
 		}
-		-- The instance's own dictionary, which a default is applied to, reaches
-		-- the default's body only as its `selfName`, so the uses there give
-		-- every method of the instance the default runs.
+		-- The instance's own dictionary is what a default it takes is applied
+		-- to, so what the default does with that dictionary gives every
+		-- method of the instance the default runs.
 		for (name, _) in check.defaults {
 			let edges = Set.new()
-			if let Some(impl) = Map.get(defaults, name) {
-				let own = Order {
-					g       = g
-					ownerOf = ownerOf
-					methods = order.methods
-					self    = Some((impl.selfName, inst))
-				}
-				addReferences(own, ChFun(impl.decl), edges)
+			if let Some(shared) = Map.get(defaultEdges, defaultKey(inst.cls, name)) {
+				for key in Set.elements(shared) { Set.add(edges, key) }
+			}
+			if let Some(r) = Map.get(runs, name) {
+				for m in r.methods { Set.add(edges, methodOrInstance(order, inst, Some(m))) }
+				if r.whole { Set.add(edges, instanceKey(inst)) }
 			}
 			addMethod(name, edges)
 		}
@@ -908,6 +927,29 @@ fun initializationOrder(graph : Map String (Set.Set String), items : Vec Stmt) -
 	out
 }
 
+--- Records on each class of the component what each of its default bodies
+--- does with the dictionary it is defaulted into (`ClassInfo.defaultRuns`),
+--- for `evaluationOrder` of this component and of every later one with an
+--- instance that takes the default. Run it once the component is solved and
+--- its evidence is read out.
+fun recordDefaultRuns(g : Generator) -> Unit {
+	for (info, name, impl) in g.defaults {
+		let runs = DefaultRuns { methods = [], whole = False }
+		let own = Order {
+			g       = g
+			ownerOf = Map.new()
+			methods = Set.new()
+			self    = Some((impl.selfName, runs))
+		}
+		addUses(own, ChFun(impl.decl), Set.new())
+		Map.put(info.defaultRuns, name, runs)
+	}
+}
+
+-- The key `evaluationOrder` keeps the edges of the default body of the
+-- method `name` of the class `cls` under.
+fun defaultKey(cls : String, name : String) -> String = cls + "." + name
+
 -- What `evaluationOrder` reads to find a node's edges.
 type Order = Order {
 	g : Generator
@@ -915,9 +957,9 @@ type Order = Order {
 	ownerOf : Map Int String
 	-- The key of every instance method of the group, by `methodKey`.
 	methods : Set.Set String
-	-- In a default method's body, the name its instance's own dictionary
-	-- arrives under, and that instance.
-	self : Option (String, InstInfo)
+	-- In a default method's body, the name the dictionary it is defaulted
+	-- into arrives under, and what records each use of that dictionary.
+	self : Option (String, DefaultRuns)
 }
 
 -- Adds to `edges` the key of each item that `c` references, and of each
@@ -962,8 +1004,8 @@ fun addUses(order : Order, c : Child, edges : Set.Set String) -> Unit {
 -- of it, or any of its methods if `method` is `None`, and any method of each
 -- dictionary it is built from. A derived instance's methods have no nodes of
 -- their own, and stand for the instance's. A dictionary given to the
--- definition is the caller's to account for, except the instance's own in a
--- default method.
+-- definition is the caller's to account for, except the one a default method
+-- is defaulted into, whose uses `order.self` records.
 fun addEvidence(
 	order : Order,
 	hole : Hole,
@@ -975,12 +1017,16 @@ fun addEvidence(
 			Set.add(edges, methodOrInstance(order, inst, method))
 			for h in holes { addEvidence(order, h, None, edges) }
 		}
-		Some(ByGiven(name, path, _)) -> if let Some((selfName, inst)) = order.self {
+		Some(ByGiven(name, path, _)) -> if let Some((selfName, runs)) = order.self {
 			if name == selfName {
-				-- A superclass of the instance's own is reached through the
-				-- instance's node.
-				let at = if len(path) == 0 { method } else { None }
-				Set.add(edges, methodOrInstance(order, inst, at))
+				-- A superclass of that dictionary's class is reached through
+				-- the whole dictionary.
+				match (len(path) == 0, method) {
+					(True, Some(m)) -> if !Vec.contains(runs.methods, m) {
+						Vec.push(runs.methods, m)
+					}
+					_ -> { runs.whole = True }
+				}
 			}
 		}
 		Some(Same(other)) -> addEvidence(order, other, method, edges)
@@ -1386,16 +1432,12 @@ fun checkClassEqualities(classes : ClassTable, info : ClassInfo, own : Pred) -> 
 
 -- Returns the method's own equalities, each where its context wrote it.
 fun writtenEqualities(m : MethodInfo) -> Vec Given {
-	let spans = Vec.new(2)
-	for p in m.decl.context {
-		if let PEq(_, _) = p.kind { Vec.push(spans, p.span) }
-	}
 	let equalities = Classes.methodEqualities(m)
 	let out = Vec.new(len(equalities))
 	for var i = 0; i < len(equalities); i = i + 1 {
 		Vec.push(out, Given {
 			pred      = equalities[i]
-			span      = Some(if i < len(spans) { spans[i] } else { m.decl.span })
+			span      = Some(if i < len(m.equalitySpans) { m.equalitySpans[i] } else { m.span })
 			grantedBy = None
 		})
 	}
@@ -1416,7 +1458,7 @@ fun bindMethods(g : Generator) -> Unit {
 							+ m.name
 							+ "' has the same name as "
 							+ "an existing function; rename one of them",
-						Some(m.decl.span),
+						Some(m.span),
 					)
 				}
 			} else {
@@ -1427,7 +1469,7 @@ fun bindMethods(g : Generator) -> Unit {
 					(None, None) -> C.noBinder
 					(None, Some(_)) -> bug(
 						"the class method '" + m.name + "' has no binder",
-						Some(m.decl.span),
+						Some(m.span),
 					)
 				}
 				C.define(g.env, id, m.name, Binding { scheme = m.scheme, mutable = False })
@@ -1450,29 +1492,28 @@ fun genMethodBodies(
 ) -> Unit {
 	for decl in classDecls {
 		let info = classNamed(g, decl.name)
-		for (_, m) in Map.entries(info.methods) {
-			if let Some(_) = m.decl.body {
+		for methodDecl in decl.methods {
+			let Some(m) = Map.get(info.methods, methodDecl.name) else { continue }
+			if m.hasDefault {
 				let sk = Classes.newSkolems()
 				discard(Classes.skolemBind(sk, info.cvar, info.param))
 				-- One elaboration of a default serves every instance: its own
 				-- class dictionary arrives under a name each instance rebinds
 				-- as its dictionary is built.
 				Diag.beginUnit()
-				Map.put(
-					info.defaults,
-					m.name,
-					checkMethod(
-						g,
-						m,
-						sk,
-						[],
-						[],
-						[],
-						"the default definition of '" + m.name + "'",
-						None,
-						Some(dictName(m.cls)),
-					),
+				let impl = checkMethod(
+					g,
+					m,
+					sk,
+					[],
+					[],
+					[],
+					"the default definition of '" + m.name + "'",
+					methodDecl,
+					Some(dictName(m.cls)),
 				)
+				Map.put(info.defaults, m.name, impl)
+				Vec.push(g.defaults, (info, m.name, impl))
 				let _ = Diag.endUnit()
 			}
 		}
@@ -1484,7 +1525,7 @@ fun genMethodBodies(
 		for q in inst.context { Vec.push(params, dictName(q.name)) }
 		let plan = Classes.newInstancePlan(params)
 		inst.plan = Some(plan)
-		genInstance(g, inst, info, plan)
+		genInstance(g, inst, info, plan, Some(decl))
 		-- The instance's context is named once and shared by every method,
 		-- because that is how it is bound: once, when the dictionary is built.
 		for methodDecl in decl.methods {
@@ -1515,7 +1556,7 @@ fun genMethodBodies(
 					plan.params,
 					equalities,
 					"instance '" + decl.cls + " " + Ty.show(inst.head) + "'",
-					Some(methodDecl),
+					methodDecl,
 					None,
 				),
 			)
@@ -1543,17 +1584,24 @@ fun genInstance(
 	inst : InstInfo,
 	info : ClassInfo,
 	plan : Classes.InstancePlan,
+	written : Option InstanceDecl,
 ) -> Unit {
+	-- A derived instance has no declaration: it writes no context and no
+	-- method.
+	let (writtenContext, methods) = match written {
+		Some(d) -> (d.context, d.methods)
+		None    -> ([], [])
+	}
 	let sk = Classes.newSkolems()
 	for v in Ty.varsOf([inst.head]) {
 		discard(Classes.skolemBind(sk, v, Map.getOr(inst.names, v.id, "a")))
 	}
 	let head = Classes.skolemApply(sk, inst.head)
 	let self = Ty.pred(inst.cls, [head])
-	let where = Some(inst.decl.span)
+	let where = Some(inst.span)
 	let classSpans = Vec.new(len(inst.context))
 	let equalitySpans = Vec.new(len(inst.equalities))
-	for p in inst.decl.context {
+	for p in writtenContext {
 		match p.kind {
 			PEq(_, _) -> Vec.push(equalitySpans, p.span)
 			_         -> Vec.push(classSpans, p.span)
@@ -1579,9 +1627,9 @@ fun genInstance(
 	}
 	let defaults = Vec.new(2)
 	let defined = Set.new()
-	for m in inst.decl.methods { Set.add(defined, m.name) }
-	for (name, _) in Map.entries(info.defaults) {
-		if Set.contains(defined, name) { continue }
+	for m in methods { Set.add(defined, m.name) }
+	for (name, m) in Map.entries(info.methods) {
+		if !m.hasDefault || Set.contains(defined, name) { continue }
 		-- A derived instance writes this one itself (`Turkey.Lower`).
 		if Classes.isDerivedMethod(inst, name) { continue }
 		let hole = newHole()
@@ -1612,6 +1660,7 @@ fun genInstance(
 	emit(g, instanceImplication(givens, self, sk, CAnd(wanteds), where))
 	Vec.push(g.instanceChecks, InstanceCheck {
 		inst       = inst
+		methods    = methods
 		supers     = supers
 		equalities = holes
 		defaults   = defaults
@@ -1640,7 +1689,7 @@ fun derivedFields(g : Generator, inst : InstInfo, sk : Skolems, wanteds : Vec Co
 	let tycon = Classes.headTycon(inst.head)
 	let info = match Classes.derivableInfo(g.decls, tycon) {
 		Some(i) -> i
-		None -> bug("a derived instance for the unknown type '" + tycon + "'", Some(inst.decl.span))
+		None    -> bug("a derived instance for the unknown type '" + tycon + "'", Some(inst.span))
 	}
 	let atFields = Classes.derivedFieldClass(inst.cls, tycon)
 	let required = "the derived '" + Classes.showDeclared(inst) + "'"
@@ -1649,7 +1698,7 @@ fun derivedFields(g : Generator, inst : InstInfo, sk : Skolems, wanteds : Vec Co
 		Right(found) -> found
 		Left(_) -> bug(
 			"a derived instance whose fields cannot have its class",
-			Some(inst.decl.span),
+			Some(inst.span),
 		)
 	}
 	let seen = Set.new()
@@ -1739,7 +1788,7 @@ fun derivedAt(g : Generator, info : TyconInfo, inst : InstInfo) -> Span {
 			return d.span
 		}
 	}
-	inst.decl.span
+	inst.span
 }
 
 -- Checks every instance derived and not checked yet, as `genInstance`
@@ -1757,7 +1806,7 @@ fun genDerived(g : Generator) -> Bool {
 		for q in inst.context { Vec.push(params, dictName(q.name)) }
 		let plan = Classes.newInstancePlan(params)
 		inst.plan = Some(plan)
-		genInstance(g, inst, classNamed(g, inst.cls), plan)
+		genInstance(g, inst, classNamed(g, inst.cls), plan, None)
 	}
 	any
 }
@@ -1891,9 +1940,7 @@ fun spanAt(spans : Vec Span, i : Int) -> Option Span =
 
 fun instanceFor(g : Generator, decl : InstanceDecl) -> InstInfo {
 	for inst in Map.getOr(g.classes.instances, decl.cls, []) {
-		if inst.decl.span.line == decl.span.line
-				&& inst.decl.span.col == decl.span.col
-				&& inst.decl.span.file == decl.span.file {
+		if inst.span == decl.span {
 			return inst
 		}
 	}
@@ -1914,7 +1961,7 @@ fun checkMethod(
 	contextNames : Vec String,
 	equalities : Array Pred,
 	what : String,
-	override : Option FunDecl,
+	decl : FunDecl,
 	self : Option String,
 ) -> MethodImpl {
 	for v in m.scheme.quantified {
@@ -1957,10 +2004,6 @@ fun checkMethod(
 	-- read.
 	for q in equalities { Vec.push(givens, (dictName(q.name), q)) }
 
-	let decl = match override {
-		Some(d) -> d
-		None    -> m.decl
-	}
 	-- The method's own name, unqualified: messages name its class apart.
 	let method = Binders.nameAt(g.binders, decl.id, decl.span)
 	push(g)

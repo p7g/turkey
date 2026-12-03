@@ -4,11 +4,11 @@ export (
 	InstancePlan(..),
 	newInstancePlan,
 	MethodInfo(..),
-	hasDefault,
 	methodDicts,
 	methodEqualities,
 	methodEvidence,
 	ClassInfo(..),
+	DefaultRuns(..),
 	classKind,
 	InstInfo(..),
 	instCon,
@@ -223,7 +223,9 @@ type MethodImpl = MethodImpl {
 --- applied to. It was found over the skolems `skolems` maps the head's
 --- variables to, as a method body's is.
 type InstancePlan = InstancePlan {
-	params              : Vec String
+	params : Vec String
+	--- The methods the instance defines. One it does not define is its
+	--- class's default (`ClassInfo.defaults`).
 	methods             : Map String MethodImpl
 	supers              : Map String Evidence
 	var superEqualities : Vec Evidence
@@ -252,16 +254,21 @@ fun newInstancePlan(params : Vec String) -> InstancePlan = InstancePlan {
 --- `[Semigroup a] fun(a, a) -> a` -- which is what makes a method call demand an
 --- instance without the caller doing anything special.
 type MethodInfo = MethodInfo {
-	name     : String
-	cls      : String
-	scheme   : Scheme
-	decl     : FunDecl
-	classVar : VarCell
+	name   : String
+	cls    : String
+	scheme : Scheme
+	--- Where the method is declared, or no place in the source for a
+	--- generated class's.
+	span : Span
+	--- Whether the class gives the method a default body.
+	hasDefault : Bool
+	--- Where the method's own context writes each of its equalities, in
+	--- order.
+	equalitySpans : Vec Span
+	classVar      : VarCell
 	--- Quantified variable id -> the name it was written as.
 	names : Map Int String
 }
-
-fun hasDefault(m : MethodInfo) -> Bool = Option.isSome(m.decl.body)
 
 --- Returns the method's own context that arrives as dictionaries, per call:
 --- its class predicates, in order.
@@ -304,11 +311,25 @@ type ClassInfo = ClassInfo {
 	--- position and one table decides what those mean.
 	families : Map String String
 	--- Method name -> the elaborated default body, shared by every instance that
-	--- does not override it. Filled in by the generator.
+	--- does not override it. Filled in by the generator, for the lowering.
 	defaults : Map String MethodImpl
+	--- Method name -> what its default body does with the dictionary it is
+	--- defaulted into. Filled once the class's component is solved, and
+	--- read to order the items of each component that takes the default.
+	defaultRuns : Map String DefaultRuns
 }
 
 fun classKind(info : ClassInfo) -> Kind = info.cvar.kind
+
+--- What a default method's body does with the dictionary of the instance it
+--- is defaulted into.
+type DefaultRuns = DefaultRuns {
+	--- The methods of that dictionary the body calls, each once.
+	methods : Vec String
+	--- Whether any method of that dictionary may run: the body passes it
+	--- on, or reaches a superclass through it.
+	var whole : Bool
+}
 
 type InstInfo = InstInfo {
 	cls  : String
@@ -319,8 +340,11 @@ type InstInfo = InstInfo {
 	--- The equalities of the context, one per coercion parameter, in order.
 	--- They follow the dictionaries, and every use proves them at its types.
 	equalities : Vec Pred
-	decl       : InstanceDecl
-	names      : Map Int String
+	--- Where the instance is declared: its declaration, the declaration of
+	--- the type a derived one is for, or no place in the source for one the
+	--- compiler makes on demand.
+	span  : Span
+	names : Map Int String
 	--- Family name -> what it is at this head, over the head's own variables.
 	families : Map String Ty.Type
 	--- What the evaluator needs to build this dictionary. Set by the generator
@@ -423,6 +447,10 @@ type ClassTable = ClassTable {
 	--- `carriedKey`. `Turkey.Infer.derivedFields` writes it as it checks the
 	--- instance, and `Turkey.Lower` reads it as it writes the method.
 	carried : Map String Carried
+	--- The instances made on demand that the generator checks nothing of
+	--- (a generated class's, `Typed`'s, and `Debug`'s for functions), until
+	--- `Turkey.Evidence` gives each its plan.
+	unplanned : Vec InstInfo
 }
 
 --- An existential constructor opened by a derived `debug`: the rigid
@@ -509,6 +537,7 @@ fun newClassTable(decls : DeclTable) -> ClassTable = ClassTable {
 	simplify      = fun(_, _, _) = bug("a derivation was begun with no solver to simplify it", None)
 	selfReach     = Decls.newSelfReach()
 	carried       = Map.new()
+	unplanned     = []
 }
 
 -- -- dictionary slots ---------------------------------------------------------------
@@ -627,16 +656,17 @@ fun registerAll(
 		}
 		Vec.push(kept, (d, owner))
 		Map.put(t.classes, d.name, ClassInfo {
-			name       = d.name
-			param      = d.param
-			cvar       = Ty.freshVar(1)
-			supers     = Vec.new(2)
-			equalities = Vec.new(1)
-			methods    = Map.new()
-			span       = Some(d.span)
-			module_    = owner
-			families   = Map.new()
-			defaults   = Map.new()
+			name        = d.name
+			param       = d.param
+			cvar        = Ty.freshVar(1)
+			supers      = Vec.new(2)
+			equalities  = Vec.new(1)
+			methods     = Map.new()
+			span        = Some(d.span)
+			module_     = owner
+			families    = Map.new()
+			defaults    = Map.new()
+			defaultRuns = Map.new()
 		})
 		declareFamilies(t, d)
 	}
@@ -663,9 +693,9 @@ fun registerAll(
 	-- An instance reported here is left out of the table.
 	let registered = []
 	for (d, owner) in instances {
-		if let Some(inst) = resolveInstance(t, d, owner) { Vec.push(registered, inst) }
+		if let Some(inst) = resolveInstance(t, d, owner) { Vec.push(registered, (inst, d)) }
 	}
-	for inst in registered { checkInstance(t, inst) }
+	for (inst, d) in registered { checkInstance(t, inst, d) }
 }
 
 -- The class half of an existential constructor's bracket. The declaration
@@ -895,15 +925,26 @@ fun resolveClass(t : ClassTable, d : ClassDecl) -> Unit {
 			}
 		}
 		Map.put(info.methods, decl.name, MethodInfo {
-			name     = decl.name
-			cls      = d.name
-			scheme   = s
-			decl     = decl
-			classVar = info.cvar
-			names    = names
+			name          = decl.name
+			cls           = d.name
+			scheme        = s
+			span          = decl.span
+			hasDefault    = Option.isSome(decl.body)
+			equalitySpans = spansOfEqualities(decl.context)
+			classVar      = info.cvar
+			names         = names
 		})
 		Map.put(t.owner, decl.name, d.name)
 	}
+}
+
+-- Returns where `context` writes each of its equalities, in order.
+fun spansOfEqualities(context : Vec Ast.Pred) -> Vec Span {
+	let spans = []
+	for p in context {
+		if let PEq(_, _) = p.kind { Vec.push(spans, p.span) }
+	}
+	spans
 }
 
 -- A method's declared type, read off its annotations.
@@ -1183,7 +1224,7 @@ fun resolveInstance(t : ClassTable, d : InstanceDecl, owner : String) -> Option 
 		head = h
 		context
 		equalities
-		decl = d
+		span = d.span
 		names
 		families
 		plan    = None
@@ -1293,7 +1334,7 @@ fun strayIn(tes : Vec Type, bound : Map String Ty.Type) -> Option (String, Span)
 -- Where `other` is declared, for a message about an instance in `module_`.
 fun declaredAt(other : InstInfo, module_ : String) -> String {
 	if other.module_ == "" { return " by the compiler" }
-	let at = " at " + Source.showSpan(other.decl.span)
+	let at = " at " + Source.showSpan(other.span)
 	if other.module_ == module_ { at } else { " in '" + P.display(other.module_) + "'" + at }
 }
 
@@ -1554,10 +1595,10 @@ fun checkHeadShape(d : InstanceDecl, h : Ty.Type) -> Bool {
 
 -- The method roster. The superclasses are the solver's to check
 -- (`Turkey.Infer.genInstance`).
-fun checkInstance(t : ClassTable, inst : InstInfo) -> Unit {
+fun checkInstance(t : ClassTable, inst : InstInfo, d : InstanceDecl) -> Unit {
 	let info = classNamed(t, inst.cls)
 	let defined = Set.new()
-	for m in inst.decl.methods {
+	for m in d.methods {
 		let resolved = match memberNamed(Map.keys(info.methods), m.name) {
 			Some(r) -> r
 			None -> {
@@ -1583,7 +1624,7 @@ fun checkInstance(t : ClassTable, inst : InstInfo) -> Unit {
 	}
 	let missing = Vec.new(2)
 	for (name, m) in Map.entries(info.methods) {
-		if !Set.contains(defined, name) && !hasDefault(m) {
+		if !Set.contains(defined, name) && !m.hasDefault {
 			Vec.push(missing, "'" + surfaceMember(name) + "'")
 		}
 	}
@@ -1593,7 +1634,7 @@ fun checkInstance(t : ClassTable, inst : InstInfo) -> Unit {
 				+ showInstance(inst.cls, inst.head)
 				+ "' does not define "
 				+ String.join(Vec.sort(missing), ", "),
-			Some(inst.decl.span),
+			Some(inst.span),
 		)
 	}
 }
@@ -1723,16 +1764,17 @@ fun ensureGenerated(t : ClassTable, cls : String) -> ClassInfo {
 	}
 	let cell = Ty.freshVar(1)
 	let info = ClassInfo {
-		name       = cls
-		param      = "r"
-		cvar       = cell
-		supers     = []
-		equalities = []
-		methods    = Map.new()
-		span       = None
-		module_    = ""
-		families   = Map.new()
-		defaults   = Map.new()
+		name        = cls
+		param       = "r"
+		cvar        = cell
+		supers      = []
+		equalities  = []
+		methods     = Map.new()
+		span        = None
+		module_     = ""
+		families    = Map.new()
+		defaults    = Map.new()
+		defaultRuns = Map.new()
 	}
 	Map.put(t.classes, cls, info)
 	let receiver = TVar(cell)
@@ -1772,23 +1814,14 @@ fun ensureGenerated(t : ClassTable, cls : String) -> ClassInfo {
 	for (which, ty) in members {
 		let name = accessor(cls, which)
 		Map.put(info.methods, name, MethodInfo {
-			name   = name
-			cls    = cls
-			scheme = Ty.generalize(ty, 0, [pred])
-			decl = FunDecl {
-				id          = 0
-				span        = generatedSpan()
-				name        = name
-				nameSpan    = generatedSpan()
-				params      = []
-				ret         = None
-				body        = None
-				context     = []
-				monomorphic = False
-				symbol      = None
-			}
-			classVar = cell
-			names    = names
+			name          = name
+			cls           = cls
+			scheme        = Ty.generalize(ty, 0, [pred])
+			span          = generatedSpan()
+			hasDefault    = False
+			equalitySpans = []
+			classVar      = cell
+			names         = names
 		})
 		Map.put(t.owner, name, cls)
 	}
@@ -1883,20 +1916,8 @@ fun synthesize(t : ClassTable, p : Pred) -> Option InstInfo {
 		head       = general
 		context    = []
 		equalities = []
-		decl = InstanceDecl {
-			span    = generatedSpan()
-			cls     = cls
-			clsSpan = generatedSpan()
-			head = Type {
-				id   = 0
-				span = generatedSpan()
-				kind = TECon(cls, [])
-			}
-			context  = []
-			methods  = []
-			families = []
-		}
-		names = Map.new()
+		span       = generatedSpan()
+		names      = Map.new()
 		families
 		plan    = None
 		module_ = ""
@@ -1906,6 +1927,7 @@ fun synthesize(t : ClassTable, p : Pred) -> Option InstInfo {
 		Some(found) -> Vec.push(found, inst)
 		None        -> Map.put(t.instances, cls, [inst])
 	}
+	Vec.push(t.unplanned, inst)
 	Some(inst)
 }
 
@@ -2095,25 +2117,18 @@ fun deriveTyped(t : ClassTable, p : Pred) -> Option InstInfo {
 		head       = general
 		context    = context
 		equalities = []
-		decl = InstanceDecl {
-			span     = generatedSpan()
-			cls      = P.typedClass
-			clsSpan  = generatedSpan()
-			head = Type { id = 0, span = generatedSpan(), kind = TECon(P.typedClass, Vec.new(1)) }
-			context  = Vec.new(1)
-			methods  = Vec.new(1)
-			families = Vec.new(1)
-		}
-		names    = Map.new()
-		families = Map.new()
-		plan     = None
-		module_  = ""
-		derived  = False
+		span       = generatedSpan()
+		names      = Map.new()
+		families   = Map.new()
+		plan       = None
+		module_    = ""
+		derived    = False
 	}
 	match Map.get(t.instances, P.typedClass) {
 		Some(found) -> Vec.push(found, inst)
 		None        -> Map.put(t.instances, P.typedClass, [inst])
 	}
+	Vec.push(t.unplanned, inst)
 	Some(inst)
 }
 
@@ -2139,25 +2154,18 @@ fun deriveFunctionDebug(t : ClassTable, p : Pred) -> Unit {
 		head       = TFun(Array.init(arity, fun(_) = Ty.tvar(1)), Ty.tvar(1))
 		context    = []
 		equalities = []
-		decl = InstanceDecl {
-			span     = generatedSpan()
-			cls      = P.debugClass
-			clsSpan  = generatedSpan()
-			head = Type { id = 0, span = generatedSpan(), kind = TECon(P.debugClass, Vec.new(1)) }
-			context  = Vec.new(1)
-			methods  = Vec.new(1)
-			families = Vec.new(1)
-		}
-		names    = Map.new()
-		families = Map.new()
-		plan     = None
-		module_  = ""
-		derived  = False
+		span       = generatedSpan()
+		names      = Map.new()
+		families   = Map.new()
+		plan       = None
+		module_    = ""
+		derived    = False
 	}
 	match Map.get(t.instances, P.debugClass) {
 		Some(found) -> Vec.push(found, inst)
 		None        -> Map.put(t.instances, P.debugClass, [inst])
 	}
+	Vec.push(t.unplanned, inst)
 }
 
 --- Returns whether `inst` is the `Debug` instance for functions of one arity
@@ -2674,20 +2682,12 @@ fun begin(
 		head       = general
 		context    = []
 		equalities = []
-		decl = InstanceDecl {
-			span     = span
-			cls      = cls
-			clsSpan  = span
-			head     = Type { id = 0, span = span, kind = TECon(info.name, Vec.new(1)) }
-			context  = Vec.new(1)
-			methods  = Vec.new(1)
-			families = Vec.new(1)
-		}
-		names    = names
-		families = Map.new()
-		plan     = None
-		module_  = ""
-		derived  = True
+		span       = span
+		names      = names
+		families   = Map.new()
+		plan       = None
+		module_    = ""
+		derived    = True
 	}
 	match Map.get(t.instances, cls) {
 		Some(found) -> Vec.push(found, inst)
@@ -3544,7 +3544,7 @@ fun checkEntry(t : ClassTable, d : TypeDecl, entry : Derive) -> Bool {
 					+ " has an instance of "
 					+ cls
 					+ " at "
-					+ Source.showSpan(inst.decl.span)
+					+ Source.showSpan(inst.span)
 					+ ", so "
 					+ refusal
 					+ " cannot refuse it; remove one of them",
@@ -3556,7 +3556,7 @@ fun checkEntry(t : ClassTable, d : TypeDecl, entry : Derive) -> Bool {
 					+ " already has an instance of "
 					+ cls
 					+ " at "
-					+ Source.showSpan(inst.decl.span)
+					+ Source.showSpan(inst.span)
 					+ ", so it cannot also derive one; "
 					+ "remove one of them",
 				at,

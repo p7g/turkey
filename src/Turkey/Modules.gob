@@ -527,6 +527,12 @@ type Interface = Interface {
 	--- The head of what each alias the module declares stands for, when
 	--- that is a named type: both are internal names.
 	aliases : Map String String
+	--- The constructors of each type the module declares with variants, by
+	--- the type's internal name: each constructor's name as written.
+	variants : Map String (Vec String)
+	--- The methods and associated types of each class the module declares,
+	--- by the class's internal name: each member's name as written.
+	classMembers : Map String (Vec String)
 	--- The instances the module declares.
 	instances : Vec Instance
 	--- How many parameters each top-level function and class method the
@@ -583,12 +589,6 @@ type Loader = Loader {
 	groups : Vec (Vec Module)
 	--- Modules the walk has read whose component is not finished yet.
 	open : Map String Opened
-	--- Internal type name -> its constructors' short names, so a `T(..)` in an
-	--- export or import list can be answered for a type this module did not
-	--- itself declare.
-	variants : Map String (Vec String)
-	--- Internal class name -> its exported methods and associated families.
-	classMembers : Map String (Vec String)
 	--- The entry's file, as the program was given it.
 	var entry : String
 	--- Directory -> the names in it, for spelling a module's path exactly.
@@ -637,8 +637,6 @@ fun newLoader(search : Array String) -> Loader = Loader {
 	order              = Vec.new(8)
 	groups             = Vec.new(8)
 	open               = Map.new()
-	variants           = Map.new()
-	classMembers       = Map.new()
 	entry              = ""
 	listings           = Map.new()
 	documents          = Map.new()
@@ -1283,8 +1281,6 @@ fun finish(l : Loader, names : Vec String) -> Unit {
 		}
 	}
 
-	for o in members { register(l, o) }
-
 	let modules = Vec.new(len(members))
 	for o in members {
 		checkForeignPlacement(Prelude.writtenName(o.name), o.program, o.library)
@@ -1294,24 +1290,27 @@ fun finish(l : Loader, names : Vec String) -> Unit {
 			Source.span(o.source.name, 1, 1),
 		)
 		let interface = Interface {
-			name       = o.name
-			imported   = copied(o.imported)
-			file       = o.source.name
-			library    = o.library
-			exportList = Option.isSome(o.program.exportDecl)
-			exports    = noExports()
-			types      = []
-			fields     = Map.new()
-			values     = Set.new()
-			aliases    = Map.new()
-			instances  = []
-			arities    = Map.new()
-			operators  = Map.new()
-			acts       = False
-			summarized = False
-			sealed     = False
+			name         = o.name
+			imported     = copied(o.imported)
+			file         = o.source.name
+			library      = o.library
+			exportList   = Option.isSome(o.program.exportDecl)
+			exports      = noExports()
+			types        = []
+			fields       = Map.new()
+			values       = Set.new()
+			aliases      = Map.new()
+			variants     = Map.new()
+			classMembers = Map.new()
+			instances    = []
+			arities      = Map.new()
+			operators    = Map.new()
+			acts         = False
+			summarized   = False
+			sealed       = False
 		}
 		Map.put(l.modules, o.name, interface)
+		register(l, o, interface)
 		Vec.push(modules, Module {
 			name      = o.name
 			imported  = o.imported
@@ -1411,18 +1410,18 @@ fun addAll(into : Set.Set String, from : Set.Set String) -> Unit {
 -- Record what a module declares that other modules' tables ask about: its
 -- types' constructors and its classes' members. Registering a module again
 -- replaces what it registered before.
-fun register(l : Loader, o : Opened) -> Unit {
+fun register(l : Loader, o : Opened, interface : Interface) -> Unit {
 	for d in o.program.decls {
 		match d {
 			DType(t) -> {
 				let name = Prelude.internal(o.name, t.name)
 				match t.variants {
-					Some(vs) -> Map.put(l.variants, name, Vec.map(vs, conName))
-					None     -> discard(Map.delete(l.variants, name))
+					Some(vs) -> Map.put(interface.variants, name, Vec.map(vs, conName))
+					None     -> discard(Map.delete(interface.variants, name))
 				}
 			}
 			DClass(c) -> Map.put(
-				l.classMembers,
+				interface.classMembers,
 				Prelude.internal(o.name, c.name),
 				Vec.append(Vec.map(c.methods, funName), Vec.map(c.families, famName)),
 			)
@@ -1813,13 +1812,23 @@ fun subsOf(l : Loader, dep : Interface, item : ExportItem) -> Vec String =
 		None      -> subsFrom(item, variantsOf(l, Map.get(dep.exports.types, item.name)))
 	}
 
-fun membersOf(l : Loader, cls : String) -> Vec String =
-	Map.getOr(l.classMembers, cls, [])
-
-fun variantsOf(l : Loader, target : Option String) -> Vec String = match target {
-	None       -> []
-	Some(name) -> Map.getOr(l.variants, name, [])
+fun membersOf(l : Loader, cls : String) -> Vec String = match declarer(l, cls) {
+	Some(m) -> Map.getOr(m.classMembers, cls, [])
+	None    -> []
 }
+
+fun variantsOf(l : Loader, target : Option String) -> Vec String {
+	let Some(name) = target else { return [] }
+	match declarer(l, name) {
+		Some(m) -> Map.getOr(m.variants, name, [])
+		None    -> []
+	}
+}
+
+-- Returns the interface of the module that declares `name`, an internal
+-- name, if that module has been read.
+fun declarer(l : Loader, name : String) -> Option Interface =
+	Map.get(l.modules, Prelude.moduleOf(name)?)
 
 -- `T` names the type alone; `T(..)` every constructor; `T(A, B)` those.
 fun subsFrom(item : ExportItem, all : Vec String) -> Vec String = match item.subs {
@@ -2268,7 +2277,7 @@ fun settleParses(l : Loader, members : Vec Opened, modules : Vec Module) -> Bool
 				known
 			}
 			if !Parser.decide(o.parsed, isType) { return False }
-			if len(aliases) > 0 { register(l, o) }
+			if len(aliases) > 0 { register(l, o, modules[i].interface) }
 		}
 		-- Made from the trees as first read: a constructor of a declaration
 		-- read again may be in them, and a cycle of exports would keep it.

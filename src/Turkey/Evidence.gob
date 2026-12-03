@@ -15,14 +15,13 @@ import Turkey.Classes as Classes
 import Turkey.Classes (ClassTable(..), ClassInfo(..), InstInfo(..), InstancePlan(..), Evidence(..))
 import Turkey.Decls as Decls
 import Turkey.Diag as Diag
-import Turkey.Prelude as P
 import Turkey.Solved (Use(..), Hole(..), Proof(..), InstanceCheck(..), dictName)
 import Turkey.Source (Span(..))
 import Turkey.Types as Ty
 import Turkey.Types (Pred(..))
 
 fun run(classes : ClassTable, uses : Vec Use, checks : Vec InstanceCheck) -> Unit {
-	completeInstances(classes)
+	planUnchecked(classes)
 	for c in checks { readInstance(c) }
 	for u in uses {
 		u.method = Classes.method(classes, u.name)
@@ -77,71 +76,40 @@ fun readOut(hole : Hole, wanted : fun() -> Pred, where : Option Span) -> Evidenc
 		)
 	}
 
--- Fill in each instance's default methods.
---
--- A default body is elaborated once, by the generator, and shared by every
--- instance that does not override it: it is a function of the class's
--- dictionary, and each instance applies it to the dictionary the solver found
--- at its head (`InstancePlan.defaultDicts`), which is the whole of what makes
--- one body serve them all.
-fun completeInstances(classes : ClassTable) -> Unit {
-	for (_, insts) in Map.entries(classes.instances) {
-		for inst in insts {
-			if Classes.isGenerated(inst.cls) {
-				-- A generated field accessor has no superclasses and no
-				-- written body: the lowering builds `get` and `set` out of the
-				-- primitive `CProject` the class is the interface to. There is
-				-- nothing here to complete.
-				inst.plan = Some(Classes.newInstancePlan(Vec.new(1)))
-				continue
-			}
-			if let None = inst.plan {
-				if inst.cls == P.typedClass || Classes.isFunctionDebug(inst) {
-					-- A derived `Typed` instance never passed through the
-					-- generator, so nothing has given it a plan. Its context is
-					-- its head's parameters -- `Typed (Map k v)` wants `Typed k`
-					-- and `Typed v` -- so the dictionary is a function of those,
-					-- named the way the generator names them. There is no body
-					-- to complete either: the lowering writes `typeRep` out of
-					-- the head's own name, which is the one thing the surface
-					-- language could not have said. The `Debug` instance for
-					-- functions has no context and no body to complete
-					-- either: the lowering writes its `<fun>`.
-					let params = Vec.new(len(inst.context))
-					for q in inst.context { Vec.push(params, dictName(q.name)) }
-					inst.plan = Some(Classes.newInstancePlan(params))
-					continue
-				}
-			}
-			let info = match Map.get(classes.classes, inst.cls) {
-				Some(i) -> i
-				None    -> oops("unknown class '" + inst.cls + "'", None)
-			}
-			let plan = match inst.plan {
-				Some(p) -> p
-				None -> oops(
-					"instance '" + inst.cls + "' was never given a plan",
-					Some(inst.decl.span),
-				)
-			}
-			for (name, _) in Map.entries(info.methods) {
-				if !Map.contains(plan.methods, name) {
-					if let Some(impl) = Map.get(info.defaults, name) {
-						Map.put(plan.methods, name, impl)
-					}
-				}
-			}
+-- Gives a plan to each instance made on demand that the generator checks
+-- nothing of. One the generator checks has its plan from there.
+fun planUnchecked(classes : ClassTable) -> Unit {
+	for inst in classes.unplanned {
+		if Classes.isGenerated(inst.cls) {
+			-- A generated field accessor has no superclasses and no written
+			-- body: the lowering builds `get` and `set` out of the primitive
+			-- `CProject` the class is the interface to. There is nothing
+			-- here to complete.
+			inst.plan = Some(Classes.newInstancePlan(Vec.new(1)))
+		} else {
+			-- A derived `Typed` instance's context is its head's
+			-- parameters -- `Typed (Map k v)` wants `Typed k` and `Typed v`
+			-- -- so the dictionary is a function of those, named the way
+			-- the generator names them. There is no body to complete: the
+			-- lowering writes `typeRep` out of the head's own name, which
+			-- is the one thing the surface language could not have said.
+			-- The `Debug` instance for functions has no context and no body
+			-- to complete either: the lowering writes its `<fun>`.
+			let params = Vec.new(len(inst.context))
+			for q in inst.context { Vec.push(params, dictName(q.name)) }
+			inst.plan = Some(Classes.newInstancePlan(params))
 		}
 	}
+	Vec.clear(classes.unplanned)
 }
 
 -- Reads the evidence for `c`'s instance's own obligations into its plan.
 fun readInstance(c : InstanceCheck) -> Unit {
 	let plan = match c.inst.plan {
 		Some(p) -> p
-		None -> oops("instance '" + c.inst.cls + "' was never given a plan", Some(c.inst.decl.span))
+		None    -> oops("instance '" + c.inst.cls + "' was never given a plan", Some(c.inst.span))
 	}
-	let where = Some(c.inst.decl.span)
+	let where = Some(c.inst.span)
 	let head = Ty.pred(c.inst.cls, [c.inst.head])
 	for (sup, hole) in c.supers {
 		Map.put(plan.supers, sup, readOut(hole, fun() = Ty.pred(sup, [c.inst.head]), where))

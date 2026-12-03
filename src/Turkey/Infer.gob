@@ -231,13 +231,18 @@ fun newGenerator(
 
 -- Returns a variable for the type of a value, with no rank yet, recorded in
 -- the enclosing existential.
-fun fresh(g : Generator) -> Ty.Type {
+fun freshValueType(g : Generator) -> Ty.Type =
 	-- A value's type has kind `*`, as a written annotation's does. Left
 	-- undecided, the kind of an unannotated parameter that nothing else uses
 	-- would stay open in the binding's scheme for an importer to decide.
-	let v = Ty.newVar(0, Ty.kstar())
+	TVar(freshOfKind(g, Ty.kstar()))
+
+-- Returns a variable of kind `kind`, with no rank yet, recorded in the
+-- enclosing existential.
+fun freshOfKind(g : Generator, kind : Ty.Kind) -> VarCell {
+	let v = Ty.newVar(0, kind)
 	Vec.push(g.frames[len(g.frames) - 1].vars, v)
-	TVar(v)
+	v
 }
 
 fun emit(g : Generator, c : Constraint) -> Unit =
@@ -2614,7 +2619,7 @@ fun buildFunGroup(g : Generator, decls : Vec FunDecl) -> (
 	push(g)
 	let binds = Vec.new(len(inferred))
 	for decl in inferred {
-		Vec.push(binds, (boundAt(g, decl.id, decl.name, decl.span), decl.name, fresh(g)))
+		Vec.push(binds, (boundAt(g, decl.id, decl.name, decl.span), decl.name, freshValueType(g)))
 	}
 	push(g)
 	for (decl, s, tyvars) in checks {
@@ -2708,7 +2713,7 @@ fun genFunction(
 		let param = params[i]
 		let tv = match expectedParams {
 			Some(ps) -> ps[i]
-			None     -> fresh(g)
+			None     -> freshValueType(g)
 		}
 		let named = len(g.patternNames)
 		mergeInto(binds, matchPattern(g, param, tv), param.span)
@@ -2734,8 +2739,8 @@ fun genFunction(
 	-- result type known.
 	let opens = len(openings) > 0
 	let (ret, bodyWhy) = match expectedRet {
-		Some((r, why)) -> if opens { (fresh(g), "the function body") } else { (r, why) }
-		None           -> (fresh(g), "the function body")
+		Some((r, why)) -> if opens { (freshValueType(g), "the function body") } else { (r, why) }
+		None           -> (freshValueType(g), "the function body")
 	}
 	if !opens {
 		if let Some(r) = retAnnot {
@@ -2895,7 +2900,7 @@ fun matchPatternInner(g : Generator, pat : Pat, t : Ty.Type) -> Map String Ty.Ty
 			out
 		}
 		PTuple(elems) -> {
-			let types = Array.map(elems, fun(_) = fresh(g))
+			let types = Array.map(elems, fun(_) = freshValueType(g))
 			eq(g, t, TTuple(types), Some(pat.span), "a tuple pattern")
 			let out = Map.new()
 			for var i = 0; i < len(elems); i = i + 1 {
@@ -3065,7 +3070,7 @@ fun genAssign(g : Generator, where : Span, target : Expr, value : Expr) -> Unit 
 			eq(g, fieldType, genExpr(g, value), Some(where), "the assigned value")
 		}
 		EIndex(arr, index, _, _) -> {
-			let element = fresh(g)
+			let element = freshValueType(g)
 			eq(g, genExpr(g, arr), Ty.arrayOf(element), Some(where), "an indexed assignment")
 			eq(g, genExpr(g, index), Ty.tInt(), Some(where), "an array index")
 			eq(g, element, genExpr(g, value), Some(where), "the assigned value")
@@ -3110,7 +3115,7 @@ fun use(
 ) -> Ty.Type {
 	-- A name `referent` reported as undefined.
 	if id == C.noBinder { return TBottom }
-	let t = fresh(g)
+	let t = freshValueType(g)
 	let marker = match node {
 		Some(n) -> {
 			let u = newUse(name, Some(id), where, None)
@@ -3136,7 +3141,7 @@ fun numeric(
 	where : Option Span,
 	context : String,
 ) -> Ty.Type {
-	let t = fresh(g)
+	let t = freshValueType(g)
 	let names = if kind == "Int" {
 		match l {
 			LInt(v) -> Ty.intLiteralSet(v)
@@ -3163,7 +3168,7 @@ fun numeric(
 fun arrayLiteralType(g : Generator, e : Expr, element : Ty.Type) -> Ty.Type {
 	let set = Ty.arrayLiteralSet(Map.contains(g.decls.tycons, _))
 	if len(set) == 1 { return Ty.arrayOf(element) }
-	let t = fresh(g)
+	let t = freshValueType(g)
 	emit(g, C.cpredOf(Ty.pred(C.oneOf, [t, TSet(set), element]), Some(e.span), "an array literal"))
 	t
 }
@@ -3179,7 +3184,7 @@ fun genExprKind(g : Generator, e : Expr) -> Ty.Type = match e.kind {
 	}
 	EUnit -> Ty.tUnit()
 	EHole -> {
-		let goal = Goal { span = e.span, needs = fresh(g), scope = [] }
+		let goal = Goal { span = e.span, needs = freshValueType(g), scope = [] }
 		emit(g, CGoal(goal))
 		Vec.push(g.goals, goal)
 		goal.needs
@@ -3192,7 +3197,7 @@ fun genExprKind(g : Generator, e : Expr) -> Ty.Type = match e.kind {
 	}
 	ETuple(elems) -> TTuple(Array.map(elems, genExpr(g, _)))
 	EArray(elems) -> {
-		var element = fresh(g)
+		var element = freshValueType(g)
 		for item in elems {
 			element = join(g, element, genExpr(g, item), Some(item.span), "an array literal")
 		}
@@ -3204,12 +3209,12 @@ fun genExprKind(g : Generator, e : Expr) -> Ty.Type = match e.kind {
 	ECall(fn, args) -> {
 		let fnType = genExpr(g, fn)
 		let argTypes = Array.map(args, genExpr(g, _))
-		let result = fresh(g)
+		let result = freshValueType(g)
 		eq(g, fnType, TFun(argTypes, result), Some(e.span), callContext(args))
 		result
 	}
 	EIndex(arr, index, _, _) -> {
-		let element = fresh(g)
+		let element = freshValueType(g)
 		eq(g, genExpr(g, arr), Ty.arrayOf(element), Some(e.span), "the indexed value")
 		eq(g, genExpr(g, index), Ty.tInt(), Some(index.span), "an array index")
 		element
@@ -3319,7 +3324,7 @@ fun genExprKind(g : Generator, e : Expr) -> Ty.Type = match e.kind {
 		}
 	}
 	ELoop(body) -> {
-		let ctx = LoopCtx { kind = "loop", result = fresh(g) }
+		let ctx = LoopCtx { kind = "loop", result = freshValueType(g) }
 		Vec.push(g.loopStack, ctx)
 		discard(genExpr(g, body))
 		discardsLast(g, body)
@@ -3389,8 +3394,8 @@ fun conType(g : Generator, e : Expr, name : String) -> Ty.Type {
 	if len(info.scheme.preds) == 0 {
 		return Decls.instantiateCon(g.decls, name, fun() = freshCell(g), Some(e.span))
 	}
-	let params = Array.init(info.arity, fun(_) = fresh(g))
-	let con = TFun(params, fresh(g))
+	let params = Array.init(info.arity, fun(_) = freshValueType(g))
+	let con = TFun(params, freshValueType(g))
 	let u = newUse(name, None, Some(e.span), None)
 	Map.put(g.types.uses, e.id, u)
 	emit(g, CInstance(name, con, Some(e.span), Some(u), OfScheme(info.scheme)))
@@ -3444,9 +3449,7 @@ fun openedCon(g : Generator, pat : Pat, name : String) -> Ty.Type {
 	for q in info.scheme.quantified {
 		-- A quantified variable need not be a value's type, so its stand-in
 		-- takes its kind.
-		let cell = freshCell(g)
-		discard(Ty.unifyKinds(cell.kind, q.kind))
-		Map.put(mapping, q.id, TVar(cell))
+		Map.put(mapping, q.id, TVar(freshOfKind(g, q.kind)))
 	}
 	for var i = 0; i < len(info.exists) && i < len(info.existsNames); i = i + 1 {
 		Map.put(
@@ -3713,9 +3716,9 @@ fun genField(g : Generator, e : Expr, assigning : Bool) -> Ty.Type =
 -- `Use`, so that once decided it is a use of a name like any other.
 fun genMethodCall(g : Generator, call : Expr, label : String, args : Vec Expr) -> Ty.Type {
 	let argTypes = Array.map(args, genExpr(g, _))
-	let result = fresh(g)
+	let result = freshValueType(g)
 	let callee = Expr { id = freshNodeId(), span = call.span, kind = EVar(label, False) }
-	let calleeType = fresh(g)
+	let calleeType = freshValueType(g)
 	Typed.record(g.types, callee, calleeType)
 	let u = newUse(label, None, Some(call.span), None)
 	Map.put(g.types.uses, callee.id, u)
@@ -3730,7 +3733,7 @@ fun genMethodCall(g : Generator, call : Expr, label : String, args : Vec Expr) -
 		shadowed   = Map.contains(g.binders.localMethods, call.id)
 		scopes     = None
 	}
-	emit(g, C.methodCell(m, argTypes[0], fresh(g), Some(memberSpan(args[0].span, label))))
+	emit(g, C.methodCell(m, argTypes[0], freshValueType(g), Some(memberSpan(args[0].span, label))))
 	result
 }
 
@@ -3764,7 +3767,7 @@ fun genOperator(
 ) -> Ty.Type {
 	let m = genExpr(g, fn)
 	let args = Array.map(operands, genExpr(g, _))
-	let result = fresh(g)
+	let result = freshValueType(g)
 	var what = if len(args) > 1 {
 		"the operands of '" + op + "'"
 	} else {
@@ -3799,8 +3802,8 @@ fun genForIn(
 	nextFn : Option Expr,
 ) -> Ty.Type {
 	let sequence = genExpr(g, iterable)
-	let cursor = fresh(g)
-	let element = fresh(g)
+	let cursor = freshValueType(g)
+	let element = freshValueType(g)
 	let where = "the sequence of a 'for ... in' loop"
 	let iter = match iterFn {
 		Some(f) -> f
@@ -3856,7 +3859,7 @@ fun genMatch(g : Generator, e : Expr, scrutinee : Expr, arms : Vec Arm) -> Ty.Ty
 		-- patterns opened, so a type it hides cannot leave through it: the
 		-- variable standing for the result is made out here, older than the
 		-- rigid constants.
-		let answer = if len(openings) > 0 { Some(fresh(g)) } else { None }
+		let answer = if len(openings) > 0 { Some(freshValueType(g)) } else { None }
 		push(g)
 		let guardBindings = guards(g, arm.guards)
 		var body = genExpr(g, arm.body)

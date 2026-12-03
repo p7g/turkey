@@ -5,6 +5,7 @@ export (
 	command,
 	inDirectory,
 	withEnvironment,
+	withProgramName,
 	run,
 	runUntil,
 	exec,
@@ -67,11 +68,14 @@ import Turkey.Sys as Sys
 import Turkey.Wait as Wait
 
 --- A program to run: `argv[0]` is the program, looked up on `PATH` if it has
---- no slash, and the rest are its arguments. `directory` is where it runs,
---- this program's own when `None`. `environment` is `(name, value)` pairs that
+--- no slash, and the rest are its arguments. `programName` is the name the
+--- program is given in place of `argv[0]`, if any: what its
+--- `System.Env.programName` returns. `directory` is where it runs, this
+--- program's own when `None`. `environment` is `(name, value)` pairs that
 --- replace or add to the inherited environment.
 type Command = Command {
 	argv        : Array String
+	programName : Option String
 	directory   : Option String
 	environment : Array (String, String)
 }
@@ -94,19 +98,35 @@ type Output = Output { stdout : Array Byte, stderr : Array Byte, status : Status
 
 --- Run `argv` here, with the inherited environment.
 fun command(argv : Array String) -> Command =
-	Command { argv, directory = None, environment = [] }
+	Command { argv, programName = None, directory = None, environment = [] }
 
 --- `cmd`, run in `directory`.
 fun inDirectory(cmd : Command, directory : String) -> Command =
-	Command { argv = cmd.argv, directory = Some(directory), environment = cmd.environment }
+	Command {
+		argv        = cmd.argv
+		programName = cmd.programName
+		directory   = Some(directory)
+		environment = cmd.environment
+	}
 
 --- `cmd`, with `name` set to `value` for the program. Later calls for the same
 --- name win.
 fun withEnvironment(cmd : Command, name : String, value : String) -> Command =
 	Command {
 		argv        = cmd.argv
+		programName = cmd.programName
 		directory   = cmd.directory
 		environment = Array.append(cmd.environment, [(name, value)])
+	}
+
+--- `cmd`, giving the program `name` as its name, which a program reads as its
+--- `argv[0]`, while `cmd`'s `argv[0]` still says which program to run.
+fun withProgramName(cmd : Command, name : String) -> Command =
+	Command {
+		argv        = cmd.argv
+		programName = Some(name)
+		directory   = cmd.directory
+		environment = cmd.environment
 	}
 
 --- Run `cmd` and wait for it to end, or for `timeout` to pass if there is one.
@@ -125,10 +145,11 @@ fun runUntil(cmd : Command, deadline : Option Deadline) -> Either SomeError Outp
 		None    -> -1
 	}
 	let name = if len(cmd.argv) == 0 { "" } else { cmd.argv[0] }
-	let started = match Spawn.start(cmd.argv, cmd.directory, laterWins(cmd.environment)) {
-		Left(e)  -> return throw(Errors.failure("spawn", Some(name), e))
-		Right(s) -> s
-	}
+	let started =
+		match Spawn.start(name, givenArgv(cmd), cmd.directory, laterWins(cmd.environment)) {
+			Left(e)  -> return throw(Errors.failure("spawn", Some(name), e))
+			Right(s) -> s
+		}
 	let out = FD.fd(started.stdout)
 	let err = FD.fd(started.stderr)
 	let finished = Task.runScope(do {
@@ -188,11 +209,23 @@ fun exec(cmd : Command) -> SomeError {
 	if let Wasi = Target.os { return Runtime.unsupported(fail(Errors.failure("exec", None, 0))) }
 	let name = if len(cmd.argv) == 0 { "" } else { cmd.argv[0] }
 	let _ = Stdout.flush()
-	let failed = Spawn.exec(cmd.argv, cmd.directory, laterWins(cmd.environment))
+	let failed = Spawn.exec(name, givenArgv(cmd), cmd.directory, laterWins(cmd.environment))
 	fail(Errors.failure("exec", Some(name), failed))
 }
 
 -- -- underneath -----------------------------------------------------------------------
+
+-- The arguments the program is given: `cmd`'s, with its program name in
+-- place of the first if it has one. An empty `argv` stays empty, for the
+-- start to refuse.
+fun givenArgv(cmd : Command) -> Array String = match cmd.programName {
+	Some(n) -> if len(cmd.argv) == 0 {
+		cmd.argv
+	} else {
+		Array.append([n], Array.slice(cmd.argv, 1, len(cmd.argv)))
+	}
+	None -> cmd.argv
+}
 
 -- Every byte of `f` up to its end, or until `deadline` (a monotonic time in
 -- nanoseconds, or -1): the bytes, and how it stopped: 0 at the end,

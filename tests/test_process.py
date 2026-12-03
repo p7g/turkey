@@ -373,6 +373,37 @@ fun main() {
 
 
 @WORKERS
+def test_a_program_name_replaces_argv0_and_not_the_program(workers):
+    # The program runs itself again, and the child prints the name it was
+    # given.
+    result = run(HEADER + """
+import System.Env as Env
+
+fun main() {
+    if Env.args() == ["child"] { return print(Env.programName()) }
+    let Some(self) = Env.executablePath() else { return print("no executable path") }
+    let child = Process.command([self, "child"])
+    match Process.run(child, None) {
+        Right(o) -> print(text(o.stdout) == show(Some(self)) + "\\n")
+        Left(e)  -> print(e)
+    }
+    match Process.run(Process.withProgramName(child, "renamed"), None) {
+        Right(o) -> write(text(o.stdout))
+        Left(e)  -> print(e)
+    }
+    match Process.run(Process.withProgramName(Process.command([]), "named"), None) {
+        Right(o) -> print(o.status)
+        Left(_)  -> print("refused")
+    }
+    print(Process.exec(Process.withProgramName(child, "exec'd")))
+}
+""", env={"TURKEY_WORKERS": workers})
+    assert result.code == 0, result.stderr
+    assert result.stdout.split("\n") == [
+        "True", 'Some("renamed")', "refused", 'Some("exec\'d")', ""]
+
+
+@WORKERS
 def test_exec_searches_the_path(workers):
     result = run(HEADER + """
 fun main() {

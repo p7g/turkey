@@ -136,7 +136,9 @@ input, with its imports looked for in the working directory. The executable
 goes to `turkey/run/` in `$XDG_CACHE_HOME`, or `~/.cache` if that is unset,
 one for each file and set of flags, and one for each program read from
 standard input; `run` then becomes the program, so nothing is left running to
-remove it. `run` takes `build`'s options but `-o`, `-S` and `--target`.
+remove it. The program's name, its `argv[0]`, is `./rectangles`, as it is when
+built and run from the working directory. `run` takes `build`'s options but
+`-o`, `-S` and `--target`.
 
 `check` compiles as far as the last stage that can reject a program and
 writes nothing. Either command takes `--dump STAGE,...` to print what a stage

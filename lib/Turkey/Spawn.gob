@@ -58,8 +58,9 @@ let inherited : Ptr = Process.environment()
 -- opaque; the largest either is on a supported target is 336 bytes.
 let opaqueBytes : Int = 512
 
---- Start `argv[0]`, searched for on `PATH` if it has no slash, with `argv`,
---- in `directory` if given, and the environment the program started with
+--- Start `program`, searched for on `PATH` if it has no slash, with `argv`,
+--- whose first element is the name the program is given, in `directory` if
+--- given, and the environment the program started with
 --- after `environment`'s `(name, value)` pairs replace or add their names.
 --- Standard input is `/dev/null`.
 ---
@@ -67,6 +68,7 @@ let opaqueBytes : Int = 512
 --- missing program or directory, `EMFILE`, `EACCES`. Nothing is left open on
 --- failure.
 fun start(
+	program : String,
 	argv : Array String,
 	directory : Option String,
 	environment : Array (String, String),
@@ -94,7 +96,7 @@ fun start(
 	Vec.push(blocks, pid)
 	Vec.push(blocks, actions)
 	Vec.push(blocks, attributes)
-	let program = cString(argv[0], blocks)
+	let file = cString(program, blocks)
 	let argvBlock = pointers(Array.map(argv, fun(a) = cString(a, blocks)), blocks)
 	let envBlock = pointers(environmentWith(environment, blocks), blocks)
 	let dir = match directory {
@@ -106,7 +108,7 @@ fun start(
 	if Ptr.isNull(pid)
 			|| Ptr.isNull(actions)
 			|| Ptr.isNull(attributes)
-			|| Ptr.isNull(program)
+			|| Ptr.isNull(file)
 			|| Ptr.isNull(argvBlock)
 			|| Ptr.isNull(envBlock)
 			|| Ptr.isNull(devNull)
@@ -143,7 +145,7 @@ fun start(
 		failure = Sys.cInt(Libc.spawnAttrSetPGroup(attributes, 0))
 	}
 	if failure == 0 {
-		failure = Workers.blockingSpawnp(pid, program, actions, attributes, argvBlock, envBlock)
+		failure = Workers.blockingSpawnp(pid, file, actions, attributes, argvBlock, envBlock)
 		Scheduler.afterCall()
 	}
 	let child = if failure == 0 { Ptr.load32(pid, 0) } else { 0 }
@@ -161,8 +163,9 @@ fun start(
 	Right(Started { pid = child, stdout = outRead, stderr = errRead })
 }
 
---- Replace this process with `argv[0]`, searched for on `PATH` if it has no
---- slash, given `argv`, in `directory` if given, and with the environment
+--- Replace this process with `program`, searched for on `PATH` if it has no
+--- slash, given `argv`, whose first element is the name the program is
+--- given, in `directory` if given, and with the environment
 --- `start` would give a child. Every descriptor open without close-on-exec,
 --- standard input, output and error among them, is the program's.
 ---
@@ -170,19 +173,21 @@ fun start(
 --- change of directory, or of the last attempt to start the program. The
 --- working directory is then as it was before the call.
 fun exec(
+	program : String,
 	argv : Array String,
 	directory : Option String,
 	environment : Array (String, String),
 ) -> Int {
-	if len(argv) == 0 || argv[0] == "" { return -Sys.enoent }
+	if program == "" { return -Sys.enoent }
 	let blocks = []
-	let failure = execWith(argv, directory, environment, blocks)
+	let failure = execWith(program, argv, directory, environment, blocks)
 	for block in blocks { Os.free(block) }
 	failure
 }
 
 -- `exec`, with every block it allocates added to `blocks`.
 fun execWith(
+	program : String,
 	argv : Array String,
 	directory : Option String,
 	environment : Array (String, String),
@@ -190,7 +195,7 @@ fun execWith(
 ) -> Int {
 	let argvBlock = pointers(Array.map(argv, fun(a) = cString(a, blocks)), blocks)
 	let envBlock = pointers(environmentWith(environment, blocks), blocks)
-	let candidates = Vec.map(programPaths(argv[0]), fun(path) = cString(path, blocks))
+	let candidates = Vec.map(programPaths(program), fun(path) = cString(path, blocks))
 	if Ptr.isNull(argvBlock) || Ptr.isNull(envBlock) || Iter.any(candidates, Ptr.isNull) {
 		return -Sys.enomem
 	}

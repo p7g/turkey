@@ -6,6 +6,7 @@ export (
 	bindMethods,
 	checkExhaustiveness,
 	evaluationOrder,
+	recordDefaultRuns,
 )
 
 --- Constraint generation.
@@ -693,6 +694,10 @@ fun letElseSurvived(s : Stmt) -> a =
 --- with a complete signature while types are inferred, and solving has since
 --- made each call a reference to the function it calls, so the references
 --- now give every dependency, and no guessed one.
+---
+--- Reads what each default method an instance of the component takes does
+--- with its dictionary (`ClassInfo.defaultRuns`), so `recordDefaultRuns` has
+--- run for this component and every earlier one.
 fun evaluationOrder(g : Generator, items : Vec Stmt) -> Vec Stmt {
 	let byKey = Map.new()
 	let ownerOf = Map.new()
@@ -716,24 +721,15 @@ fun evaluationOrder(g : Generator, items : Vec Stmt) -> Vec Stmt {
 		for m in check.methods { Set.add(order.methods, methodKey(check.inst, m.name)) }
 		for (name, _) in check.defaults { Set.add(order.methods, methodKey(check.inst, name)) }
 	}
-	-- A default body of a class of the group is read once: for what it
-	-- references apart from the dictionary it is defaulted into, which is the
-	-- same in every instance, and for what it does with that dictionary,
-	-- which the class keeps for the instances of later components too. The
-	-- body of an earlier component's default references nothing of this
-	-- group, so what its class kept is all an instance here needs of it.
+	-- What a default body of a class of the group references apart from
+	-- the dictionary it is defaulted into is the same in every instance, so
+	-- each body is read once. The body of an earlier component's default
+	-- references nothing of this group. What either does with that
+	-- dictionary is on its class (`recordDefaultRuns`).
 	let defaultEdges = Map.new()
 	for (info, name, impl) in g.defaults {
-		let runs = DefaultRuns { methods = [], whole = False }
 		let edges = Set.new()
-		let own = Order {
-			g       = g
-			ownerOf = ownerOf
-			methods = order.methods
-			self    = Some((impl.selfName, runs))
-		}
-		addReferences(own, ChFun(impl.decl), edges)
-		Map.put(info.defaultRuns, name, runs)
+		addReferences(order, ChFun(impl.decl), edges)
 		Map.put(defaultEdges, defaultKey(info.name, name), edges)
 	}
 	let graph = Map.new()
@@ -931,6 +927,25 @@ fun initializationOrder(graph : Map String (Set.Set String), items : Vec Stmt) -
 	out
 }
 
+--- Records on each class of the component what each of its default bodies
+--- does with the dictionary it is defaulted into (`ClassInfo.defaultRuns`),
+--- for `evaluationOrder` of this component and of every later one with an
+--- instance that takes the default. Run it once the component is solved and
+--- its evidence is read out.
+fun recordDefaultRuns(g : Generator) -> Unit {
+	for (info, name, impl) in g.defaults {
+		let runs = DefaultRuns { methods = [], whole = False }
+		let own = Order {
+			g       = g
+			ownerOf = Map.new()
+			methods = Set.new()
+			self    = Some((impl.selfName, runs))
+		}
+		addUses(own, ChFun(impl.decl), Set.new())
+		Map.put(info.defaultRuns, name, runs)
+	}
+}
+
 -- The key `evaluationOrder` keeps the edges of the default body of the
 -- method `name` of the class `cls` under.
 fun defaultKey(cls : String, name : String) -> String = cls + "." + name
@@ -1004,8 +1019,8 @@ fun addEvidence(
 		}
 		Some(ByGiven(name, path, _)) -> if let Some((selfName, runs)) = order.self {
 			if name == selfName {
-				-- A superclass of the instance's own is reached through the
-				-- whole dictionary.
+				-- A superclass of that dictionary's class is reached through
+				-- the whole dictionary.
 				match (len(path) == 0, method) {
 					(True, Some(m)) -> if !Vec.contains(runs.methods, m) {
 						Vec.push(runs.methods, m)
@@ -1417,13 +1432,12 @@ fun checkClassEqualities(classes : ClassTable, info : ClassInfo, own : Pred) -> 
 
 -- Returns the method's own equalities, each where its context wrote it.
 fun writtenEqualities(m : MethodInfo) -> Vec Given {
-	let spans = m.equalitySpans
 	let equalities = Classes.methodEqualities(m)
 	let out = Vec.new(len(equalities))
 	for var i = 0; i < len(equalities); i = i + 1 {
 		Vec.push(out, Given {
 			pred      = equalities[i]
-			span      = Some(if i < len(spans) { spans[i] } else { m.span })
+			span      = Some(if i < len(m.equalitySpans) { m.equalitySpans[i] } else { m.span })
 			grantedBy = None
 		})
 	}

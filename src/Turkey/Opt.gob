@@ -888,7 +888,8 @@ fun children(r : Reducer, e : Core) -> Core =
 -- that came from here.
 fun step(r : Reducer, e : Core) -> Option Core {
 	match e.kind {
-		CVar(_) -> return constant(r, e)
+		CVar(_)        -> return constant(r, e)
+		CProject(_, _) -> return projectedBuild(r, e)
 		-- A method read out of a known dictionary. Inlining makes these: a
 		-- generic function's dictionary parameter becomes the dictionary its
 		-- caller passed. With the method's own types when it has some, which is
@@ -2323,6 +2324,32 @@ fun knownFields(r : Reducer, e : Core) -> Option Core = match e.kind {
 	_ -> None
 }
 
+-- `C(a1, .., an).i`, a field read straight off a build, replaced by `ai`.
+--
+-- Inlining makes these: a function that reads a field of its parameter,
+-- called with a build, reads the field of the build once the build is
+-- substituted. `Int.range(0, n)` passed to a function that reads `from` and
+-- `to` leaves `Range(0, n).0` and `Range(0, n).1`; a record of records leaves
+-- `Outer(Inner(x, f), k).0.1(y)`, which this turns into `Inner(x, f).1(y)` and
+-- then `knownLambda` into `f(y)`.
+--
+-- Every argument must be a value, because the build and the arguments other
+-- than `ai` are dropped, and a value evaluates nothing. The build's arguments
+-- must be its fields, in order (`fieldsAreArguments`). A constructor that
+-- opens an existential or carries evidence takes arguments that are not its
+-- fields, and a build with identity is not taken apart; inlining binds the
+-- latter to a name rather than substituting it, so it does not reach here.
+fun projectedBuild(r : Reducer, e : Core) -> Option Core = match e.kind {
+	CProject(target, index) -> {
+		if !fieldsAreArguments(r, target) { return None }
+		let parts = knownParts(target)
+		if index >= len(parts) { return None }
+		for part in parts { if !isValue(r.decls, part) { return None } }
+		Some(parts[index])
+	}
+	_ -> None
+}
+
 -- `e` with each field read of the binder `id` replaced by the part it reads.
 fun fieldsRead(e : Core, id : Int, parts : Array Core) -> Core {
 	if let CProject(target, index) = e.kind {
@@ -2355,14 +2382,20 @@ fun buildAtJump(r : Reducer, e : Core) -> Option Core = match e.kind {
 		if len(binders) > 0 || !unfoldable(r, value) || !isValue(r.decls, value) {
 			return None
 		}
-		if !jumpOnSpinePasses(body, id) { return None }
-		let uses = usesOf(body, id)
-		if !atMostOnce(uses.reads) || !never(uses.matches) { return None }
+		if !movesToJump(body, id) { return None }
 		let subst = Map.new()
 		Map.put(subst, id, value)
 		Some(moved(r, body, subst))
 	}
 	_ -> None
+}
+
+-- Returns whether `buildAtJump` moves a build bound to `id` into a jump on
+-- the spine of `body`: one passes `id`, and that is the one read of `id`.
+fun movesToJump(body : Core, id : Int) -> Bool {
+	if !jumpOnSpinePasses(body, id) { return False }
+	let uses = usesOf(body, id)
+	atMostOnce(uses.reads) && never(uses.matches)
 }
 
 -- Returns whether a jump on the spine of `e` passes the binder `id` itself.
@@ -2565,31 +2598,44 @@ fun opened(r : Reducer, body : Core, witnesses : Map Int Ty.Type) -> Core {
 	copyTerm(c, body)
 }
 
--- `let x = C(e1, .., en) in body` with each argument that is not atomic named
--- first: `let t1 = e1 in .. let x = C(t1, .., tn) in body`.
+-- `let x = C(e1, .., en) in body` with some arguments named first:
+-- `let t1 = e1 in .. let x = C(t1, .., tn) in body`.
 --
--- What lets `knownLet` take `x` apart at a `match` further down: the
--- constructor's arguments are then names it can copy, where copying `e1` would
--- evaluate it twice. Likewise what lets `knownFields` replace a field read
--- of `x` with a name. Only when `body` has a `match x` where `knownLet` looks,
--- or a field read `knownFields` can replace, so a binding nobody takes apart
--- keeps its shape. The arguments are bound in
--- the order the constructor application evaluated them, before it, so nothing
--- moves.
+-- Which ones depends on the rule that will consume `x`, and the rule fires
+-- only when one will, so a binding nobody consumes keeps its shape:
+--
+-- * `knownLet` takes `x` apart at a `match x` on the spine, and `knownFields`
+--   replaces a field read of `x`. Both copy arguments, so every argument that
+--   is not an atom is named, where copying `e1` would evaluate it twice.
+-- * `buildAtJump` moves the build into a jump on the spine that passes `x`,
+--   and moves only a value. Every argument that is not a value is named. A
+--   lambda stays in the build, so the loop the jump enters still sees which
+--   function it was given. A `for` over a `Map` builds its stream from
+--   `m.head`, a read of a mutable field, which is not a value.
+--
+-- The arguments are bound in the order the constructor application evaluated
+-- them, before it. An argument left in place is a value, so it evaluates
+-- nothing, and nothing moves.
 fun nameArguments(r : Reducer, e : Core) -> Option Core = match e.kind {
 	CLet(name, id, ty, value, body, binders) -> {
 		if len(binders) > 0 || !unfoldable(r, value) { return None }
 		let parts = knownParts(value)
-		var plain = True
-		for part in parts { if !isAtom(part) { plain = False } }
-		if plain { return None }
-		if !(fieldsAreArguments(r, value) && readsFieldOf(body, id)) {
-			if let None = onSpine(body, id, fun(m) = Some(m)) {
-				return None
-			}
+		-- An atom is a value, so a build of atoms needs nothing named for
+		-- either rule. Asked first because it is cheap, where `readsFieldOf`
+		-- walks the whole body, and most builds a function binds are of atoms.
+		if Iter.all(parts, isAtom) { return None }
+		let takenApart = fieldsAreArguments(r, value) && readsFieldOf(body, id)
+			|| Option.isSome(onSpine(body, id, fun(m) = Some(m)))
+		let kept = if takenApart {
+			isAtom
+		} else if movesToJump(body, id) {
+			isValue(r.decls, _)
+		} else {
+			return None
 		}
+		if Iter.all(parts, kept) { return None }
 		let names = []
-		let atoms = Array.map(parts, fun(part) = if isAtom(part) {
+		let atoms = Array.map(parts, fun(part) = if kept(part) {
 			part
 		} else {
 			let (t, tId) = fresh(r, "arg")

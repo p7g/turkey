@@ -688,19 +688,7 @@ fun relet(l : Core, ty : Ty.Type, bound : Ty.Type, value : Core, body : Core) ->
 --- Returns whether a variable in `e` refers to the binder `id`, stopping at the
 --- first that does. A binder id is bound at most once in a program, so every
 --- such variable is one the binder scopes over, and none is shadowed.
-fun mentions(whole : Core, id : Int) -> Bool {
-	-- Along a `let` chain in a loop, as `letSpine` does, so that a long
-	-- function costs no stack.
-	var e = whole
-	while let CLet(_, _, _, value, body, _) = e.kind {
-		if mentions(value, id) { return True }
-		e = body
-	}
-	mentionsAt(e, id)
-}
-
--- Whether `e`, which is not a `let`, mentions `id`.
-fun mentionsAt(e : Core, id : Int) -> Bool = match e.kind {
+fun mentions(e : Core, id : Int) -> Bool = match e.kind {
 	CVar(r)                              -> r == ById(id)
 	CLit(_) | CUnit | CCon(_) | CPrim(_) -> False
 	CTuple(elems)                        -> anyMentions(elems, id)
@@ -713,7 +701,7 @@ fun mentionsAt(e : Core, id : Int) -> Bool = match e.kind {
 	CApp(fn, args)                       -> mentions(fn, id) || anyMentions(args, id)
 	CTyLam(_, body)                      -> mentions(body, id)
 	CTyApp(fn, _)                        -> mentions(fn, id)
-	CLet(_, _, _, _, _, _)               -> mentions(e, id)
+	CLet(_, _, _, _, _, _)               -> mentionsLets(e, id)
 	CLetRec(binds, body) -> {
 		for b in binds { if mentions(bindValue(b), id) { return True } }
 		mentions(body, id)
@@ -736,6 +724,17 @@ fun mentionsAt(e : Core, id : Int) -> Bool = match e.kind {
 	}
 }
 
+-- `mentions` of a `let` chain, walked in a loop so that a long function costs
+-- no stack.
+fun mentionsLets(whole : Core, id : Int) -> Bool {
+	var e = whole
+	while let CLet(_, _, _, value, body, _) = e.kind {
+		if mentions(value, id) { return True }
+		e = body
+	}
+	mentions(e, id)
+}
+
 fun anyMentions[Iterator c, Item c ~ Core](xs : c, id : Int) -> Bool {
 	for x in xs { if mentions(x, id) { return True } }
 	False
@@ -754,12 +753,12 @@ type Refs = Refs {
 	seen : Set.Set Ref
 }
 
-fun referencesInto(whole : Core, r : Refs) -> Unit {
-	let e = letSpine(whole, fun(_, _, value) = referencesInto(value, r))
-	referencesAt(e, r)
-}
+-- `referencesInto` of a `let` chain, walked in a loop so that a long
+-- function costs no stack.
+fun referencesLets(whole : Core, r : Refs) -> Unit =
+	referencesInto(letSpine(whole, fun(_, _, value) = referencesInto(value, r)), r)
 
-fun referencesAt(e : Core, r : Refs) -> Unit = match e.kind {
+fun referencesInto(e : Core, r : Refs) -> Unit = match e.kind {
 	CVar(ref) -> if !Set.contains(r.seen, ref) {
 		Set.add(r.seen, ref)
 		Vec.push(r.out, ref)
@@ -781,7 +780,7 @@ fun referencesAt(e : Core, r : Refs) -> Unit = match e.kind {
 	}
 	CTyLam(_, body)        -> referencesInto(body, r)
 	CTyApp(fn, _)          -> referencesInto(fn, r)
-	CLet(_, _, _, _, _, _) -> referencesInto(e, r)
+	CLet(_, _, _, _, _, _) -> referencesLets(e, r)
 	CLetRec(binds, body) -> {
 		for b in binds { referencesInto(bindValue(b), r) }
 		referencesInto(body, r)
@@ -841,12 +840,12 @@ fun namesOf(e : Core) -> Set.Set String {
 	out
 }
 
-fun namesInto(whole : Core, out : Set.Set String) -> Unit {
-	let e = letSpine(whole, fun(_, _, value) = namesInto(value, out))
-	namesAt(e, out)
-}
+-- `namesInto` of a `let` chain, walked in a loop so that a long function
+-- costs no stack.
+fun namesLets(whole : Core, out : Set.Set String) -> Unit =
+	namesInto(letSpine(whole, fun(_, _, value) = namesInto(value, out)), out)
 
-fun namesAt(e : Core, out : Set.Set String) -> Unit = match e.kind {
+fun namesInto(e : Core, out : Set.Set String) -> Unit = match e.kind {
 	CVar(BySpelling(name)) -> Set.add(out, name)
 	CVar(ById(_))          -> {}
 	CLit(_)                -> {}
@@ -872,7 +871,7 @@ fun namesAt(e : Core, out : Set.Set String) -> Unit = match e.kind {
 	}
 	CTyLam(_, body)        -> namesInto(body, out)
 	CTyApp(fn, _)          -> namesInto(fn, out)
-	CLet(_, _, _, _, _, _) -> namesInto(e, out)
+	CLet(_, _, _, _, _, _) -> namesLets(e, out)
 	CLetRec(binds, body) -> {
 		for b in binds { namesInto(bindValue(b), out) }
 		namesInto(body, out)

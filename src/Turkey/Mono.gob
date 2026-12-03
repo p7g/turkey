@@ -403,7 +403,8 @@ fun rTy(r : Rewriter, t : Ty.Type) -> Ty.Type {
 	Inert.rewrite(r.inert, Decls.substitute(t, r.subst))
 }
 
-fun rewrite(r : Rewriter, whole : Core) -> Core {
+-- `rewrite` of a chain of `let`s that are not generalized.
+fun rewriteLets(r : Rewriter, whole : Core) -> Core {
 	-- A chain of `let`s that are not generalized, in a loop, so that a long
 	-- function costs no stack. Each is written out rather than left to
 	-- `generic`, because the alias has to be recorded between the value and
@@ -426,7 +427,7 @@ fun rewrite(r : Rewriter, whole : Core) -> Core {
 		Vec.push(entered, (e, out, v, read, had, saved))
 		e = body
 	}
-	var made = rewriteAt(r, e)
+	var made = rewrite(r, e)
 	while let Some((l, out, v, read, had, saved)) = Vec.pop(entered) {
 		if had { Map.put(r.aliases, read, saved) } else { discard(Map.delete(r.aliases, read)) }
 		if let CLet(name, _, bound, _, _, _) = l.kind {
@@ -436,8 +437,7 @@ fun rewrite(r : Rewriter, whole : Core) -> Core {
 	made
 }
 
--- `rewrite` of a node that is not a `let`.
-fun rewriteAt(r : Rewriter, e : Core) -> Core = match e.kind {
+fun rewrite(r : Rewriter, e : Core) -> Core = match e.kind {
 	CVar(ref) -> mkCore(
 		rTy(r, e.ty),
 		e.span,
@@ -458,8 +458,11 @@ fun rewriteAt(r : Rewriter, e : Core) -> Core = match e.kind {
 		Some(made) -> made
 		None       -> generic(r, e)
 	}
-	CLet(name, id, bound, value, body, binders) ->
+	CLet(name, id, bound, value, body, binders) -> if len(binders) == 0 {
+		rewriteLets(r, e)
+	} else {
 		rewriteLet(r, e, name, id, bound, value, body, binders)
+	}
 	CLetRec(binds, body) -> rewriteLetRec(r, e, binds, body)
 	-- The other binding forms: each binder renamed before the term it scopes
 	-- over is rewritten.
@@ -1299,7 +1302,23 @@ fun rewriteValue(b : CBind, value : Core) -> CBind = CBind {
 	layouts = b.layouts
 }
 
-fun reduceCore(whole : Core, instances : Inert.Inert) -> Core =
+fun reduceCore(e : Core, instances : Inert.Inert) -> Core = match e.kind {
+	CLet(_, _, _, _, _, _) -> reduceCoreLets(e, instances)
+	_ ->
+		mkCore(
+			Inert.rewrite(instances, e.ty),
+			e.span,
+			mapKind(e.kind, Mapper {
+				expr  = fun(x) = reduceCore(x, instances)
+				type_ = fun(t) = Inert.rewrite(instances, t)
+				bind  = fun(b) = reduceBind(b, instances)
+			}),
+		)
+}
+
+-- `reduceCore` of a `let` chain, walked in a loop so that a long function costs
+-- no stack.
+fun reduceCoreLets(whole : Core, instances : Inert.Inert) -> Core =
 	rebuildLets(
 		whole,
 		fun(l, bound, value) {
@@ -1312,19 +1331,7 @@ fun reduceCore(whole : Core, instances : Inert.Inert) -> Core =
 				body,
 			)
 		},
-		reduceCoreAt(_, instances),
-	)
-
--- `reduceCore` of a node that is not a `let`.
-fun reduceCoreAt(e : Core, instances : Inert.Inert) -> Core =
-	mkCore(
-		Inert.rewrite(instances, e.ty),
-		e.span,
-		mapKind(e.kind, Mapper {
-			expr  = fun(x) = reduceCore(x, instances)
-			type_ = fun(t) = Inert.rewrite(instances, t)
-			bind  = fun(b) = reduceBind(b, instances)
-		}),
+		reduceCore(_, instances),
 	)
 
 -- The bindings holding an existential arm `Turkey.Layout` did not copy.
@@ -1639,18 +1646,8 @@ fun hoist(
 -- than without them, while peak live objects are about 2% lower. The renaming
 -- cannot be avoided: every method hoisted out of one instance binds that
 -- instance's context, and no id may be bound in two bindings.
-fun renamedRefs(whole : Core, ids : Map Int Int) -> Core =
-	rebuildLets(
-		whole,
-		fun(l, bound, value) {
-			let v = renamedRefs(value, ids)
-			fun(body) = relet(l, l.ty, bound, v, body)
-		},
-		renamedRefsAt(_, ids),
-	)
-
--- `renamedRefs` of a node that is not a `let`.
-fun renamedRefsAt(e : Core, ids : Map Int Int) -> Core = match e.kind {
+fun renamedRefs(e : Core, ids : Map Int Int) -> Core = match e.kind {
+	CLet(_, _, _, _, _, _) -> renamedRefsLets(e, ids)
 	CVar(ById(id)) -> match Map.get(ids, id) {
 		Some(made) -> mkCore(e.ty, e.span, CVar(ById(made)))
 		None       -> e
@@ -1665,6 +1662,18 @@ fun renamedRefsAt(e : Core, ids : Map Int Int) -> Core = match e.kind {
 		}),
 	)
 }
+
+-- `renamedRefs` of a `let` chain, walked in a loop so that a long function costs
+-- no stack.
+fun renamedRefsLets(whole : Core, ids : Map Int Int) -> Core =
+	rebuildLets(
+		whole,
+		fun(l, bound, value) {
+			let v = renamedRefs(value, ids)
+			fun(body) = relet(l, l.ty, bound, v, body)
+		},
+		renamedRefs(_, ids),
+	)
 
 -- A field's own type abstraction, as binders and a body.
 --
@@ -1708,18 +1717,8 @@ fun abstraction(d : Devirt, dictTy : Ty.Type, method : String, value : Core) -> 
 -- field holds. A projection applied to the method's own types is read with
 -- them, as one: reading the bare projection first would leave an application
 -- of an application.
-fun devirt(d : Devirt, whole : Core) -> Core =
-	rebuildLets(
-		whole,
-		fun(l, bound, value) {
-			let v = devirt(d, value)
-			fun(body) = relet(l, l.ty, bound, v, body)
-		},
-		devirtAt(d, _),
-	)
-
--- `devirt` of a node that is not a `let`.
-fun devirtAt(d : Devirt, e : Core) -> Core = match e.kind {
+fun devirt(d : Devirt, e : Core) -> Core = match e.kind {
+	CLet(_, _, _, _, _, _) -> devirtLets(d, e)
 	CTyApp(fn, own) -> match fn.kind {
 		CSlot(target, index) -> {
 			let field = mkCore(fn.ty, fn.span, CSlot(devirt(d, target), index))
@@ -1739,6 +1738,18 @@ fun devirtAt(d : Devirt, e : Core) -> Core = match e.kind {
 	}
 	_ -> recurse(d, e)
 }
+
+-- `devirt` of a `let` chain, walked in a loop so that a long function costs
+-- no stack.
+fun devirtLets(d : Devirt, whole : Core) -> Core =
+	rebuildLets(
+		whole,
+		fun(l, bound, value) {
+			let v = devirt(d, value)
+			fun(body) = relet(l, l.ty, bound, v, body)
+		},
+		devirt(d, _),
+	)
 
 fun recurse(d : Devirt, e : Core) -> Core =
 	mkCore(

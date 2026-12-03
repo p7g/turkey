@@ -1071,21 +1071,10 @@ fun markDiverging(program : CProgram, sigs : Map String Signature) -> Unit {
 -- Whether evaluating `e` always ends in a panic. Conservative in the
 -- direction of answering false, which costs a block left reachable rather
 -- than a caller cut short.
-fun neverReturns(sigs : Map String Signature, whole : Core) -> Bool {
-	-- Along a `let` chain in a loop, so that a long function costs no stack.
-	var e = whole
-	while let CLet(_, _, _, value, body, _) = e.kind {
-		if neverReturns(sigs, value) { return True }
-		e = body
-	}
-	neverReturnsAt(sigs, e)
-}
-
--- `neverReturns` of a node that is not a `let`.
-fun neverReturnsAt(sigs : Map String Signature, e : Core) -> Bool = match e.kind {
-	CApp(fn, args)                -> divergingCall(sigs, e, fn, args)
-	CLet(_, _, _, value, body, _) -> neverReturns(sigs, value) || neverReturns(sigs, body)
-	CJoin(_, _, _, _, rest, _)    -> neverReturns(sigs, rest)
+fun neverReturns(sigs : Map String Signature, e : Core) -> Bool = match e.kind {
+	CApp(fn, args)             -> divergingCall(sigs, e, fn, args)
+	CLet(_, _, _, _, _, _)     -> neverReturnsLets(sigs, e)
+	CJoin(_, _, _, _, rest, _) -> neverReturns(sigs, rest)
 	CMatch(_, alts) -> {
 		if len(alts) == 0 { return False }
 		for a in alts { if !neverReturns(sigs, a.body) { return False } }
@@ -1096,6 +1085,17 @@ fun neverReturnsAt(sigs : Map String Signature, e : Core) -> Bool = match e.kind
 		None    -> False
 	}
 	_ -> False
+}
+
+-- `neverReturns` of a `let` chain, walked in a loop so that a long function costs
+-- no stack.
+fun neverReturnsLets(sigs : Map String Signature, whole : Core) -> Bool {
+	var e = whole
+	while let CLet(_, _, _, value, body, _) = e.kind {
+		if neverReturns(sigs, value) { return True }
+		e = body
+	}
+	neverReturns(sigs, e)
 }
 
 -- Whether the call `e`, of `fn` to `args`, never comes back: its type is
@@ -1500,7 +1500,7 @@ fun localPosition(l : Lower, e : Core, index : Int) -> Option (Int, Rep) =
 fun lower(l : Lower, whole : Core, dest : Dest) -> Unit {
 	let outer = L.place(l.b)
 	-- Along a `let` chain in a loop, so that a long function costs no stack:
-	-- each `let` binds its local as `lowerHere` would, and the body after it
+	-- each `let` binds its local (`bindLet`), and the body after it
 	-- goes to the same destination.
 	var e = whole
 	while let CLet(name, id, ty, bound, body, _) = e.kind {
@@ -1546,10 +1546,7 @@ fun lowerHere(l : Lower, e : Core, dest : Dest) -> Unit {
 				None -> finish(l, L.emit(l.b, ConstUnit, Ssa.untraced(Unit)), dest)
 			}
 		}
-		CLet(name, id, ty, bound, body, _) -> {
-			bindLet(l, name, id, ty, bound)
-			lower(l, body, dest)
-		}
+		CLet(_, _, _, _, _, _) -> oops("`lowerHere` was given a `let`")
 		-- A join is a block, and a jump to it is a jump. This is the case the
 		-- whole IR is shaped for.
 		CJoin(name, id, params, body, rest, _) -> {
@@ -2485,7 +2482,7 @@ fun retagged(l : Lower, v : Value, want : Rep) -> Value =
 fun value(l : Lower, whole : Core) -> Value {
 	let outer = L.place(l.b)
 	-- Along a `let` chain in a loop, so that a long function costs no stack:
-	-- each `let` binds its local as `valueHere` would, and on the way back up
+	-- each `let` binds its local (`bindLet`), and on the way back up
 	-- the body's value is adopted at each `let`'s layout, innermost first.
 	let entered = []
 	var e = whole
@@ -2645,10 +2642,7 @@ fun valueHere(l : Lower, e : Core, held : Ssa.Layout) -> Value {
 		CMatch(_, _) -> control(l, e, held)
 		-- One path in and one out, so no block is needed for its value, and
 		-- a value of several slots keeps the form its body gave it.
-		CLet(name, id, ty, bound, body, _) -> {
-			bindLet(l, name, id, ty, bound)
-			value(l, body)
-		}
+		CLet(_, _, _, _, _, _)  -> oops("`valueHere` was given a `let`")
 		CJoin(_, _, _, _, _, _) -> control(l, e, held)
 		CLetRec(_, _)           -> control(l, e, held)
 		_                       -> stop(l, formOf(e))

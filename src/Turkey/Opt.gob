@@ -1102,6 +1102,9 @@ fun step(r : Reducer, e : Core) -> Option Core {
 			if let Some(m) = trivialLet(r, e) {
 				return Some(m)
 			}
+			if let Some(m) = floatLetFromLet(e) {
+				return Some(m)
+			}
 			if let Some(m) = letToMatch(e) {
 				return Some(m)
 			}
@@ -1697,6 +1700,35 @@ fun floatLet(e : Core) -> Option Core = match e.kind {
 			if len(binders) > 0 { return None }
 			let inner = mkCore(e.ty, e.span, CMatch(body, alts))
 			Some(mkCore(e.ty, scrutinee.span, CLet(name, id, bound, value, inner, [])))
+		}
+		_ -> None
+	}
+	_ -> None
+}
+
+-- `let y = (let x = v in b) in body` is `let x = v in let y = b in body`.
+--
+-- Like `floatLet`, not a reduction in itself: it puts what a binding's value
+-- computes on the spine, where the rules that look along it can see it.
+-- Inlining a call binds its arguments around the callee's body, so a `let`
+-- whose value is an inlined call has a `let` chain as its value, ending in
+-- what the call returns. `buildAtJump`, which moves a build into the jump
+-- that enters a loop, looks only at the value of the `let` in front of the
+-- jump. A `for` over a stream that an inlined function builds after a `let`
+-- of its own (`let limit = n * 2` before `Stream(..)`) binds the loop's
+-- stream to a `let` whose value is that `let`, and the build stays out of
+-- reach.
+--
+-- Evaluation order is unchanged: `v`, then `b`, then `body`. `body` cannot
+-- mention `x`, since no id is bound twice, so widening `x`'s scope over it
+-- captures nothing. `y` must not be generalized: its binders scope over `b`,
+-- and `v` may mention them too, which would leave them unbound outside.
+fun floatLetFromLet(e : Core) -> Option Core = match e.kind {
+	CLet(outer, outerId, outerTy, value, body, outerBinders) -> match value.kind {
+		CLet(name, id, bound, inner, rest, binders) -> {
+			if len(outerBinders) > 0 { return None }
+			let moved = mkCore(e.ty, e.span, CLet(outer, outerId, outerTy, rest, body, []))
+			Some(mkCore(e.ty, value.span, CLet(name, id, bound, inner, moved, binders)))
 		}
 		_ -> None
 	}

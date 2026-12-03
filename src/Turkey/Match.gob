@@ -150,7 +150,8 @@ fun isVar(e : Core, r : Ref) -> Bool = match e.kind {
 }
 
 -- Counts the references to each binder in `e`, by id.
-fun countNames(e : Core, out : Map Int Int) -> Unit {
+fun countNames(whole : Core, out : Map Int Int) -> Unit {
+	let e = letSpine(whole, fun(_, _, value) = countNames(value, out))
 	if let CVar(ById(n)) = e.kind {
 		Map.put(out, n, Map.getOr(out, n, 0) + 1)
 	}
@@ -777,7 +778,8 @@ fun jump(st : State, target : (String, Int), site : Site) -> Core {
 -- tests, becomes an arm binding that value: `_ -> let y = v in b`, in a
 -- `match v`, is `y -> b`, which is the arm as it was written.
 fun replaceJump(e : Core, label : Int, with : Core) -> Core = match e.kind {
-	CJump(target, _) -> if target == ById(label) { with } else { e }
+	CLet(_, _, _, _, _, _) -> replaceJumpLets(e, label, with)
+	CJump(target, _)       -> if target == ById(label) { with } else { e }
 	CMatch(scrutinee, alts) -> mkCore(
 		e.ty,
 		e.span,
@@ -810,6 +812,18 @@ fun replaceJump(e : Core, label : Int, with : Core) -> Core = match e.kind {
 		}),
 	)
 }
+
+-- `replaceJump` of a `let` chain, walked in a loop so that a long function
+-- costs no stack.
+fun replaceJumpLets(whole : Core, label : Int, with : Core) -> Core =
+	rebuildLets(
+		whole,
+		fun(l, bound, value) {
+			let v = replaceJump(value, label, with)
+			fun(body) = relet(l, l.ty, bound, v, body)
+		},
+		replaceJump(_, label, with),
+	)
 
 fun bindingArm(scrutinee : Core, with : Core) -> CAlt = match (scrutinee.kind, with.kind) {
 	(CVar(tested), CLet(bound, boundId, _, value, body, binders)) ->

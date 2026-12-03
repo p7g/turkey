@@ -161,6 +161,33 @@ fun joinBind(b : CBind) -> CBind = CBind {
 	layouts = b.layouts
 }
 
+-- `expr` of a `let` chain, walked in a loop so that a long function costs no
+-- stack.
+fun exprLets(whole : Core) -> Core {
+	-- Stops at a `let` that becomes a join, which `finish` takes from there.
+	let entered = []
+	var e = whole
+	var joined = None
+	while let CLet(name, id, _, value, body, binders) = e.kind {
+		if len(binders) == 0 {
+			if let Some(params) = asJoin(id, value, body, e.ty, False) {
+				joined = Some(finish(e, name, id, params, value, body, False))
+				break
+			}
+		}
+		Vec.push(entered, (e, expr(value)))
+		e = body
+	}
+	var out = match joined {
+		Some(made) -> made
+		None       -> expr(e)
+	}
+	while let Some((l, v)) = Vec.pop(entered) {
+		if let CLet(_, _, bound, _, _, _) = l.kind { out = relet(l, l.ty, bound, v, out) }
+	}
+	out
+}
+
 -- Rewrite `e`, converting any binding under it that is a join point.
 --
 -- Note what this walk does *not* carry: whether `e` is itself in tail position.
@@ -170,11 +197,7 @@ fun joinBind(b : CBind) -> CBind = CBind {
 -- inside an argument fails for its own reasons.
 fun expr(e : Core) -> Core {
 	match e.kind {
-		CLet(name, id, _, value, body, binders) -> if len(binders) == 0 {
-			if let Some(params) = asJoin(id, value, body, e.ty, False) {
-				return finish(e, name, id, params, value, body, False)
-			}
-		}
+		CLet(_, _, _, _, _, _) -> return exprLets(e)
 		CLetRec(binds, body) -> if len(binds) == 1 && len(binds[0].binders) == 0 {
 			let b = binds[0]
 			if let Some(params) = asJoin(b.id, b.value, body, e.ty, True) {
@@ -282,6 +305,7 @@ fun onlyTailCalls(e : Core, id : Int, arity : Int, allowed : Bool) -> Bool {
 }
 
 fun walkCalls(e : Core, id : Int, arity : Int, tail : Bool) -> Bool {
+	if let CLet(_, _, _, _, _, _) = e.kind { return walkCallsLets(e, id, arity, tail) }
 	match e.kind {
 		-- A bare mention: it escapes -- into an argument, a data structure, a
 		-- returned value -- and a label cannot be passed anywhere.
@@ -303,8 +327,20 @@ fun walkCalls(e : Core, id : Int, arity : Int, tail : Bool) -> Bool {
 	True
 }
 
+-- `walkCalls` of a `let` chain, walked in a loop so that a long function costs
+-- no stack.
+fun walkCallsLets(whole : Core, id : Int, arity : Int, tail : Bool) -> Bool {
+	var e = whole
+	while let CLet(_, _, _, value, body, _) = e.kind {
+		if !walkCalls(value, id, arity, False) { return False }
+		e = body
+	}
+	walkCalls(e, id, arity, tail)
+}
+
 -- Turn the calls the analysis just licensed into jumps.
 fun jumps(e : Core, name : String, id : Int, arity : Int, tail : Bool) -> Core {
+	if let CLet(_, _, _, _, _, _) = e.kind { return jumpsLets(e, name, id, arity, tail) }
 	if let CApp(fn, args) = e.kind {
 		if let CVar(r) = fn.kind {
 			if r == ById(id) && tail {
@@ -321,6 +357,18 @@ fun jumps(e : Core, name : String, id : Int, arity : Int, tail : Bool) -> Core {
 	}
 	mkCore(e.ty, e.span, mapTails(e.kind, tail, fun(x, t) = jumps(x, name, id, arity, t)))
 }
+
+-- `jumps` of a `let` chain, walked in a loop so that a long function costs no
+-- stack.
+fun jumpsLets(whole : Core, name : String, id : Int, arity : Int, tail : Bool) -> Core =
+	rebuildLets(
+		whole,
+		fun(l, bound, value) {
+			let v = jumps(value, name, id, arity, False)
+			fun(body) = relet(l, l.ty, bound, v, body)
+		},
+		jumps(_, name, id, arity, tail),
+	)
 
 fun oops(message : String) -> a =
 	Diag.fail(Diag.whole("internal error", message), "")

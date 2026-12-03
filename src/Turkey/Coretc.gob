@@ -386,6 +386,12 @@ fun check(ck : Checker, e : Core, env : CEnv, joins : Option Joins) -> Ty.Type {
 	}
 	let got = rule(ck, e, env)
 	ck.joins = outer
+	settled(ck, e, got)
+}
+
+-- Returns `got`, the type `rule` derived for `e`, reduced, after comparing it
+-- with the type `e` claims.
+fun settled(ck : Checker, e : Core, got : Ty.Type) -> Ty.Type {
 	if !agrees(ck, e.ty, got) { mismatch(ck, e.ty, got, e.span, describe(e)) }
 	-- The *derived* type, not the claimed one. They agree or `mismatch` has
 	-- already objected -- but "agree" is deliberately slack about variables, so
@@ -397,6 +403,49 @@ fun check(ck : Checker, e : Core, env : CEnv, joins : Option Joins) -> Ty.Type {
 	-- `Cursor (Map k v)` is an `Option (Bucket k v)`, and a parent matching on
 	-- it has to be looking at the type rather than at the family that names it.
 	Ty.prune(reduce(ck, got))
+}
+
+-- What `rule` derives for the `let` `e`, and for each `let` that is the body
+-- of the one before it, checked in a loop.
+--
+-- A function's statements are a chain of `let`s, each the body of the one
+-- before, so a pass that recurses into a `let`'s body recurses once per
+-- statement. This runs on a coroutine's stack, of a fixed size, so a long
+-- function would overflow it.
+--
+-- The order is fixed. On the way down, each `let`'s value is checked and its
+-- binder bound. Then the first body that is not a `let` is checked. On the way
+-- back up, innermost first, each `let` but `e` compares its claimed type with
+-- its body's, under the join scope that was current when it was checked, and
+-- then its scope is left.
+fun checkLets(ck : Checker, e : Core, env : CEnv) -> Ty.Type {
+	let entered = []
+	var at = e
+	while let CLet(name, id, bound, value, body, binders) = at.kind {
+		let v = check(ck, value, env, None)
+		if !agrees(ck, bound, v) {
+			mismatch(ck, bound, v, at.span, "the binding '" + name + "'")
+		}
+		let mark = enter(env)
+		bind(ck, env, name, id, binders, bound, at.span)
+		Vec.push(entered, (at, mark, ck.joins))
+		ck.joins = match tail(ck, at, "body") {
+			Some(j) -> j
+			None    -> ck.noJoins
+		}
+		at = body
+	}
+	var got = rule(ck, at, env)
+	for var i = len(entered) - 1; i >= 0; i = i - 1 {
+		let (_, _, joins) = entered[i]
+		ck.joins = joins
+		-- The innermost body, then each `let` but the first, which is `e`:
+		-- the `check` that called this settles it.
+		got = settled(ck, if i == len(entered) - 1 { at } else { entered[i + 1].0 }, got)
+		let (_, mark, _) = entered[i]
+		leave(env, mark)
+	}
+	got
 }
 
 -- The join scope a named subterm inherits. The IR decides, so this rule and join
@@ -483,19 +532,9 @@ fun rule(ck : Checker, e : Core, env : CEnv) -> Ty.Type = match e.kind {
 		leave(env, mark)
 		TFun(Array.map(params, _.ty), claimed)
 	}
-	CApp(fn, args)  -> checkApp(ck, e, fn, args, env)
-	CTyLam(_, body) -> check(ck, body, env, None)
-	CLet(name, id, bound, value, body, binders) -> {
-		let v = check(ck, value, env, None)
-		if !agrees(ck, bound, v) {
-			mismatch(ck, bound, v, e.span, "the binding '" + name + "'")
-		}
-		let mark = enter(env)
-		bind(ck, env, name, id, binders, bound, e.span)
-		let got = check(ck, body, env, tail(ck, e, "body"))
-		leave(env, mark)
-		got
-	}
+	CApp(fn, args)         -> checkApp(ck, e, fn, args, env)
+	CTyLam(_, body)        -> check(ck, body, env, None)
+	CLet(_, _, _, _, _, _) -> checkLets(ck, e, env)
 	CLetRec(binds, body) -> {
 		let mark = enter(env)
 		for b in binds { bind(ck, env, b.name, b.id, b.binders, b.ty, e.span) }
@@ -962,20 +1001,19 @@ fun checkOwnBound(ck : Checker, m : MethodInfo, slot : Core, cls : String, index
 
 -- Pushes onto `found` each of `own` that `e` mentions outside every binder of
 -- it in `e`: a type abstraction's, a generalized `let`'s or a local binding's.
-fun freeAmong(e : Core, own : Set.Set Int, found : Vec VarCell) -> Unit {
-	match e.kind {
-		-- A type abstraction's own type is its body's, which mentions what it
-		-- binds, so only the body is read.
-		CTyLam(vs, body) -> return freeAmong(body, withoutVars(own, vs), found)
-		CLet(_, _, bound, value, body, binders) -> {
-			let inner = withoutVars(own, binders)
-			mentionedAmong(e.ty, own, found)
-			mentionedAmong(bound, inner, found)
-			freeAmong(value, inner, found)
-			return freeAmong(body, own, found)
+fun freeAmong(whole : Core, own : Set.Set Int, found : Vec VarCell) -> Unit {
+	let e = letSpine(whole, fun(l, bound, value) {
+		let inner = match l.kind {
+			CLet(_, _, _, _, _, binders) -> withoutVars(own, binders)
+			_                            -> own
 		}
-		_ -> {}
-	}
+		mentionedAmong(l.ty, own, found)
+		mentionedAmong(bound, inner, found)
+		freeAmong(value, inner, found)
+	})
+	-- A type abstraction's own type is its body's, which mentions what it
+	-- binds, so only the body is read.
+	if let CTyLam(vs, body) = e.kind { return freeAmong(body, withoutVars(own, vs), found) }
 	mentionedAmong(e.ty, own, found)
 	let _ = mapKind(e.kind, Mapper {
 		expr = fun(x) {

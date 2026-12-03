@@ -852,8 +852,54 @@ fun expr(r : Reducer, e : Core) -> Core {
 	-- A rewrite's result is walked again below, and without this every
 	-- subterm it kept would be reduced again at every rewrite above it.
 	if e.settledIn == r.run { return e }
+	if let CLet(_, _, _, _, _, _) = e.kind { return lets(r, e) }
 	let declined = r.inlining.declined
-	var out = children(r, e)
+	settle(r, children(r, e), declined)
+}
+
+-- `e`, a `let`, and each `let` that is the body of the one before it,
+-- reduced in a loop.
+--
+-- A function's statements are a chain of `let`s, each the body of the one
+-- before, and this runs on a coroutine's stack, of a fixed size, so recursing
+-- once per `let` would overflow it on a long function.
+--
+-- The order is fixed. On the way down, each `let`'s value is reduced, and the
+-- count of declined inlinings noted. Then the first body that is not a `let`
+-- is reduced. On the way back up, innermost first, each `let` is rebuilt and
+-- reduced at its root (`settle`), and marked settled if nothing was declined
+-- since its count was noted.
+fun lets(r : Reducer, e : Core) -> Core {
+	let entered = []
+	var at = e
+	while at.settledIn != r.run {
+		match at.kind {
+			CLet(_, _, _, value, body, _) -> {
+				let declined = r.inlining.declined
+				Vec.push(entered, (at, expr(r, value), declined))
+				at = body
+			}
+			_ -> break
+		}
+	}
+	var out = expr(r, at)
+	for var i = len(entered) - 1; i >= 0; i = i - 1 {
+		let (node, value, declined) = entered[i]
+		match node.kind {
+			CLet(name, id, ty, _, _, binders) -> {
+				let rebuilt = mkCore(node.ty, node.span, CLet(name, id, ty, value, out, binders))
+				out = settle(r, rebuilt, declined)
+			}
+			_ -> oops("a let chain holds something other than a let")
+		}
+	}
+	out
+}
+
+-- `e`, whose subterms are reduced, reduced at its root until no rule
+-- applies, and marked settled if nothing was declined since `declined`.
+fun settle(r : Reducer, e : Core, declined : Int) -> Core {
+	var out = e
 	var settled = False
 	while !settled {
 		match step(r, out) {
@@ -865,7 +911,8 @@ fun expr(r : Reducer, e : Core) -> Core {
 			Some(made) -> { out = children(r, made) }
 		}
 	}
-	-- `out` is new, from `children`, so nothing else holds it yet.
+	-- `out` is new, from `children` or from the caller's `mkCore`, so nothing
+	-- else holds it yet.
 	if r.inlining.declined == declined { out.settledIn = r.run }
 	out
 }
@@ -978,6 +1025,7 @@ fun step(r : Reducer, e : Core) -> Option Core {
 -- an assignment's target, a reference passed as a value. A top-level `var`
 -- no binding mentions so is never written.
 fun mentionsInto(e : Core, out : Set.Set String) -> Unit = match e.kind {
+	CLet(_, _, _, _, _, _) -> mentionsIntoLets(e, out)
 	CVar(BySpelling(name)) -> Set.add(out, name)
 	CVar(ById(_))          -> {}
 	CDeref(target) -> match target.kind {
@@ -985,6 +1033,13 @@ fun mentionsInto(e : Core, out : Set.Set String) -> Unit = match e.kind {
 		_       -> mentionsInto(target, out)
 	}
 	_ -> eachKid(e.kind, mentionsInto(_, out))
+}
+
+-- `mentionsInto` of a `let` chain, walked in a loop so that a long function
+-- costs no stack.
+fun mentionsIntoLets(whole : Core, out : Set.Set String) -> Unit {
+	let e = letSpine(whole, fun(_, _, value) = mentionsInto(value, out))
+	mentionsInto(e, out)
 }
 
 -- An `if` whose condition is a constructor of `Bool`: the arm it chooses,
@@ -2173,6 +2228,7 @@ fun hidesTypes(r : Reducer, e : Core) -> Bool = match constructorName(r.decls, e
 
 -- Adds to `out` the uid of every constant an arm in `e` opens.
 fun opensInto(e : Core, out : Set.Set Int) -> Unit {
+	if let CLet(_, _, _, _, _, _) = e.kind { return opensIntoLets(e, out) }
 	if let CMatch(_, alts) = e.kind {
 		for a in alts {
 			if let ACon(_, _, Some(o)) = a.alt {
@@ -2181,6 +2237,13 @@ fun opensInto(e : Core, out : Set.Set Int) -> Unit {
 		}
 	}
 	eachKid(e.kind, opensInto(_, out))
+}
+
+-- `opensInto` of a `let` chain, walked in a loop so that a long function costs
+-- no stack.
+fun opensIntoLets(whole : Core, out : Set.Set Int) -> Unit {
+	let e = letSpine(whole, fun(_, _, value) = opensInto(value, out))
+	opensInto(e, out)
 }
 
 -- Returns whether `t` mentions a constant whose uid is in `uids`.
@@ -2195,6 +2258,7 @@ fun mentionsSkolem(t : Ty.Type, uids : Set.Set Int) -> Bool = match Ty.prune(t) 
 
 -- Adds to `out` what each arm of each `match` on the binder `id` in `e` opens.
 fun openingsOf(e : Core, id : Int, out : Vec Opened) -> Unit {
+	if let CLet(_, _, _, _, _, _) = e.kind { return openingsOfLets(e, id, out) }
 	if let CMatch(scrutinee, alts) = e.kind {
 		if let CVar(ById(read)) = scrutinee.kind {
 			if read == id {
@@ -2207,6 +2271,13 @@ fun openingsOf(e : Core, id : Int, out : Vec Opened) -> Unit {
 	eachKid(e.kind, openingsOf(_, id, out))
 }
 
+-- `openingsOf` of a `let` chain, walked in a loop so that a long function costs
+-- no stack.
+fun openingsOfLets(whole : Core, id : Int, out : Vec Opened) -> Unit {
+	let e = letSpine(whole, fun(_, _, value) = openingsOf(value, id, out))
+	openingsOf(e, id, out)
+}
+
 -- Returns `e` with each `match` on the binder `id` that opens an existential
 -- replaced by the arm the build `value` selects, or `None` if one is not
 -- decided.
@@ -2217,6 +2288,7 @@ fun openedAt(r : Reducer, e : Core, id : Int, value : Core) -> Option Core {
 }
 
 fun openedIn(r : Reducer, e : Core, id : Int, value : Core, undecided : fun() -> Unit) -> Core {
+	if let CLet(_, _, _, _, _, _) = e.kind { return openedInLets(r, e, id, value, undecided) }
 	-- Children first, so that an arm selected here carries no opening of `id`
 	-- with it.
 	let kids = mkCore(
@@ -2240,6 +2312,24 @@ fun openedIn(r : Reducer, e : Core, id : Int, value : Core, undecided : fun() ->
 	}
 	kids
 }
+
+-- `openedIn` of a `let` chain, walked in a loop so that a long function costs
+-- no stack.
+fun openedInLets(
+	r : Reducer,
+	whole : Core,
+	id : Int,
+	value : Core,
+	undecided : fun() -> Unit,
+) -> Core =
+	rebuildLets(
+		whole,
+		fun(l, bound, inner) {
+			let v = openedIn(r, inner, id, value, undecided)
+			fun(body) = relet(l, l.ty, bound, v, body)
+		},
+		openedIn(r, _, id, value, undecided),
+	)
 
 -- The constructor and arity `flattenJoin` needs every jump to agree on, or
 -- `None` for an argument it cannot split.
@@ -2296,11 +2386,23 @@ fun fieldsAreArguments(r : Reducer, e : Core) -> Bool {
 
 -- Returns whether `e` reads a field of the binder `id`.
 fun readsFieldOf(e : Core, id : Int) -> Bool = match e.kind {
+	CLet(_, _, _, _, _, _) -> readsFieldOfLets(e, id)
 	CProject(target, _) -> match target.kind {
 		CVar(ById(read)) -> read == id
 		_                -> readsFieldOf(target, id)
 	}
 	_ -> anyKid(e.kind, readsFieldOf(_, id))
+}
+
+-- `readsFieldOf` of a `let` chain, walked in a loop so that a long function
+-- costs no stack.
+fun readsFieldOfLets(whole : Core, id : Int) -> Bool {
+	var e = whole
+	while let CLet(_, _, _, value, body, _) = e.kind {
+		if readsFieldOf(value, id) { return True }
+		e = body
+	}
+	readsFieldOf(e, id)
 }
 
 -- `let x = C(a1, .., an) in .. x.i ..`, with each field read of `x` replaced
@@ -2352,6 +2454,7 @@ fun projectedBuild(r : Reducer, e : Core) -> Option Core = match e.kind {
 
 -- `e` with each field read of the binder `id` replaced by the part it reads.
 fun fieldsRead(e : Core, id : Int, parts : Array Core) -> Core {
+	if let CLet(_, _, _, _, _, _) = e.kind { return fieldsReadLets(e, id, parts) }
 	if let CProject(target, index) = e.kind {
 		if let CVar(ById(read)) = target.kind {
 			if read == id && index < len(parts) { return parts[index] }
@@ -2367,6 +2470,18 @@ fun fieldsRead(e : Core, id : Int, parts : Array Core) -> Core {
 		}),
 	)
 }
+
+-- `fieldsRead` of a `let` chain, walked in a loop so that a long function costs
+-- no stack.
+fun fieldsReadLets(whole : Core, id : Int, parts : Array Core) -> Core =
+	rebuildLets(
+		whole,
+		fun(l, bound, value) {
+			let v = fieldsRead(value, id, parts)
+			fun(body) = relet(l, l.ty, bound, v, body)
+		},
+		fieldsRead(_, id, parts),
+	)
 
 -- `let x = C(..) in .. jump j(.., x, ..)`, where that jump is on the spine of
 -- the `let`'s body and is the one read of `x`: the build moves into the jump.
@@ -2404,10 +2519,15 @@ fun jumpOnSpinePasses(e : Core, id : Int) -> Bool = match e.kind {
 		CVar(ref_) -> ref_ == ById(id)
 		_          -> False
 	})
-	CLet(_, _, _, _, body, _)  -> jumpOnSpinePasses(body, id)
+	CLet(_, _, _, _, _, _)     -> jumpOnSpinePassesLets(e, id)
 	CJoin(_, _, _, _, rest, _) -> jumpOnSpinePasses(rest, id)
 	_                          -> False
 }
+
+-- `jumpOnSpinePasses` of a `let` chain, walked in a loop so that a long
+-- function costs no stack.
+fun jumpOnSpinePassesLets(whole : Core, id : Int) -> Bool =
+	jumpOnSpinePasses(letSpine(whole, fun(_, _, _) {}), id)
 
 -- A recursive join's parameter that every jump from its body passes back
 -- unchanged, bound around the join to the value the one jump from `rest`
@@ -2506,7 +2626,8 @@ fun closureShared(value : Core, body : Core, id : Int) -> Bool = match value.kin
 -- Returns whether every read of the binder `id` in `e` is the function of a
 -- call.
 fun onlyCalled(e : Core, id : Int) -> Bool = match e.kind {
-	CVar(ById(read)) -> read != id
+	CLet(_, _, _, _, _, _) -> onlyCalledLets(e, id)
+	CVar(ById(read))       -> read != id
 	CApp(fn, args) -> {
 		let fnOk = match fn.kind {
 			CVar(ById(_)) -> True
@@ -2517,16 +2638,33 @@ fun onlyCalled(e : Core, id : Int) -> Bool = match e.kind {
 	_ -> !anyKid(e.kind, fun(k) = !onlyCalled(k, id))
 }
 
+-- `onlyCalled` of a `let` chain, walked in a loop so that a long function costs
+-- no stack.
+fun onlyCalledLets(whole : Core, id : Int) -> Bool {
+	var e = whole
+	while let CLet(_, _, _, value, body, _) = e.kind {
+		if !onlyCalled(value, id) { return False }
+		e = body
+	}
+	onlyCalled(e, id)
+}
+
 -- Returns whether a jump to `id` is on the spine of `e`, through `let`s and
 -- the `rest` of joins, adding to `out` the id of each `let` on the way.
 fun spineBinders(e : Core, id : Int, out : Vec Int) -> Bool = match e.kind {
-	CJump(target, _) -> target == ById(id)
-	CLet(_, bound, _, _, body, _) -> {
-		Vec.push(out, bound)
-		spineBinders(body, id, out)
-	}
+	CJump(target, _)           -> target == ById(id)
+	CLet(_, _, _, _, _, _)     -> spineBindersLets(e, id, out)
 	CJoin(_, _, _, _, rest, _) -> spineBinders(rest, id, out)
 	_                          -> False
+}
+
+-- `spineBinders` of a `let` chain, walked in a loop so that a long function
+-- costs no stack.
+fun spineBindersLets(whole : Core, id : Int, out : Vec Int) -> Bool {
+	let e = letSpine(whole, fun(l, _, _) = if let CLet(_, bound, _, _, _, _) = l.kind {
+		Vec.push(out, bound)
+	})
+	spineBinders(e, id, out)
 }
 
 -- Returns whether `e` mentions any of the binders `ids`.
@@ -2694,19 +2832,7 @@ fun onSpine(e : Core, id : Int, decide : fun(Core) -> Option Core) -> Option Cor
 			CVar(r) -> if r == ById(id) { decide(e) } else { None }
 			_       -> None
 		}
-		CLet(bound, boundId, ty, value, body, binders) -> {
-			if let Some(made) = onSpine(value, id, decide) {
-				return Some(
-					mkCore(e.ty, e.span, CLet(bound, boundId, ty, made, body, binders)),
-				)
-			}
-			match onSpine(body, id, decide) {
-				Some(made) -> Some(
-					mkCore(e.ty, e.span, CLet(bound, boundId, ty, value, made, binders)),
-				)
-				None -> None
-			}
-		}
+		CLet(_, _, _, _, _, _) -> onSpineLets(e, id, decide)
 		CJoin(label, labelId, params, body, rest, recursive) -> {
 			if let Some(made) = onSpine(rest, id, decide) {
 				return Some(
@@ -2722,6 +2848,36 @@ fun onSpine(e : Core, id : Int, decide : fun(Core) -> Option Core) -> Option Cor
 		}
 		_ -> None
 	}
+
+-- `onSpine` of a `let` chain, walked in a loop so that a long function costs no
+-- stack.
+fun onSpineLets(e : Core, id : Int, decide : fun(Core) -> Option Core) -> Option Core {
+	-- Along a `let` chain in a loop, so that a long function costs no stack:
+	-- each value, then the first body that is not a `let`, and the `let`s
+	-- passed on the way rebuilt around what was decided.
+	let passed = []
+	var at = e
+	var decided = None
+	while let CLet(name, letId, ty, value, body, binders) = at.kind {
+		if let Some(made) = onSpine(value, id, decide) {
+			decided = Some(mkCore(at.ty, at.span, CLet(name, letId, ty, made, body, binders)))
+			break
+		}
+		Vec.push(passed, at)
+		at = body
+	}
+	if let None = decided { decided = onSpine(at, id, decide) }
+	var out = match decided {
+		Some(made) -> made
+		None       -> return None
+	}
+	while let Some(l) = Vec.pop(passed) {
+		if let CLet(name, letId, ty, value, _, binders) = l.kind {
+			out = mkCore(l.ty, l.span, CLet(name, letId, ty, value, out, binders))
+		}
+	}
+	Some(out)
+}
 
 -- A constructor application or tuple whose `match` can be decided wherever
 -- its name is read. Not a build with identity (`Decls.hasIdentity`): its
@@ -3082,16 +3238,15 @@ fun applyNames[
 
 -- Returns the term inside `e`'s `let`s, and pushes each `let`'s binder, value
 -- and span to `lets`, outermost first. Stops at a `let` that generalizes.
-fun peeled(e : Core, lets : Vec ((String, Int), Core, Option Span)) -> Core =
-	match e.kind {
-		CLet(name, id, _, value, body, binders) -> if len(binders) == 0 {
-			Vec.push(lets, ((name, id), value, e.span))
-			peeled(body, lets)
-		} else {
-			e
-		}
-		_ -> e
+fun peeled(e : Core, lets : Vec ((String, Int), Core, Option Span)) -> Core {
+	var at = e
+	while let CLet(name, id, _, value, body, binders) = at.kind {
+		if len(binders) > 0 { return at }
+		Vec.push(lets, ((name, id), value, at.span))
+		at = body
 	}
+	at
+}
 
 -- Returns `e` with each of its parts that builds a heap object bound to a
 -- fresh name in `lets`, after that part's own parts. `e`'s root is left as
@@ -3122,7 +3277,13 @@ fun sharedParts(r : Reducer, lets : Vec ((String, Int), Core, Option Span), e : 
 -- A jump is already an exit and must remain in tail position. The other cases
 -- mirror `Turkey.Core.tailFieldNames` but are written out because their result
 -- type also changes from the consumed value's type to `ty`.
-fun consumeTail(r : Reducer, e : Core, alts : Vec CAlt, ty : Ty.Type, span : Option Span) -> Core =
+fun consumeTail(
+	r : Reducer,
+	e : Core,
+	alts : Vec CAlt,
+	ty : Ty.Type,
+	span : Option Span,
+) -> Core =
 	match e.kind {
 		CJump(_, _) -> e
 		CIf(cond, then, otherwise) -> {
@@ -3140,12 +3301,7 @@ fun consumeTail(r : Reducer, e : Core, alts : Vec CAlt, ty : Ty.Type, span : Opt
 				),
 			)
 		}
-		CLet(name, id, bound, value, body, binders) ->
-			mkCore(
-				ty,
-				e.span,
-				CLet(name, id, bound, value, consumeTail(r, body, alts, ty, span), binders),
-			)
+		CLet(_, _, _, _, _, _) -> consumeTailLets(r, e, alts, ty, span)
 		CLetRec(binds, body) ->
 			mkCore(ty, e.span, CLetRec(binds, consumeTail(r, body, alts, ty, span)))
 		CMatch(scrutinee, inner) ->
@@ -3176,6 +3332,21 @@ fun consumeTail(r : Reducer, e : Core, alts : Vec CAlt, ty : Ty.Type, span : Opt
 		_ -> mkCore(ty, span, CMatch(e, copyAlts(r, alts)))
 	}
 
+-- `consumeTail` of a `let` chain, walked in a loop so that a long function
+-- costs no stack.
+fun consumeTailLets(
+	r : Reducer,
+	whole : Core,
+	alts : Vec CAlt,
+	ty : Ty.Type,
+	span : Option Span,
+) -> Core =
+	rebuildLets(
+		whole,
+		fun(l, bound, value) = fun(body) = relet(l, ty, bound, value, body),
+		consumeTail(r, _, alts, ty, span),
+	)
+
 -- -- copying a term ----------------------------------------------------------------------
 
 --- `value` with free type variables replaced by a call's type arguments.
@@ -3189,25 +3360,40 @@ fun consumeTail(r : Reducer, e : Core, alts : Vec CAlt, ty : Ty.Type, span : Opt
 --- A binder introduces a type variable rather than using one, so `mapKind`
 --- leaves those alone; the types under them may still mention an outer variable
 --- and are therefore walked normally.
-fun instantiateTypes(e : Core, mapping : Map Int Ty.Type) -> Core =
-	mkCore(
-		substitute(e.ty, mapping),
-		e.span,
-		mapKind(e.kind, Mapper {
-			expr  = fun(x) = instantiateTypes(x, mapping)
-			type_ = fun(t) = substitute(t, mapping)
-			bind = fun(b) = CBind {
-				name    = b.name
-				id      = b.id
-				ty      = substitute(b.ty, mapping)
-				binders = b.binders
-				value   = instantiateTypes(b.value, mapping)
-				span    = b.span
-				mutable = b.mutable
-				module_ = b.module_
-				layouts = b.layouts
-			}
-		}),
+fun instantiateTypes(e : Core, mapping : Map Int Ty.Type) -> Core = match e.kind {
+	CLet(_, _, _, _, _, _) -> instantiateTypesLets(e, mapping)
+	_ ->
+		mkCore(
+			substitute(e.ty, mapping),
+			e.span,
+			mapKind(e.kind, Mapper {
+				expr  = fun(x) = instantiateTypes(x, mapping)
+				type_ = fun(t) = substitute(t, mapping)
+				bind = fun(b) = CBind {
+					name    = b.name
+					id      = b.id
+					ty      = substitute(b.ty, mapping)
+					binders = b.binders
+					value   = instantiateTypes(b.value, mapping)
+					span    = b.span
+					mutable = b.mutable
+					module_ = b.module_
+					layouts = b.layouts
+				}
+			}),
+		)
+}
+
+-- `instantiateTypes` of a `let` chain, walked in a loop so that a long function
+-- costs no stack.
+fun instantiateTypesLets(whole : Core, mapping : Map Int Ty.Type) -> Core =
+	rebuildLets(
+		whole,
+		fun(l, bound, value) {
+			let v = instantiateTypes(value, mapping)
+			fun(body) = relet(l, substitute(l.ty, mapping), substitute(bound, mapping), v, body)
+		},
+		instantiateTypes(_, mapping),
 	)
 
 -- Returns a copy of `alts` in which every binder has a fresh id, for a rule
@@ -3321,6 +3507,45 @@ fun copyWith(
 ) -> Core =
 	copyTerm(copier(mint, subst, noScrutinees, renamed, freshen, rebase), body)
 
+-- `copyTerm` of `e`, a `let`, and of each `let` that is the body of the one
+-- before it, in a loop, so that a long function costs no stack.
+--
+-- Each `let` is copied as `copyTerm` copies any node: its value and binder on
+-- the way down, in that order, and on the way back up it is rebuilt, or
+-- shared as it was if nothing under it changed, and keeps its settled mark if
+-- nothing under it was substituted. The counts compared are the ones taken
+-- when the walk reached that `let`.
+fun copiedLets(c : Copier, e : Core) -> Core {
+	let entered = []
+	var at = e
+	while let CLet(name, id, _, value, body, _) = at.kind {
+		let before = c.substituted
+		let changedBefore = c.changed
+		let v = copyTerm(c, value)
+		Vec.push(entered, (at, v, bindName(c, name, id), before, changedBefore))
+		at = body
+	}
+	var out = copyTerm(c, at)
+	while let Some((node, v, (n, i), before, changedBefore)) = Vec.pop(entered) {
+		let kind = match node.kind {
+			CLet(_, _, ty, _, _, binders) -> CLet(n, i, typeIn(c, ty), v, out, binders)
+			_                             -> oops("a let chain holds something other than a let")
+		}
+		if Option.isNone(c.rebase) && len(c.skolems) == 0 && c.changed == changedBefore {
+			out = node
+		} else {
+			let span = match c.rebase {
+				Some(site) -> inlinedThrough(c, node.span, site)
+				None       -> node.span
+			}
+			let made = mkCore(typeIn(c, node.ty), span, kind)
+			if c.substituted == before { made.settledIn = node.settledIn }
+			out = made
+		}
+	}
+	out
+}
+
 fun copyTerm(c : Copier, e : Core) -> Core {
 	-- A leaf that binds nothing and reads nothing renamed or replaced is
 	-- shared as it is, unless its span or a skolem in its type is to change.
@@ -3334,6 +3559,7 @@ fun copyTerm(c : Copier, e : Core) -> Core {
 			_                   -> {}
 		}
 	}
+	if let CLet(_, _, _, _, _, _) = e.kind { return copiedLets(c, e) }
 	let before = c.substituted
 	let changedBefore = c.changed
 	let kind = match e.kind {
@@ -3353,11 +3579,7 @@ fun copyTerm(c : Copier, e : Core) -> Core {
 			let ps = Array.map(params, bindParam(c, _))
 			CLam(ps, copyTerm(c, body), label)
 		}
-		CLet(name, id, ty, value, body, binders) -> {
-			let v = copyTerm(c, value)
-			let (n, i) = bindName(c, name, id)
-			CLet(n, i, typeIn(c, ty), v, copyTerm(c, body), binders)
-		}
+		CLet(_, _, _, _, _, _) -> oops("`copyTerm` was given a `let`")
 		CLetRec(binds, body) -> {
 			let named = Vec.map(binds, fun(b) = bindName(c, b.name, b.id))
 			let made = Vec.new(len(binds))
@@ -3711,7 +3933,8 @@ fun repeated(u : Uses) -> Uses = both(u, u)
 -- the whole scrutinee of a `match` on `id` reads `id`, and a `match` on `id`
 -- that cannot take it apart reads it.
 fun usesOf(e : Core, id : Int) -> Uses = match e.kind {
-	CVar(r) -> if r == ById(id) { readOnce } else { unused }
+	CLet(_, _, _, _, _, _) -> usesOfLets(e, id)
+	CVar(r)                -> if r == ById(id) { readOnce } else { unused }
 	-- A lambda, a `letrec` binding and a recursive join's body may run any
 	-- number of times.
 	CLam(_, body, _) -> repeated(usesOf(body, id))
@@ -3762,6 +3985,14 @@ fun usesOf(e : Core, id : Int) -> Uses = match e.kind {
 		eachKid(e.kind, fun(kid) { u = both(u, usesOf(kid, id)) })
 		u
 	}
+}
+
+-- `usesOf` of a `let` chain, walked in a loop so that a long function costs no
+-- stack.
+fun usesOfLets(whole : Core, id : Int) -> Uses {
+	var u = unused
+	let e = letSpine(whole, fun(_, _, value) { u = both(u, usesOf(value, id)) })
+	both(u, usesOf(e, id))
 }
 
 -- Returns whether a `match` with `alts` can take apart a build substituted
@@ -3818,7 +4049,7 @@ fun sizeOf_(e : Core) -> Int = match e.kind {
 	CUnit                         -> 0
 	CCon(_)                       -> 0
 	CTyApp(fn, _)                 -> sizeOf_(fn)
-	CLet(_, _, _, value, body, _) -> sizeOf_(value) + sizeOf_(body)
+	CLet(_, _, _, _, _, _)        -> sizeOf_Lets(e)
 	CLam(_, body, _)              -> sizeOf_(body)
 	CJoin(_, _, _, body, rest, _) -> sizeOf_(body) + sizeOf_(rest)
 	CMatch(scrutinee, alts) -> {
@@ -3834,6 +4065,14 @@ fun sizeOf_(e : Core) -> Int = match e.kind {
 		eachKid(e.kind, fun(child) { total = total + sizeOf_(child) })
 		total
 	}
+}
+
+-- `sizeOf_` of a `let` chain, walked in a loop so that a long function costs no
+-- stack.
+fun sizeOf_Lets(whole : Core) -> Int {
+	var total = 0
+	let e = letSpine(whole, fun(_, _, value) { total = total + sizeOf_(value) })
+	total + sizeOf_(e)
 }
 
 -- What a primitive application grows into beyond one instruction. The runs
@@ -3883,7 +4122,7 @@ fun bottoms(e : Core) -> Bool = match e.kind {
 		CPrim(Prims.Error) -> True
 		_                  -> False
 	}
-	CLet(_, _, _, _, body, _)  -> bottoms(body)
+	CLet(_, _, _, _, _, _)     -> bottomsLets(e)
 	CJoin(_, _, _, _, rest, _) -> bottoms(rest)
 	CMatch(_, alts) -> {
 		if len(alts) == 0 { return False }
@@ -3896,6 +4135,10 @@ fun bottoms(e : Core) -> Bool = match e.kind {
 	}
 	_ -> False
 }
+
+-- `bottoms` of a `let` chain, walked in a loop so that a long function costs no
+-- stack.
+fun bottomsLets(whole : Core) -> Bool = bottoms(letSpine(whole, fun(_, _, _) {}))
 
 fun stripTyApp(e : Core) -> Core = match e.kind {
 	CTyApp(fn, _) -> stripTyApp(fn)
@@ -3915,7 +4158,7 @@ fun stripTyApp(e : Core) -> Core = match e.kind {
 -- dropped.
 fun fallsThrough(e : Core) -> Bool = match e.kind {
 	CJump(_, _)                   -> False
-	CLet(_, _, _, _, body, _)     -> fallsThrough(body)
+	CLet(_, _, _, _, _, _)        -> fallsThroughLets(e)
 	CJoin(_, _, _, body, rest, _) -> fallsThrough(body) || fallsThrough(rest)
 	CMatch(_, alts) -> {
 		for a in alts { if fallsThrough(a.body) { return True } }
@@ -3928,6 +4171,10 @@ fun fallsThrough(e : Core) -> Bool = match e.kind {
 	_ -> True
 }
 
+-- `fallsThrough` of a `let` chain, walked in a loop so that a long function
+-- costs no stack.
+fun fallsThroughLets(whole : Core) -> Bool = fallsThrough(letSpine(whole, fun(_, _, _) {}))
+
 -- `e`, with the result type of every tail position replaced.
 --
 -- Only ever called where `fallsThrough(e)` is false, and that is what makes it
@@ -3937,8 +4184,7 @@ fun fallsThrough(e : Core) -> Bool = match e.kind {
 -- arms, the recursion below reaches exactly the terms that inherited the
 -- phantom type and stops at the jumps that gave it away.
 fun retype(e : Core, ty : Ty.Type) -> Core = match e.kind {
-	CLet(name, id, bound, value, body, binders) ->
-		mkCore(ty, e.span, CLet(name, id, bound, value, retype(body, ty), binders))
+	CLet(_, _, _, _, _, _) -> retypeLets(e, ty)
 	CJoin(name, id, params, body, rest, recursive) ->
 		mkCore(ty, e.span, CJoin(name, id, params, retype(body, ty), retype(rest, ty), recursive))
 	CMatch(scrutinee, alts) ->
@@ -3959,6 +4205,15 @@ fun retype(e : Core, ty : Ty.Type) -> Core = match e.kind {
 	}
 	_ -> e
 }
+
+-- `retype` of a `let` chain, walked in a loop so that a long function costs no
+-- stack.
+fun retypeLets(whole : Core, ty : Ty.Type) -> Core =
+	rebuildLets(
+		whole,
+		fun(l, bound, value) = fun(body) = relet(l, ty, bound, value, body),
+		retype(_, ty),
+	)
 
 -- Whether the alternatives `alts` are still being matched on inside `e`:
 -- whether *this* match survived the reduction, which is exactly the question
@@ -3995,8 +4250,9 @@ fun mentionsAlts(e : Core, alts : Vec CAlt) -> Bool = False
 -- for its own `body` only when it says it is recursive, exactly as the checker
 -- does.
 fun transfers(e : Core, bound : Set.Set Int) -> Bool = match e.kind {
-	CJump(target, _) -> !Set.contains(bound, binderId(target))
-	CLam(_, _, _)    -> False
+	CLet(_, _, _, _, _, _) -> transfersLets(e, bound)
+	CJump(target, _)       -> !Set.contains(bound, binderId(target))
+	CLam(_, _, _)          -> False
 	-- No label is bound twice, so the walk shares one set: a label added here
 	-- is never one a jump outside this join names.
 	CJoin(_, id, _, body, rest, recursive) -> {
@@ -4006,6 +4262,17 @@ fun transfers(e : Core, bound : Set.Set Int) -> Bool = match e.kind {
 		transfers(rest, bound)
 	}
 	_ -> anyKid(e.kind, transfers(_, bound))
+}
+
+-- `transfers` of a `let` chain, walked in a loop so that a long function costs
+-- no stack.
+fun transfersLets(whole : Core, bound : Set.Set Int) -> Bool {
+	var e = whole
+	while let CLet(_, _, _, value, body, _) = e.kind {
+		if transfers(value, bound) { return True }
+		e = body
+	}
+	transfers(e, bound)
 }
 
 -- `e` read as a saturated constructor application, whose value is its
@@ -4073,6 +4340,7 @@ fun joinJumps(e : Core, id : Int) -> Vec Core {
 }
 
 fun collectJumps(e : Core, id : Int, out : Vec Core) -> Unit = match e.kind {
+	CLet(_, _, _, _, _, _) -> collectJumpsLets(e, id, out)
 	CJump(target, args) -> {
 		if target == ById(id) { Vec.push(out, e) }
 		for a in args { collectJumps(a, id, out) }
@@ -4080,11 +4348,30 @@ fun collectJumps(e : Core, id : Int, out : Vec Core) -> Unit = match e.kind {
 	_ -> eachKid(e.kind, collectJumps(_, id, out))
 }
 
+-- `collectJumps` of a `let` chain, walked in a loop so that a long function
+-- costs no stack.
+fun collectJumpsLets(whole : Core, id : Int, out : Vec Core) -> Unit {
+	let e = letSpine(whole, fun(_, _, value) = collectJumps(value, id, out))
+	collectJumps(e, id, out)
+}
+
 -- Whether one of the jumps `joinJumps` would have found satisfies `p`,
 -- stopping at the first that does.
 fun someJump(e : Core, id : Int, p : fun(Core) -> Bool) -> Bool = match e.kind {
-	CJump(target, args) -> (target == ById(id) && p(e)) || anyOf(args, someJump(_, id, p))
-	_                   -> anyKid(e.kind, someJump(_, id, p))
+	CLet(_, _, _, _, _, _) -> someJumpLets(e, id, p)
+	CJump(target, args)    -> (target == ById(id) && p(e)) || anyOf(args, someJump(_, id, p))
+	_                      -> anyKid(e.kind, someJump(_, id, p))
+}
+
+-- `someJump` of a `let` chain, walked in a loop so that a long function costs
+-- no stack.
+fun someJumpLets(whole : Core, id : Int, p : fun(Core) -> Bool) -> Bool {
+	var e = whole
+	while let CLet(_, _, _, value, body, _) = e.kind {
+		if someJump(value, id, p) { return True }
+		e = body
+	}
+	someJump(e, id, p)
 }
 
 -- Rewrite the jumps `joinJumps` would have found, where `chosen` has something
@@ -4093,6 +4380,7 @@ fun someJump(e : Core, id : Int, p : fun(Core) -> Bool) -> Bool = match e.kind {
 -- replaced would rewrite the same arguments twice.
 fun replaceJumps(e : Core, id : Int, chosen : fun(Core) -> Option Core) -> Core =
 	match e.kind {
+		CLet(_, _, _, _, _, _) -> replaceJumpsLets(e, id, chosen)
 		CJump(target, args) -> {
 			if target == ById(id) {
 				if let Some(made) = chosen(e) {
@@ -4112,9 +4400,22 @@ fun replaceJumps(e : Core, id : Int, chosen : fun(Core) -> Option Core) -> Core 
 		)
 	}
 
+-- `replaceJumps` of a `let` chain, walked in a loop so that a long function
+-- costs no stack.
+fun replaceJumpsLets(whole : Core, id : Int, chosen : fun(Core) -> Option Core) -> Core =
+	rebuildLets(
+		whole,
+		fun(l, bound, value) {
+			let v = replaceJumps(value, id, chosen)
+			fun(body) = relet(l, l.ty, bound, v, body)
+		},
+		replaceJumps(_, id, chosen),
+	)
+
 -- Returns whether a jump to `id` sits, at any depth, in the body or the rest
 -- of a join of `e` typed `!`.
 fun jumpsFromBottomJoin(e : Core, id : Int) -> Bool = match e.kind {
+	CLet(_, _, _, _, _, _) -> jumpsFromBottomJoinLets(e, id)
 	CJoin(_, _, _, body, rest, _) ->
 		(Ty.isBottom(e.ty) && jumpsTo(e, id))
 			|| jumpsFromBottomJoin(body, id)
@@ -4122,11 +4423,34 @@ fun jumpsFromBottomJoin(e : Core, id : Int) -> Bool = match e.kind {
 	_ -> anyKid(e.kind, jumpsFromBottomJoin(_, id))
 }
 
+-- `jumpsFromBottomJoin` of a `let` chain, walked in a loop so that a long
+-- function costs no stack.
+fun jumpsFromBottomJoinLets(whole : Core, id : Int) -> Bool {
+	var e = whole
+	while let CLet(_, _, _, value, body, _) = e.kind {
+		if jumpsFromBottomJoin(value, id) { return True }
+		e = body
+	}
+	jumpsFromBottomJoin(e, id)
+}
+
 fun jumpsTo(e : Core, id : Int) -> Bool {
+	if let CLet(_, _, _, _, _, _) = e.kind { return jumpsToLets(e, id) }
 	if let CJump(target, _) = e.kind {
 		if target == ById(id) { return True }
 	}
 	anyKid(e.kind, jumpsTo(_, id))
+}
+
+-- `jumpsTo` of a `let` chain, walked in a loop so that a long function costs no
+-- stack.
+fun jumpsToLets(whole : Core, id : Int) -> Bool {
+	var e = whole
+	while let CLet(_, _, _, value, body, _) = e.kind {
+		if jumpsTo(value, id) { return True }
+		e = body
+	}
+	jumpsTo(e, id)
 }
 
 fun oops(message : String) -> a =

@@ -1,0 +1,537 @@
+-- TIX-855, the owner's design: a single-pass base class and a replayable
+-- subclass, with `for` lowered to `start`/`pull`.
+--
+-- The prototype names are `Pass` (base: `Elem`, `Position`, `start`, `pull`)
+-- and `Replay` (subclass: `At`, `begin`, `step`), so that they do not clash
+-- with today's `Iterator` (`Item`, `Cursor`, `iter`, `next`), which the
+-- variants marked `a` still use.
+--
+--   a  today's `for x in c`, through `iter`/`next`.
+--   p  what `for` would lower to under the design:
+--      `let pos = start(c); while let Some(x) = pull(c, pos) { … }`, with
+--      every `Replay` instance's `start`/`pull` written by the shared helper
+--      (`positioned`/`pullAt`) and every adapter's by hand.
+--   h  a hand loop, where one can be written without the library's internals.
+--
+-- `pull` takes the source as well as the position: the sketch's
+-- `pull(Position) -> Option Item` is rejected, "no use of 'pull' can
+-- determine 'c'", because an associated type is not injective.
+--
+-- Usage: pull CASE VARIANT PASSES. Prints the best time per pass, to 0.1 ms,
+-- and a checksum. SHAPE_LINES names the lines file.
+
+import Iter (Step(..))
+import Iter as Iter
+import Data.Map (Bucket, BaseMap)
+import System.Env as Env
+import System.File as File
+import System.IO as IO
+import Time.Stopwatch as Stopwatch
+import Time.Duration as Duration
+
+-- -- the two classes -----------------------------------------------------------
+
+--- What can be walked once, front to back: what `for` and the one-pass
+--- consumers take. `start` makes a position and `pull` takes the element at
+--- it and moves it on. A position is mutable, so a copy of it is the same
+--- position.
+class Pass c {
+	type Elem c
+	type Position c
+	fun start(c) -> Position c
+	fun pull(c, Position c) -> Option (Elem c)
+}
+
+--- What can be walked any number of times. `step` changes nothing, so a
+--- cursor is a value: it can be saved, stepped twice, and restarted with
+--- `begin`.
+class Replay c : Pass c {
+	type At c
+	fun begin(c) -> At c
+	fun step(c, At c) -> Step (Elem c) (At c)
+}
+
+-- -- the shared helper: a `Replay` instance's `start` and `pull` ----------------
+
+--- A replayable source's position: its cursor, in a mutable field.
+type Positioned k = Positioned { var at : k }
+
+fun positioned[Replay c](xs : c) -> Positioned (At c) = Positioned { at = begin(xs) }
+
+fun pullAt[Replay c](xs : c, p : Positioned (At c)) -> Option (Elem c) = match step(xs, p.at) {
+	Done -> None
+	Yield(x, after) -> {
+		p.at = after
+		Some(x)
+	}
+}
+
+-- -- instances ---------------------------------------------------------------------
+
+instance Pass (Array a) {
+	type Elem = a
+	type Position = Positioned Int
+	fun start(xs) = positioned(xs)
+	fun pull(xs, p) = pullAt(xs, p)
+}
+
+instance Replay (Array a) {
+	type At = Int
+	fun begin(_) = 0
+	fun step(xs, at) = if at < len(xs) { Yield(xs[at], at + 1) } else { Done }
+}
+
+instance Pass Int.Range {
+	type Elem = Int
+	type Position = Positioned Int
+	fun start(r) = positioned(r)
+	fun pull(r, p) = pullAt(r, p)
+}
+
+instance Replay Int.Range {
+	type At = Int
+	fun begin(r) = iter(r)
+	fun step(r, at) = next(r, at)
+}
+
+instance Pass (BaseMap h k v) {
+	type Elem = (k, v)
+	type Position = Positioned (Option (Bucket k v))
+	fun start(m) = positioned(m)
+	fun pull(m, p) = pullAt(m, p)
+}
+
+instance Replay (BaseMap h k v) {
+	type At = Option (Bucket k v)
+	fun begin(m) = iter(m)
+	fun step(m, at) = next(m, at)
+}
+
+instance Pass String.CodePoints {
+	type Elem = Char
+	type Position = Positioned Int
+	fun start(cp) = positioned(cp)
+	fun pull(cp, p) = pullAt(cp, p)
+}
+
+instance Replay String.CodePoints {
+	type At = Int
+	fun begin(_) = 0
+	fun step(cp, at) = next(cp, at)
+}
+
+-- A single-pass source: `Pass` only. Its position is in the reader, so the
+-- `Position` it hands out holds nothing.
+instance Pass (IO.Lines r) : IO.Read r {
+	type Elem = Either (IO.DecodeError (IO.ReadError r)) String
+	type Position = ()
+	fun start(_) = ()
+	fun pull(ls, _) = match next(ls, ()) {
+		Done        -> None
+		Yield(l, _) -> Some(l)
+	}
+}
+
+-- `resumable` as a `Pass` only: today's `Resumable` keeps its position in a
+-- `var` field, and every walk continues it.
+type Shared c = Shared(c)
+
+instance Pass (Shared c) : Iterator c, Cursor c ~ () {
+	type Elem = Item c
+	type Position = ()
+	fun start(_) = ()
+	fun pull(Shared(r), _) = match next(r, ()) {
+		Done        -> None
+		Yield(x, _) -> Some(x)
+	}
+}
+
+-- An adapter needs two instances: `Pass` over any `Pass`, by pulling both
+-- sides, and `Replay` over two `Replay`s, by stepping both cursors.
+type PZip a b = PZip(a, b)
+
+instance Pass (PZip a b) : Pass a, Pass b {
+	type Elem = (Elem a, Elem b)
+	type Position = (Position a, Position b)
+	fun start(PZip(a, b)) = (start(a), start(b))
+	fun pull(PZip(a, b), (pa, pb)) = match pull(a, pa) {
+		None    -> None
+		Some(x) -> match pull(b, pb) {
+			None    -> None
+			Some(y) -> Some((x, y))
+		}
+	}
+}
+
+instance Replay (PZip a b) : Replay a, Replay b {
+	type At = (At a, At b)
+	fun begin(PZip(a, b)) = (begin(a), begin(b))
+	fun step(PZip(a, b), (ca, cb)) = match step(a, ca) {
+		Done -> Done
+		Yield(x, ca2) -> match step(b, cb) {
+			Done          -> Done
+			Yield(y, cb2) -> Yield((x, y), (ca2, cb2))
+		}
+	}
+}
+
+-- -- consumers: what `for` lowers to ---------------------------------------------
+
+fun sumP[Pass c, Elem c ~ Int](xs : c) -> Int {
+	let pos = start(xs)
+	var t = 0
+	while let Some(x) = pull(xs, pos) { t = t + x }
+	t
+}
+
+fun sumMapP[Pass c, Elem c ~ (Int, Int)](xs : c) -> Int {
+	let pos = start(xs)
+	var t = 0
+	while let Some((k, v)) = pull(xs, pos) { t = t + k + v }
+	t
+}
+
+fun sumCharsP[Pass c, Elem c ~ Char](xs : c) -> Int {
+	let pos = start(xs)
+	var t = 0
+	while let Some(ch) = pull(xs, pos) { t = t + Char.toInt(ch) }
+	t
+}
+
+fun sumLinesA(xs : IO.Lines (File.File File.ReadOnly)) -> Int {
+	var t = 0
+	for line in xs { t = t + lineSize(line) }
+	t
+}
+
+fun sumLinesP(xs : IO.Lines (File.File File.ReadOnly)) -> Int {
+	let pos = start(xs)
+	var t = 0
+	while let Some(line) = pull(xs, pos) { t = t + lineSize(line) }
+	t
+}
+
+fun zipSumP(xs : Array Int, ys : Array Int) -> Int {
+	let z = PZip(xs, ys)
+	let pos = start(z)
+	var t = 0
+	while let Some((x, y)) = pull(z, pos) { t = t + x * y }
+	t
+}
+
+-- One iteration resumed across two loops, then drained by `pull`.
+fun resumedP(xs : Array Int, stop : Int) -> Int {
+	let r = Shared(Iter.resumable(xs))
+	var t = 0
+	let p1 = start(r)
+	while let Some(x) = pull(r, p1) {
+		if x >= stop { break }
+		t = t + x
+	}
+	let p2 = start(r)
+	while let Some(x) = pull(r, p2) {
+		if x >= 2 * stop { break }
+		t = t + 2 * x
+	}
+	while let Some(x) = pull(r, start(r)) { t = t + 3 * x }
+	t
+}
+
+type PKids = PKids(E)
+
+instance Pass PKids {
+	type Elem = E
+	type Position = Positioned Int
+	fun start(k) = positioned(k)
+	fun pull(k, p) = pullAt(k, p)
+}
+
+instance Replay PKids {
+	type At = Int
+	fun begin(_) = 0
+	fun step(PKids(e), i) = kidStep(e, i)
+}
+
+fun sizeP(e : E) -> Int {
+	let ks = PKids(e)
+	let pos = start(ks)
+	var n = 1
+	while let Some(c) = pull(ks, pos) { n = n + sizeP(c) }
+	n
+}
+
+-- -- today's consumers (copied from TIX-846's harness) -------------------------------
+
+fun sumFor[Iterator c, Item c ~ Int](xs : c) -> Int {
+	var t = 0
+	for x in xs { t = t + x }
+	t
+}
+
+fun sumMap[Iterator c, Item c ~ (Int, Int)](xs : c) -> Int {
+	var t = 0
+	for (k, v) in xs { t = t + k + v }
+	t
+}
+
+fun sumChars[Iterator c, Item c ~ Char](xs : c) -> Int {
+	var t = 0
+	for ch in xs { t = t + Char.toInt(ch) }
+	t
+}
+
+fun lineSize(l : Either e String) -> Int = match l {
+	Right(s) -> String.byteLength(s)
+	Left(_)  -> 0
+}
+
+-- A body that is too large to inline anything into cheaply: 25 arms.
+fun zipSum[Iterator a, Iterator b, Item a ~ Int, Item b ~ Int](xs : a, ys : b) -> Int {
+	var t = 0
+	for (x, y) in Iter.zip(xs, ys) { t = t + x * y }
+	t
+}
+
+fun resumed[Iterator c, Item c ~ Int](xs : c, stop : Int) -> Int {
+	let r = Iter.resumable(xs)
+	var t = 0
+	for x in r {
+		if x >= stop { break }
+		t = t + x
+	}
+	for x in r {
+		if x >= 2 * stop { break }
+		t = t + 2 * x
+	}
+	while let Some(x) = Iter.pull(r) { t = t + 3 * x }
+	t
+}
+
+type E
+	= KLit(Int)
+	| KNeg(E)
+	| KAdd(E, E)
+	| KSub(E, E)
+	| KMul(E, E)
+	| KDiv(E, E)
+	| KIf(E, E, E)
+	| KLet(Int, E, E)
+	| KCall(E, E, E, E)
+	| KSeq(E, E)
+	| KNot(E)
+	| KVar(Int)
+
+-- Returns a tree of exactly `n` nodes, its shapes chosen by `k`.
+fun build(n : Int, k : Int) -> E {
+	if n <= 1 { return if k % 2 == 0 { KLit(k) } else { KVar(k) } }
+	let m = n - 1
+	match k % 10 {
+		0 -> KNeg(build(m, k + 1))
+		1 -> KNot(build(m, k + 3))
+		2 | 3 | 4 | 5 | 6 | 7 -> if m < 2 {
+			KNeg(build(m, k + 1))
+		} else {
+			let a = build(m / 2, k + 1)
+			let b = build(m - m / 2, k + 5)
+			match k % 10 {
+				2 -> KAdd(a, b)
+				3 -> KSub(a, b)
+				4 -> KMul(a, b)
+				5 -> KDiv(a, b)
+				6 -> KLet(k, a, b)
+				_ -> KSeq(a, b)
+			}
+		}
+		8 -> if m < 3 {
+			KNeg(build(m, k + 1))
+		} else {
+			KIf(build(m / 3, k + 1), build(m / 3, k + 2), build(m - 2 * (m / 3), k + 7))
+		}
+		_ -> if m < 4 {
+			KNot(build(m, k + 1))
+		} else {
+			KCall(
+				build(m / 4, k + 1),
+				build(m / 4, k + 2),
+				build(m / 4, k + 3),
+				build(m - 3 * (m / 4), k + 9),
+			)
+		}
+	}
+}
+
+fun kidStep(e : E, i : Int) -> Step E Int = match e {
+	KLit(_) -> Done
+	KVar(_) -> Done
+	KNeg(a) -> if i == 0 { Yield(a, 1) } else { Done }
+	KNot(a) -> if i == 0 { Yield(a, 1) } else { Done }
+	KAdd(a, b) | KSub(a, b) | KMul(a, b) | KDiv(a, b) | KSeq(a, b) | KLet(_, a, b) -> match i {
+		0 -> Yield(a, 1)
+		1 -> Yield(b, 2)
+		_ -> Done
+	}
+	KIf(a, b, c) -> match i {
+		0 -> Yield(a, 1)
+		1 -> Yield(b, 2)
+		2 -> Yield(c, 3)
+		_ -> Done
+	}
+	KCall(a, b, c, d) -> match i {
+		0 -> Yield(a, 1)
+		1 -> Yield(b, 2)
+		2 -> Yield(c, 3)
+		3 -> Yield(d, 4)
+		_ -> Done
+	}
+}
+
+
+type Kids = Kids(E)
+
+instance Iterator Kids {
+	type Item = E
+	type Cursor = Int
+	fun iter(_) = 0
+	fun next(Kids(e), i) = kidStep(e, i)
+}
+
+fun sizeA(e : E) -> Int {
+	var n = 1
+	for c in Kids(e) { n = n + sizeA(c) }
+	n
+}
+
+fun sizeH(e : E) -> Int {
+	var n = 1
+	var i = 0
+	loop {
+		match kidStep(e, i) {
+			Done -> break
+			Yield(c, to) -> {
+				n = n + sizeH(c)
+				i = to
+			}
+		}
+	}
+	n
+}
+
+-- -- the cases ----------------------------------------------------------------
+
+fun handSum(xs : Array Int) -> Int {
+	var t = 0
+	var i = 0
+	while i < len(xs) {
+		t = t + xs[i]
+		i = i + 1
+	}
+	t
+}
+
+fun handZip(xs : Array Int, ys : Array Int) -> Int {
+	var t = 0
+	var i = 0
+	let n = if len(xs) < len(ys) { len(xs) } else { len(ys) }
+	while i < n {
+		t = t + xs[i] * ys[i]
+		i = i + 1
+	}
+	t
+}
+
+fun handRange(from : Int, to : Int) -> Int {
+	var t = 0
+	var i = from
+	while i < to {
+		t = t + i
+		i = i + 1
+	}
+	t
+}
+
+fun handLines(path : String) -> Int {
+	let b = IO.buffered(openOrDie(path), IO.defaultCapacity)
+	var t = 0
+	loop {
+		match IO.readLine(b) {
+			Right(Some(s)) -> { t = t + String.byteLength(s) }
+			_              -> break
+		}
+	}
+	t
+}
+
+fun openOrDie(path : String) -> File.File File.ReadOnly = match File.openRead(path) {
+	Right(f) -> f
+	Left(_)  -> error("cannot open " + path)
+}
+
+fun linesOf(path : String) -> IO.Lines (File.File File.ReadOnly) =
+	IO.lines(IO.buffered(openOrDie(path), IO.defaultCapacity))
+
+fun repeatSize(size : fun(E) -> Int, tree : E, n : Int) -> Int {
+	var t = 0
+	var r = 0
+	while r < n / 5000 {
+		t = t + size(tree)
+		r = r + 1
+	}
+	t
+}
+
+
+fun main() {
+	let argv = Env.args()
+	let which = argv[0]
+	let variant = argv[1]
+	let passes = Option.unwrapOr(Int.parse(argv[2]), 5)
+	let n = 10000000
+	let needArrays = which == "array" || which == "zip" || which == "resume"
+	let xs = if needArrays { Array.init(n, fun(i) = i % 1000) } else { [] }
+	let ys = if which == "zip" { Array.init(n, fun(i) = (i * 7) % 1000) } else { [] }
+	let m : Map Int Int = Map.new()
+	if which == "map" {
+		var i = 0
+		while i < n / 10 {
+			Map.put(m, i, i * 3)
+			i = i + 1
+		}
+	}
+	let text = if which == "chars" { String.repeat("abcdéfgh→ijklmn", n / 15) } else { "" }
+	let tree = build(2001, n % 7)
+	let path = Option.unwrapOr(Env.get("SHAPE_LINES"), "/tmp/lines.txt")
+	var best = 1000000000000
+	var check = 0
+	var p = 0
+	while p < passes {
+		let sw = Stopwatch.start()
+		check = match (which, variant) {
+			("array", "a")  -> sumFor(xs)
+			("array", "p")  -> sumP(xs)
+			("array", "h")  -> handSum(xs)
+			("range", "a")  -> sumFor(Int.range(0, n))
+			("range", "p")  -> sumP(Int.range(0, n))
+			("range", "h")  -> handRange(0, n)
+			("map", "a")    -> sumMap(m) * 10
+			("map", "p")    -> sumMapP(m) * 10
+			("chars", "a")  -> sumChars(String.codePoints(text))
+			("chars", "p")  -> sumCharsP(String.codePoints(text))
+			("lines", "a")  -> sumLinesA(linesOf(path))
+			("lines", "p")  -> sumLinesP(linesOf(path))
+			("lines", "h")  -> handLines(path)
+			("kids", "a")   -> repeatSize(sizeA, tree, n)
+			("kids", "p")   -> repeatSize(sizeP, tree, n)
+			("kids", "h")   -> repeatSize(sizeH, tree, n)
+			("zip", "a")    -> zipSum(xs, ys)
+			("zip", "p")    -> zipSumP(xs, ys)
+			("zip", "h")    -> handZip(xs, ys)
+			("resume", "a") -> resumed(xs, n / 3)
+			("resume", "p") -> resumedP(xs, n / 3)
+			_               -> error("unknown case " + which + " " + variant)
+		}
+		let us = Duration.toNanos(Stopwatch.elapsed(sw)) / 1000
+		if us < best { best = us }
+		p = p + 1
+	}
+	print(which + " " + variant + " " + show(best / 1000) + "." + show(best % 1000 / 100) + " ms  check " + show(check))
+}

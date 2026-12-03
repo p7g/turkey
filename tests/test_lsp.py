@@ -44,7 +44,10 @@ FIXED = "fun main() {\n\tlet n : Int = 1\n\tprint(n)\n}\n"
 
 
 class Server:
-    """One `turkey lsp` process and the messages it has written."""
+    """One `turkey lsp` process and the messages it has written.
+
+    `errors` is everything the server wrote to its standard error, and is
+    empty until `wait` returns."""
 
     def __init__(self, cwd: Path = ROOT, **variables: str) -> None:
         self.process = subprocess.Popen(
@@ -56,7 +59,8 @@ class Server:
         self.errors = b""
         self.held: list[bytes] | None = None
         threading.Thread(target=self._read, daemon=True).start()
-        threading.Thread(target=self._read_errors, daemon=True).start()
+        self.errors_reader = threading.Thread(target=self._read_errors, daemon=True)
+        self.errors_reader.start()
 
     def _read(self) -> None:
         out = self.process.stdout
@@ -194,11 +198,16 @@ class Server:
 
     def wait(self) -> int:
         """Returns the exit status of the server, which must write nothing
-        more."""
+        more. `errors` is whole once this returns."""
         status = self.process.wait(timeout=PATIENCE)
         with pytest.raises(EOFError):
             unread = self.receive()
             raise AssertionError(f"an unexpected message: {unread}")
+        # Wait for the thread that reads the standard error, because the
+        # server's exit does not mean that thread has run: `errors` is
+        # assigned only once its read has reached the end of the pipe.
+        self.errors_reader.join(timeout=PATIENCE)
+        assert not self.errors_reader.is_alive(), "the standard error was never closed"
         return status
 
 
@@ -1659,11 +1668,6 @@ def test_a_client_may_refuse_to_watch(server: Server, tmp_path: Path) -> None:
     server.open(uri, FIXED)
     assert server.diagnostics(uri)["diagnostics"] == []
     assert server.finish() == 0
-    # The standard error is read to its end on another thread.
-    for _ in range(200):
-        if server.errors:
-            break
-        time.sleep(0.05)
     assert b"the client refused a request" in server.errors
 
 

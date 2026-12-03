@@ -1,4 +1,4 @@
-export (parse, collectTycons)
+export (parse, Read(..), Undecided(..), read, decide)
 
 --- Recursive descent.
 ---
@@ -8,7 +8,9 @@ export (parse, collectTycons)
 --- iterable of `for ... in`, so `if Foo { ... }` is a condition and a block
 --- rather than a record construction. And a type declaration is classified
 --- against the type constructor names a pre-pass collected, so a type may
---- mention one declared later in the file.
+--- mention one declared later in the file. A declaration whose reading turns
+--- on a type name another file declares is read as a data type and listed
+--- (`Read.undecided`), for the caller to read again once it knows (`decide`).
 ---
 --- **Nothing here backtracks.** There are no exceptions to catch, so a
 --- speculative parse could not be undone even if one were attempted. Where two
@@ -33,6 +35,11 @@ type P = P {
 	tycons       : Vec String
 	var noRecord : Bool
 	file         : String
+	-- The head of the type declaration read last, when it was read as a data
+	-- type only because the head names no type this file knows.
+	var unknownHead : Option String
+	-- See `Read.undecided`.
+	undecided : Vec Undecided
 	-- Whether `oops` has stopped the parse.
 	var stopped : Bool
 	-- How many `\` functions enclose the current position. Inside one, every
@@ -56,32 +63,114 @@ type P = P {
 	var chars   : Array Char
 }
 
---- Returns the program `source` holds, read knowing the type names `known`
---- besides its own. A lex or parse error stops the compile (`Diag.stop`), and
---- the program returned then ends in a `DError` for the declaration the error
---- is in, or for the whole file after a lex error.
-fun parse(source : Source, known : Vec String) -> Program {
-	let Some(lexed) = Lexer.tokenize(source) else { return unlexedProgram(source) }
-	let toks = lexed.tokens
-	let p = P {
-		toks       = toks
-		i          = 0
-		tycons     = Vec.append(collectTycons(toks), known)
-		noRecord   = False
-		file       = source.name
-		stopped    = False
-		explicit   = 0
-		pending    = 0
+--- A file as `read` read it.
+type Read = Read {
+	program : Program
+	--- The type declarations read as data types that are aliases if their
+	--- heads name types of other files, in the order they are written.
+	undecided : Vec Undecided
+	-- What `decide` reads a declaration again from.
+	source : Source
+	toks   : Vec Token
+}
+
+--- A type declaration `type T = C` or `type T = C(...)` whose head `C` names
+--- no type its own file declares. It declares a constructor `C`, unless `C`
+--- is a type another file brings into scope, and then `T` is an alias.
+type Undecided = Undecided {
+	--- The head, as written.
+	head : String
+	-- The declaration's index in `program.decls`, and the index of its
+	-- `type` token.
+	decl  : Int
+	token : Int
+}
+
+--- Returns the program `source` holds, with each type declaration whose
+--- reading depends on another file's type names read as a data type
+--- (`Read.undecided`). A lex or parse error stops the compile (`Diag.stop`),
+--- and the program returned then ends in a `DError` for the declaration the
+--- error is in, or for the whole file after a lex error.
+fun parse(source : Source) -> Program = read(source).program
+
+--- Returns what `parse` returns, with the declarations whose reading is
+--- undecided, for `decide`.
+fun read(source : Source) -> Read {
+	let Some(lexed) = Lexer.tokenize(source) else {
+		return Read { program = unlexedProgram(source), undecided = [], source = source, toks = [] }
+	}
+	let p = parser(source, lexed.tokens, [], Sides {
 		letElses   = []
 		labels     = Map.new()
 		names      = Map.new()
 		comments   = lexed.comments
 		blankLines = lexed.blankLines
-		lines      = String.lines(source.text)
-		decoded    = 0
-		chars      = []
+	})
+	Read {
+		program   = parseProgram(p)
+		undecided = p.undecided
+		source    = source
+		toks      = lexed.tokens
 	}
-	parseProgram(p)
+}
+
+--- Reads again, as an alias, each undecided declaration of `r` whose head
+--- `isType` returns true for, and puts it in `r.program` in place of the data
+--- type. Returns False if one did not parse as an alias, which stops the
+--- compile (`Diag.stop`); the program then keeps the data type in its place
+--- and must not be read.
+fun decide(r : Read, isType : fun(String) -> Bool) -> Bool {
+	for u in r.undecided {
+		if !isType(u.head) { continue }
+		-- The declaration's labels and names go where the first reading's
+		-- went. Those of the nodes this drops stay: each is read by the id of
+		-- a node in the tree, so they are never read.
+		let p = parser(r.source, r.toks, [u.head], Sides {
+			letElses   = r.program.letElses
+			labels     = r.program.labels
+			names      = r.program.names
+			comments   = r.program.comments
+			blankLines = r.program.blankLines
+		})
+		p.i = u.token
+		let decl = parseTypeDecl(p)
+		if p.stopped { return False }
+		r.program.decls[u.decl] = DType(decl)
+	}
+	True
+}
+
+-- The tables a parse fills beside the tree: see `Program`'s fields of these
+-- names.
+type Sides = Sides {
+	letElses   : Vec LetElse
+	labels     : Map Int Span
+	names      : Map Int Span
+	comments   : Vec Comment
+	blankLines : Vec Int
+}
+
+-- Returns a parser at the first of `toks`, the tokens of `source`, that
+-- knows the type names `known` besides the file's own and fills `sides`.
+fun parser(source : Source, toks : Vec Token, known : Vec String, sides : Sides) -> P = P {
+	toks        = toks
+	i           = 0
+	tycons      = Vec.append(collectTycons(toks), known)
+	noRecord    = False
+	file        = source.name
+	unknownHead = None
+	undecided   = []
+	stopped     = False
+	explicit    = 0
+	pending     = 0
+	letElses    = sides.letElses
+	labels      = sides.labels
+	names       = sides.names
+	comments    = sides.comments
+	blankLines  = sides.blankLines
+	lines       = String.lines(source.text)
+	decoded     = 0
+	chars       = []
 }
 
 --- The pre-pass: every `type CONID` name declared in this file, so that a
@@ -409,7 +498,12 @@ fun parseTopLevel(
 	if at(p, "import") {
 		Vec.push(imports, parseImport(p))
 	} else if at(p, "type") {
-		Vec.push(decls, DType(parseTypeDecl(p)))
+		let token = p.i
+		let decl = parseTypeDecl(p)
+		if let Some(head) = p.unknownHead {
+			Vec.push(p.undecided, Undecided { head = head, decl = len(decls), token = token })
+		}
+		Vec.push(decls, DType(decl))
 	} else if at(p, "class") {
 		Vec.push(decls, DClass(parseClassDecl(p)))
 	} else if at(p, "instance") {
@@ -465,6 +559,9 @@ fun discardFrom(p : P, kept : Kept, imports : Vec ImportDecl, decls : Vec Decl) 
 	while len(imports) > kept.imports { let _ = Vec.pop(imports) }
 	while len(decls) > kept.decls { let _ = Vec.pop(decls) }
 	while len(p.letElses) > kept.letElses { let _ = Vec.pop(p.letElses) }
+	while len(p.undecided) > 0 && p.undecided[len(p.undecided) - 1].decl >= kept.decls {
+		let _ = Vec.pop(p.undecided)
+	}
 }
 
 -- What `parse` returns after a lex error: the whole file, as a declaration
@@ -827,6 +924,7 @@ fun parseInfixDecl(p : P) -> Option InfixDecl {
 -- -- type declarations ---------------------------------------------------------------
 
 fun parseTypeDecl(p : P) -> TypeDecl {
+	p.unknownHead = None
 	let s = expect(p, "type").span
 	let nameTok = expectWhat(p, "CONID", "a type name")
 	let name = text(nameTok)
@@ -865,7 +963,9 @@ fun parseTypeDecl(p : P) -> TypeDecl {
 		if Token.kindName(peek(p, 1).kind) == "{" || rhsHasAlternatives(p) {
 			return parseDataRhs(p, s, named, derives)
 		}
-		if headName == name || (!Vec.contains(p.tycons, headName) && constructorShaped(p)) {
+		if headName == name { return parseDataRhs(p, s, named, derives) }
+		if !Vec.contains(p.tycons, headName) && constructorShaped(p) {
+			p.unknownHead = Some(headName)
 			return parseDataRhs(p, s, named, derives)
 		}
 	}

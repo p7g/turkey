@@ -532,13 +532,17 @@ fun newReducer(
 	}
 }
 
--- Where each local `let` binder is used, by id: whether it is mentioned at
--- all, and whether it is read by field (`x.i`). Rules ask this before walking
--- a `let`'s body for the binder (`mentionedIn`, `readsFieldIn`, `mayMention`).
+-- Where each local binder is used, by id: whether it is mentioned at all,
+-- and whether it is read by field (`x.i`). Rules ask this about a `let`'s
+-- binder before walking the `let`'s body for it (`mentionedIn`,
+-- `readsFieldIn`, `mayMention`).
 --
 -- A binder's entry is made when every place it can be used is in front of the
--- code that makes it: `noteOccurrences` on a term that binds it, or the copy
--- that mints it. A binder with no entry is asked about by walking.
+-- code that makes it: `noteOccurrences` on a term that binds it, for a `let`,
+-- or the copy that mints it, for a binder of any kind. A binder with no entry
+-- is asked about by walking. An entry only gains bits, never loses them, so
+-- noting a term twice, or two terms that share binder ids, cannot turn a
+-- "used" into a "not used".
 --
 -- An entry may say "used" of a binder that no longer is: a rewrite that
 -- deletes a use does not clear it, and the cost is a walk. It must never say
@@ -560,8 +564,10 @@ fun newOccurrences(check : Bool) -> Occurrences = Occurrences { flags = Map.new(
 
 fun hasBit(flags : Int, bit : Int) -> Bool = flags / bit % 2 == 1
 
--- Starts `id`'s entry with no use: its binder is being made.
-fun register(o : Occurrences, id : Int) -> Unit { Map.put(o.flags, id, 0) }
+-- Starts `id`'s entry with no use, if it has none: its binder is being made.
+fun register(o : Occurrences, id : Int) -> Unit {
+	if !Map.contains(o.flags, id) { Map.put(o.flags, id, 0) }
+}
 
 -- Records a use of `id`, if it has an entry.
 fun mark(o : Occurrences, id : Int, bit : Int) -> Unit {
@@ -2859,7 +2865,7 @@ fun selectArm(
 -- Returns `body` with each rigid constant in `witnesses`, by uid, replaced by
 -- the type it stands for. The body moves, so its binders keep their ids.
 fun opened(r : Reducer, body : Core, witnesses : Map Int Ty.Type) -> Core {
-	let c = copier(fun() = mint(r), r.occ, Map.new(), noScrutinees, Map.new(), False, None)
+	let c = copier(fun() = mint(r), Some(r.occ), Map.new(), noScrutinees, Map.new(), False, None)
 	for (uid, t) in Map.entries(witnesses) { Map.put(c.skolems, uid, t) }
 	copyTerm(c, body)
 }
@@ -3354,11 +3360,14 @@ fun applyNames[
 		Moving -> if len(subst) == 0 && len(scrutinees) == 0 {
 			body
 		} else {
-			copyTerm(copier(minted, r.occ, subst, scrutinees, Map.new(), False, None), body)
+			copyTerm(copier(minted, Some(r.occ), subst, scrutinees, Map.new(), False, None), body)
 		}
-		Copying -> copyTerm(copier(minted, r.occ, subst, scrutinees, renamed, True, None), body)
+		Copying -> copyTerm(
+			copier(minted, Some(r.occ), subst, scrutinees, renamed, True, None),
+			body,
+		)
 		Inlined(_, _) -> copyTerm(
-			copier(minted, r.occ, subst, scrutinees, renamed, True, Some(site)),
+			copier(minted, Some(r.occ), subst, scrutinees, renamed, True, Some(site)),
 			body,
 		)
 	}
@@ -3532,20 +3541,24 @@ fun instantiateTypesLets(whole : Core, mapping : Map Int Ty.Type) -> Core =
 -- Returns a copy of `alts` in which every binder has a fresh id, for a rule
 -- that puts them in more than one place.
 fun copyAlts(r : Reducer, alts : Vec CAlt) -> Vec CAlt =
-	freshenedAltsNoting(fun() = mint(r), r.occ, alts)
+	freshenedAltsNoting(fun() = mint(r), Some(r.occ), alts)
 
 --- Returns a copy of `e` in which every binder has a fresh id from `mint`, and
 --- every opening a fresh rigid constant for each it makes, with the references
 --- and types renamed to match. Free variables keep their ids.
 fun freshened(mint : fun() -> Int, e : Core) -> Core =
-	copyWith(mint, newOccurrences(False), e, Map.new(), Map.new(), True, None)
+	copyWith(mint, None, e, Map.new(), Map.new(), True, None)
 
 --- Returns a copy of `alts` as `freshened` copies a term, patterns included.
 fun freshenedAlts(mint : fun() -> Int, alts : Vec CAlt) -> Vec CAlt =
-	freshenedAltsNoting(mint, newOccurrences(False), alts)
+	freshenedAltsNoting(mint, None, alts)
 
 -- `freshenedAlts`, telling `occ` what the copy makes.
-fun freshenedAltsNoting(mint : fun() -> Int, occ : Occurrences, alts : Vec CAlt) -> Vec CAlt {
+fun freshenedAltsNoting(
+	mint : fun() -> Int,
+	occ : Option Occurrences,
+	alts : Vec CAlt,
+) -> Vec CAlt {
 	let c = copier(mint, occ, Map.new(), noScrutinees, Map.new(), True, None)
 	Vec.map(alts, fun(a) = CAlt { alt = bindAlt(c, a.alt), body = copyTerm(c, a.body) })
 }
@@ -3554,14 +3567,15 @@ fun freshenedAltsNoting(mint : fun() -> Int, occ : Occurrences, alts : Vec CAlt)
 -- term, for a body that moves: its binders are bound nowhere else, so they
 -- keep their ids.
 fun moved(r : Reducer, body : Core, subst : Map Int Core) -> Core =
-	copyWith(fun() = mint(r), r.occ, body, subst, Map.new(), False, None)
+	copyWith(fun() = mint(r), Some(r.occ), body, subst, Map.new(), False, None)
 
 type Copier = Copier {
 	-- Returns the id of a fresh binder.
 	mint : fun() -> Int
 	-- What the copy tells about where binders are used: each fresh binder it
-	-- makes, and each variable and field read it writes.
-	occ : Occurrences
+	-- makes, and each variable and field read it writes. None for a copy
+	-- made outside a reduction.
+	occ : Option Occurrences
 	-- What each binder becomes, as its spelling and id, by its id: met by the
 	-- copy, or given beforehand.
 	renamed : Map Int (String, Int)
@@ -3594,7 +3608,7 @@ type Copier = Copier {
 
 fun copier(
 	mint : fun() -> Int,
-	occ : Occurrences,
+	occ : Option Occurrences,
 	subst : Map Int Core,
 	scrutinees : Map Int Core,
 	renamed : Map Int (String, Int),
@@ -3642,7 +3656,7 @@ fun newSite(callee : String, call : Span) -> InlineSite =
 -- here, which is what keeps each binder id bound once.
 fun copyWith(
 	mint : fun() -> Int,
-	occ : Occurrences,
+	occ : Option Occurrences,
 	body : Core,
 	subst : Map Int Core,
 	renamed : Map Int (String, Int),
@@ -3788,7 +3802,7 @@ fun copyTerm(c : Copier, e : Core) -> Core {
 		None       -> e.span
 	}
 	let out = mkCore(typeIn(c, e.ty), span, kind)
-	noteNode(c.occ, out)
+	if let Some(o) = c.occ { noteNode(o, out) }
 	-- No reduction reads a span or depends on which ids a term's binders
 	-- have, so a copy of a settled term is settled too, and an inlined body is
 	-- not reduced again at every call site. A substituted value can expose a
@@ -3880,7 +3894,7 @@ fun bindName(c : Copier, name : String, id : Int) -> (String, Int) {
 	if id == noId { oops("the binder '" + name + "' has no id") }
 	let made = (name, c.mint())
 	Map.put(c.renamed, id, made)
-	register(c.occ, made.1)
+	if let Some(o) = c.occ { register(o, made.1) }
 	c.changed = c.changed + 1
 	made
 }
